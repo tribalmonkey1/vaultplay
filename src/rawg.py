@@ -34,6 +34,7 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+from utils import is_empty as _is_empty
 import datetime
 import logging
 import re
@@ -194,11 +195,6 @@ def fetch_fields(title: str, key: str, category: Optional[str] = None) -> dict:
         return {}
     details = _get(f"/games/{game_id}", key, {})
     return extract_fields(details)
-
-
-def _is_empty(v) -> bool:
-    return v is None or (isinstance(v, str) and v.strip() in ("", "[]")) \
-        or (isinstance(v, (list, tuple)) and not v)
 
 
 def fill_gaps(metadata: dict, title: str, key: str,

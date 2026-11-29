@@ -31,6 +31,7 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+from utils import utcnow as _utcnow
 import logging
 from pathlib import Path
 
@@ -87,7 +88,7 @@ def _staleness_label(checked_at: str) -> str:
     import datetime
     try:
         dt = datetime.datetime.fromisoformat(str(checked_at).replace("T", " ")[:19])
-        delta = datetime.datetime.utcnow() - dt
+        delta = _utcnow() - dt
         days = delta.days
         if days == 0:
             return "today"
@@ -368,6 +369,7 @@ class TrackerRow(QWidget):
             status         = status,
             dotted_version = dotted,
             plain_version  = plain,
+            date_version   = result.get("date_version"),
             error_msg      = result.get("error_msg"),
         )
         self.rechecked.emit()
@@ -554,6 +556,7 @@ class AddTrackerSection(QWidget):
             status         = status,
             dotted_version = dotted,
             plain_version  = plain,
+            date_version   = result.get("date_version"),
             error_msg      = result.get("error_msg"),
         )
         self._pending_tracker = None

@@ -316,7 +316,7 @@ def fetch_reports(internal_id: int, steam_app_id: int,
             resp.close()
             log.info("ProtonDB: cached hash %d stale for app_id=%d — recomputing",
                      internal_id, steam_app_id)
-            counts = fetch_counts(steam_app_id)
+            counts = fetch_counts()   # was: fetch_counts(steam_app_id)
             if counts:
                 new_id = _compute_hash(steam_app_id,
                                        counts["reports"], counts["timestamp"])

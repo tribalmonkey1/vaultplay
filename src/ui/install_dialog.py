@@ -34,6 +34,7 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+from ui.widgets import NoScrollComboBox, SectionBox, SettingsToggle
 import json
 import logging
 import shutil
@@ -81,49 +82,6 @@ def _addon_display_label(addon) -> str:
     if version:
         return f"[{type_label}]  v{version}  —  {name}"
     return f"[{type_label}]  {name}"
-
-
-class SettingsToggle(QWidget):
-    """Pill-shaped on/off toggle — matches the style used in settings_view.py."""
-    changed = pyqtSignal(bool)
-
-    def __init__(self, checked: bool = False, parent=None):
-        super().__init__(parent)
-        self.setFixedSize(44, 24)
-        self._checked = checked
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-
-    def paintEvent(self, event):
-        from PyQt6.QtGui import QPainter, QBrush, QPen
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        track = QColor(COLORS["accent"]) if self._checked else QColor("#3a3f52")
-        p.setBrush(QBrush(track))
-        p.setPen(QPen(QColor("#555a70"), 1))
-        p.drawRoundedRect(0, 0, 44, 24, 12, 12)
-        knob = QColor("#ffffff") if self._checked else QColor("#aaaaaa")
-        p.setBrush(QBrush(knob))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawEllipse(23 if self._checked else 3, 3, 18, 18)
-        p.end()
-
-    def mousePressEvent(self, event):
-        self._checked = not self._checked
-        self.update()
-        self.changed.emit(self._checked)
-
-    def isChecked(self) -> bool:
-        return self._checked
-
-    def setChecked(self, val: bool):
-        self._checked = val
-        self.update()
-
-
-class NoScrollComboBox(QComboBox):
-    """QComboBox that ignores scroll wheel events to prevent accidental changes."""
-    def wheelEvent(self, event):
-        event.ignore()
 
 
 # ── Toggle group ──────────────────────────────────────────────────────────────
@@ -184,33 +142,6 @@ class ToggleGroup(QWidget):
 
 
 # ── Section box ───────────────────────────────────────────────────────────────
-
-class SectionBox(QFrame):
-    def __init__(self, title=None, parent=None):
-        super().__init__(parent)
-        self.setStyleSheet(f"""
-            QFrame {{
-                background: {COLORS['surface2']};
-                border: 1px solid {COLORS['border']};
-                border-radius: 10px;
-            }}""")
-        self._inner = QVBoxLayout(self)
-        self._inner.setContentsMargins(16, 12, 16, 14)
-        self._inner.setSpacing(10)
-        if title:
-            lbl = QLabel(title.upper())
-            lbl.setFont(QFont("DM Mono", 8))
-            lbl.setStyleSheet(
-                f"color: {COLORS['text_muted']}; letter-spacing: 2px;"
-                " background: transparent; border: none;")
-            self._inner.addWidget(lbl)
-
-    def add(self, widget):
-        self._inner.addWidget(widget)
-        return widget
-
-    def inner_layout(self):
-        return self._inner
 
 
 # ── GE-Proton download worker ─────────────────────────────────────────────────

@@ -39,6 +39,9 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+from utils import utcnow as _utcnow
+from ui.widgets import NoScrollComboBox
+from utils import safe_get as _safe_get
 import datetime
 import logging
 import math
@@ -63,7 +66,7 @@ from PyQt6.QtGui import (
 
 import db
 import metadata as meta_mod
-from ui.style import COLORS
+from ui.style import COLORS, menu_style, preselect_first_action
 
 log = logging.getLogger(__name__)
 
@@ -73,15 +76,6 @@ log = logging.getLogger(__name__)
 _GAME_DRAG_MIME = "application/x-vaultplay-game-id"
 
 TILE_WIDTHS = {"small": 130, "medium": 160, "large": 200}
-
-
-class NoScrollComboBox(QComboBox):
-    """QComboBox that ignores scroll wheel events — same pattern used
-    throughout the codebase (install_dialog.py, cogwheel_menu.py), so
-    scrolling the page while the cursor happens to be over the header
-    filter never silently changes it."""
-    def wheelEvent(self, event):
-        event.ignore()
 
 
 class _CollectionTitleLabel(QLabel):
@@ -189,7 +183,7 @@ def _relative_time(created_at) -> str:
         dt = datetime.datetime.fromisoformat(str(created_at).replace("T", " ")[:19])
     except (ValueError, TypeError):
         return ""
-    secs = (datetime.datetime.utcnow() - dt).total_seconds()
+    secs = (_utcnow() - dt).total_seconds()
     if secs < 60:
         return "just now"
     mins = int(secs // 60)
@@ -268,6 +262,7 @@ class _NotificationRow(QFrame):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         bg = COLORS["surface2"] if is_read else "rgba(232,199,106,0.07)"
         border = COLORS["border"] if is_read else "rgba(232,199,106,0.25)"
+        self._bg_c, self._border_c = bg, border
         self.setStyleSheet(f"""
             QFrame {{
                 background: {bg};
@@ -319,6 +314,20 @@ class _NotificationRow(QFrame):
         """)
         dismiss_btn.clicked.connect(lambda: self.dismissed.emit(self._id))
         layout.addWidget(dismiss_btn, 0, Qt.AlignmentFlag.AlignTop)
+
+    def set_selected(self, selected: bool):
+        border = COLORS["accent"] if selected else self._border_c
+        bg = "rgba(232,199,106,0.16)" if selected else self._bg_c
+        width = 2 if selected else 1
+        self.setStyleSheet(
+            "QFrame { background: %s; border: %dpx solid %s; border-radius: 8px; }"
+            % (bg, width, border))
+
+    def activate(self):
+        self.clicked_row.emit(self._type, self._game_id)
+
+    def dismiss(self):
+        self.dismissed.emit(self._id)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -430,9 +439,48 @@ class NotificationPanel(QWidget):
         # anything unread is visibly highlighted the moment the user opens
         # the panel — then mark everything read so the badge clears and a
         # future re-open shows these as already-seen.
+        self._nav_sel = -1
         self.refresh()
         db.mark_all_read()
         self.state_changed.emit()
+
+    def _rows(self) -> list:
+        out = []
+        for i in range(self.list_layout.count()):
+            w = self.list_layout.itemAt(i).widget()
+            if isinstance(w, _NotificationRow):
+                out.append(w)
+        return out
+
+    def nav_select(self, index: int):
+        rows = self._rows()
+        if not rows:
+            self._nav_sel = -1
+            return
+        self._nav_sel = max(0, min(index, len(rows) - 1))
+        for i, r in enumerate(rows):
+            r.set_selected(i == self._nav_sel)
+        self.scroll.ensureWidgetVisible(rows[self._nav_sel])
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        rows = self._rows()
+        sel = getattr(self, "_nav_sel", -1)
+        if key == Qt.Key.Key_Down:
+            self.nav_select(sel + 1)
+        elif key == Qt.Key.Key_Up:
+            self.nav_select(max(0, sel - 1))
+        elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if 0 <= sel < len(rows):
+                rows[sel].activate()
+        elif key in (Qt.Key.Key_Right, Qt.Key.Key_Delete):
+            if 0 <= sel < len(rows):
+                rows[sel].dismiss()
+                self.nav_select(sel)
+        elif key in (Qt.Key.Key_Escape, Qt.Key.Key_Left):
+            self.hide()
+        else:
+            super().keyPressEvent(event)
 
     def _on_dismiss(self, notif_id: int):
         # AppImage Self-Update Check: dismissing an app_update notification
@@ -1123,7 +1171,7 @@ class GameTile(QFrame):
 
         self.show_context_menu(event.globalPos())
 
-    def show_context_menu(self, global_pos):
+    def show_context_menu(self, global_pos, controller: bool = False):
         """
         Build and show this tile's normal per-game menu at global_pos.
         Split out of contextMenuEvent() (Controller Support) so the Y /
@@ -1211,6 +1259,9 @@ class GameTile(QFrame):
         add_to_collection_menu.addSeparator()
         new_collection_action = add_to_collection_menu.addAction("+ New Collection…")
 
+        menu.setStyleSheet(menu_style())
+        if controller:
+            preselect_first_action(menu)
         chosen = menu.exec(global_pos)
         if open_install_action is not None and chosen == open_install_action:
             self._open_install_directory()
@@ -1269,7 +1320,9 @@ class GameTile(QFrame):
                 self, "Open Folder",
                 "Archive folder not found on the NAS. It may be unreachable or moved.")
             return
-        self._open_path(nas_path)
+        # A single-file game (loose .gba, one .zip) -> open the folder holding it.
+        p = Path(nas_path)
+        self._open_path(str(p.parent if p.is_file() else p))
 
     def _open_path(self, path: str):
         try:
@@ -1279,6 +1332,23 @@ class GameTile(QFrame):
 
 
 # ── Library View ──────────────────────────────────────────────────────────────
+
+class _HeaderRing(QWidget):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.hide()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(COLORS["accent"]))
+        pen.setWidth(2)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 9, 9)
+        p.end()
+
 
 class _LibraryCanvas(QWidget):
     """
@@ -1494,6 +1564,10 @@ class LibraryView(QWidget):
             f"background: {COLORS['bg']};"
             f"border-bottom: 1px solid {COLORS['border']};"
         )
+        self._header = header
+        self._hdr_ring = _HeaderRing(header)
+        self._hdr_idx = 0
+        self._hdr_visible = False
         header_layout = QHBoxLayout(header)
         header_layout.setContentsMargins(28, 16, 28, 16)
         header_layout.setSpacing(10)
@@ -2327,7 +2401,13 @@ class LibraryView(QWidget):
 
         if (self._focused_game_id is not None
                 and not any(g["id"] == self._focused_game_id for g in self._filtered)):
-            self._focused_game_id = None
+            # e.g. a game was un-favorited inside the Favorites view: land on
+            # the tile now occupying that spot instead of losing the ring.
+            if self._controller_focus_visible and self._filtered:
+                near = min(getattr(self, "_last_focus_idx", 0), len(self._filtered) - 1)
+                self._focused_game_id = self._filtered[near]["id"]
+            else:
+                self._focused_game_id = None
 
         if not self._filtered:
             self._clear_tiles()
@@ -2721,7 +2801,7 @@ class LibraryView(QWidget):
 
     # ── Bulk actions ──────────────────────────────────────────────────────
 
-    def _show_bulk_menu(self, global_pos):
+    def _show_bulk_menu(self, global_pos, controller: bool = False):
         from PyQt6.QtWidgets import QMenu, QInputDialog
 
         game_ids = set(self._selected_game_ids)
@@ -2802,6 +2882,9 @@ class LibraryView(QWidget):
         menu.addSeparator()
         refresh_meta_action = menu.addAction("🔄  Refresh Metadata")
 
+        menu.setStyleSheet(menu_style())
+        if controller:
+            preselect_first_action(menu)
         chosen = menu.exec(global_pos)
         if chosen is None:
             return
@@ -2942,17 +3025,19 @@ class LibraryView(QWidget):
         elif tile_bottom + pad > top + vp_h:
             bar.setValue(tile_bottom + pad - vp_h)
 
-    def _set_focused_index(self, idx: int):
+    def _set_focused_index(self, idx: int, ensure: bool = True):
         if not self._filtered or not (0 <= idx < len(self._filtered)):
             return
         new_id = self._filtered[idx]["id"]
         old_id = self._focused_game_id
+        self._last_focus_idx = idx
         self._focused_game_id = new_id
         for gid in (old_id, new_id):
             tile = self._tiles_by_game_id.get(gid) if gid is not None else None
             if tile is not None:
                 tile.set_focused(self._controller_focus_visible and gid == new_id)
-        self._ensure_index_visible(idx)
+        if ensure:
+            self._ensure_index_visible(idx)
 
     def set_controller_focus_visible(self, visible: bool):
         """Show/hide the focus ring (content zone gained/lost controller focus)."""
@@ -2979,6 +3064,7 @@ class LibraryView(QWidget):
         would leave the grid is ignored. Returns True if focus moved."""
         if not self._filtered:
             return False
+        self._follow_scroll_focus()
         idx = self._focus_index()
         if idx is None:
             return self.controller_focus_default()
@@ -3022,9 +3108,173 @@ class LibraryView(QWidget):
         pos = tile.mapToGlobal(tile.rect().center())
         if self._multi_select_active:
             if gid in self._selected_game_ids:
-                self._show_bulk_menu(pos)
+                self._show_bulk_menu(pos, controller=True)
             return
-        tile.show_context_menu(pos)
+        tile.show_context_menu(pos, controller=True)
+
+    def _follow_scroll_focus(self):
+        """If the focused tile has scrolled off screen, move focus to the
+        nearest on-screen tile in the same column (no scroll-back jump)."""
+        idx = self._focus_index()
+        if idx is None or self._cols <= 0 or self._row_h <= 0 or not self._filtered:
+            return
+        bar = self.scroll.verticalScrollBar()
+        top = bar.value()
+        vp_h = self.scroll.viewport().height()
+        last_row_idx = max(0, self._total_rows - 1)
+        first_full = max(0, -(-(top - self.MARGIN_TOP) // self._row_h))
+        last_full = (top + vp_h - self._tile_h - self.MARGIN_TOP) // self._row_h
+        if last_full < first_full:          # viewport shorter than one row
+            first_full = last_full = max(0, (top - self.MARGIN_TOP) // self._row_h)
+        first_full = min(first_full, last_row_idx)
+        last_full = max(0, min(last_full, last_row_idx))
+        row, col = divmod(idx, self._cols)
+        if first_full <= row <= last_full:
+            return
+        new_row = first_full if row < first_full else last_full
+        new_idx = min(new_row * self._cols + col, len(self._filtered) - 1)
+        self._set_focused_index(new_idx, ensure=False)
+
+    def _controller_target_ids(self):
+        gid = self._focused_game_id
+        if self._multi_select_active and self._selected_game_ids:
+            return set(self._selected_game_ids)
+        if gid is None or self._focus_index() is None:
+            return set()
+        return {gid}
+
+    def _controller_anchor(self):
+        tile = self._tiles_by_game_id.get(self._focused_game_id)
+        if tile is not None:
+            return tile.mapToGlobal(tile.rect().center())
+        return self.mapToGlobal(self.rect().center())
+
+    def controller_long_press(self):
+        """A held — same as a mouse long-press on the focused tile."""
+        gid = self._focused_game_id
+        if gid is None or self._focus_index() is None:
+            return
+        self._on_tile_long_press(gid)
+
+    def controller_favorite(self):
+        """LT — toggle favorite on the focused tile (or the whole selection)."""
+        ids = self._controller_target_ids()
+        if not ids:
+            return
+        games = [g for g in self._all_games if g["id"] in ids]
+        if not games:
+            return
+        any_not_fav = any(not _safe_get(g, "is_favorite", 0) for g in games)
+        if self._multi_select_active:
+            if any_not_fav:
+                self._bulk_add_favorites(ids)
+            else:
+                self._bulk_set_favorite(ids, False)
+                self._finish_bulk_action()
+            return
+        gid = next(iter(ids))
+        db.set_favorite(gid, any_not_fav)
+        self.show_status("★  Added to Favorites" if any_not_fav
+                         else "☆  Removed from Favorites", timeout=2000)
+        self.game_state_changed.emit(gid)
+
+    def controller_collection(self):
+        """RT — pick a collection for the focused tile (or whole selection)."""
+        from PyQt6.QtWidgets import QMenu, QInputDialog
+        ids = self._controller_target_ids()
+        if not ids:
+            return
+        n = len(ids)
+        membership = {gid: db.get_collection_ids_for_game(gid) for gid in ids}
+        menu = QMenu(self)
+        menu.setStyleSheet(menu_style())
+        acts = {}
+        for c in db.get_collections_for_tile_menu():
+            count = sum(1 for gid in ids if c["id"] in membership[gid])
+            if count == 0:
+                label = c["name"]
+            elif count == n:
+                label = "✓  " + c["name"]
+            else:
+                label = "◐  %s  (%d/%d)" % (c["name"], count, n)
+            acts[menu.addAction(label)] = (c["id"], count)
+        if acts:
+            menu.addSeparator()
+        new_act = menu.addAction("+ New Collection…")
+        preselect_first_action(menu)
+        chosen = menu.exec(self._controller_anchor())
+        if chosen is None:
+            return
+        touched = None
+        if chosen == new_act:
+            name, ok = QInputDialog.getText(self, "New Collection", "Collection name:")
+            name = name.strip()
+            if not (ok and name):
+                return
+            cid = db.create_collection(name)
+            for gid in ids:
+                db.add_game_to_collection(cid, gid)
+            touched = cid
+        else:
+            cid, count = acts[chosen]
+            for gid in ids:
+                if count == n:
+                    db.remove_game_from_collection(cid, gid)
+                else:
+                    db.add_game_to_collection(cid, gid)
+            touched = cid
+        if self._multi_select_active:
+            self._finish_bulk_action(collections_touched=True)
+            return
+        self.collections_changed.emit()
+        if self._filter_state.collection == touched:
+            self._rebuild(reset_scroll=False)
+
+    # ── Header zone (sort / search / notifications / refresh) ───────────
+    _HDR_NAMES = ("sort", "search", "bell", "refresh")
+
+    def _hdr_widgets(self):
+        return [self.sort_combo, self.search_box,
+                self.notification_bell, self.refresh_btn]
+
+    def _position_header_ring(self):
+        ring = getattr(self, "_hdr_ring", None)
+        if ring is None or not getattr(self, "_hdr_visible", False):
+            return
+        target = self._hdr_widgets()[self._hdr_idx]
+        ring.setGeometry(target.geometry().adjusted(-3, -3, 3, 3))
+        ring.raise_()
+        ring.show()
+
+    def controller_header_set_visible(self, visible: bool):
+        self._hdr_visible = visible
+        if visible:
+            self._position_header_ring()
+        else:
+            self._hdr_ring.hide()
+
+    def controller_header_focus_item(self, name: str):
+        if name in self._HDR_NAMES:
+            self._hdr_idx = self._HDR_NAMES.index(name)
+            self._position_header_ring()
+
+    def controller_header_move(self, direction: str):
+        step = -1 if direction == "left" else 1 if direction == "right" else 0
+        self._hdr_idx = max(0, min(len(self._HDR_NAMES) - 1, self._hdr_idx + step))
+        self._position_header_ring()
+
+    def controller_header_activate(self):
+        name = self._HDR_NAMES[self._hdr_idx]
+        if name == "sort":
+            self.sort_combo.showPopup()
+        elif name == "search":
+            self.search_box.setFocus()
+        elif name == "bell":
+            self._on_notification_bell_clicked()
+            self._notification_panel.nav_select(0)
+        elif name == "refresh":
+            if not self._scan_running:
+                self._on_refresh()
 
     def controller_back(self) -> bool:
         """B / Circle while on the library page. Clears an active
@@ -3041,11 +3291,13 @@ class LibraryView(QWidget):
         refresh the normal way."""
         bar = self.scroll.verticalScrollBar()
         bar.setValue(bar.value() + delta)
+        self._follow_scroll_focus()
 
     # ── Resize handling ───────────────────────────────────────────────────────
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._position_header_ring()
         if self._all_games:
             self._resize_timer.start()
 
@@ -3111,13 +3363,6 @@ def _build_cover_pixmap(local_path: str, tile_w: int) -> Optional[QPixmap]:
     return scaled.copy(x, y, tile_w, th)
 
 
-def _safe_get(row, key, default=None):
-    try:
-        return row[key]
-    except (IndexError, KeyError):
-        return default
-
-
 def _filter_recent(games: list) -> list:
     """
     Return games first_seen within the configured recently-added window.
@@ -3130,7 +3375,7 @@ def _filter_recent(games: list) -> list:
         days = int(db.get_setting("recently_added_days", "14"))
     except (ValueError, TypeError):
         days = 14
-    cutoff = datetime.datetime.utcnow() - datetime.timedelta(days=days)
+    cutoff = _utcnow() - datetime.timedelta(days=days)
     result = []
     for g in games:
         first_seen = _safe_get(g, "first_seen")

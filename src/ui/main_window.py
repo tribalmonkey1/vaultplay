@@ -25,6 +25,8 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+from utils import utcnow as _utcnow
+from utils import safe_get as _safe_get
 import datetime
 import logging
 import time
@@ -61,7 +63,7 @@ from ui.game_detail import GameDetailView
 from ui.settings_view import SettingsView
 from ui.save_backup_dialog import SaveBackupDialog
 from ui.wishlist_view import WishlistView
-from ui.style import STYLESHEET, COLORS
+from ui.style import STYLESHEET, COLORS, menu_style, preselect_first_action
 
 log = logging.getLogger(__name__)
 
@@ -247,8 +249,10 @@ class ControllerHintBar(QWidget):
     _on_ctrl_disconnected()/_stop_controller().
     """
     _HINTS = [
-        ("A", "Select"), ("B", "Back"), ("Y", "Menu"),
-        ("LB / RB", "Sidebar / Content"), ("Right Stick", "Scroll"),
+        ("A", "Select / hold: multi"), ("B", "Back"), ("Y", "Menu"),
+        ("LT", "Favorite"), ("RT", "Collection"),
+        ("LB / RB", "Sidebar / Content / Header"), ("Start", "Settings"),
+        ("Right Stick", "Scroll"),
     ]
 
     def __init__(self, parent=None):
@@ -366,7 +370,7 @@ class PlayingIndicator(QWidget):
     def _tick(self):
         if not self._started_at:
             return
-        elapsed = datetime.datetime.utcnow() - self._started_at
+        elapsed = _utcnow() - self._started_at
         total = max(0, int(elapsed.total_seconds()))
         h, rem = divmod(total, 3600)
         m, s = divmod(rem, 60)
@@ -452,7 +456,8 @@ class SidebarItem(QWidget):
         self.count_w.setText(str(count) if count else "")
 
     def mousePressEvent(self, event):
-        self.clicked.emit(self.key)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.key)
 
 
 class TagChipItem(QWidget):
@@ -511,7 +516,8 @@ class TagChipItem(QWidget):
         self.toggled.emit(self.tag_id, self._active)
 
     def mousePressEvent(self, event):
-        self.toggle()
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.toggle()
 
 
 class CollapsibleSectionHeader(QWidget):
@@ -921,10 +927,7 @@ class Sidebar(QWidget):
             self.items["hidden"].update_count(hidden)
 
         # Rebuild category items
-        for i in reversed(range(self.genre_layout.count())):
-            w = self.genre_layout.itemAt(i).widget()
-            if w:
-                w.deleteLater()
+        self._clear_layout(self.genre_layout)
         # Remove old category keys
         for k in list(self.items.keys()):
             if k.startswith("cat:"):
@@ -941,6 +944,16 @@ class Sidebar(QWidget):
             cl.setContentsMargins(8, 0, 8, 0)
             cl.addWidget(item)
             self.genre_layout.addWidget(container)
+
+    @staticmethod
+    def _clear_layout(layout):
+        while layout.count():
+            it = layout.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
 
     def update_wishlist_count(self, count: int):
         if "wishlist" in self.items:
@@ -1038,6 +1051,22 @@ class Sidebar(QWidget):
 
     # ── Tags ──────────────────────────────────────────────────────────────
 
+    def controller_context_menu(self) -> bool:
+        key = self._ctrl_focus_key or ""
+        if not key.startswith("coll:"):
+            return False
+        try:
+            coll = db.get_collection(int(key[5:]))
+        except (ValueError, TypeError):
+            return False
+        if not coll:
+            return False
+        w = self.items.get(key)
+        pos = (w.mapToGlobal(QPoint(w.width() // 2, w.height() // 2))
+               if w is not None else None)
+        self._show_collection_menu(coll, pos, controller=True)
+        return True
+
     def _on_tags_search_changed(self, text: str):
         q = text.strip().lower()
         for item in self._tag_items.values():
@@ -1046,10 +1075,7 @@ class Sidebar(QWidget):
     def update_tags(self, tags: list):
         """tags: list of sqlite3.Row from db.get_all_tags() (id/name/usage_count)."""
         self._schedule_ctrl_focus_apply()
-        for i in reversed(range(self.tags_layout.count())):
-            w = self.tags_layout.itemAt(i).widget()
-            if w:
-                w.deleteLater()
+        self._clear_layout(self.tags_layout)
         self._tag_items.clear()
 
         if not tags:
@@ -1122,10 +1148,7 @@ class Sidebar(QWidget):
         rebuild-on-every-change approach the Categories section already uses.
         """
         self._schedule_ctrl_focus_apply()
-        for i in reversed(range(self.collections_layout.count())):
-            w = self.collections_layout.itemAt(i).widget()
-            if w:
-                w.deleteLater()
+        self._clear_layout(self.collections_layout)
         for k in list(self.items.keys()):
             if k.startswith("coll:"):
                 del self.items[k]
@@ -1165,7 +1188,7 @@ class Sidebar(QWidget):
 
         return container
 
-    def _show_collection_menu(self, coll):
+    def _show_collection_menu(self, coll, pos=None, controller: bool = False):
         from PyQt6.QtWidgets import QMenu, QInputDialog
         menu = QMenu(self)
         menu.setStyleSheet(f"""
@@ -1190,7 +1213,10 @@ class Sidebar(QWidget):
         menu.addSeparator()
         delete_action = menu.addAction("Delete")
 
-        chosen = menu.exec(self.cursor().pos())
+        menu.setStyleSheet(menu_style())
+        if controller:
+            preselect_first_action(menu)
+        chosen = menu.exec(pos if pos is not None else self.cursor().pos())
         if chosen == rename_action:
             name, ok = QInputDialog.getText(
                 self, "Rename Collection", "Name:", text=coll["name"])
@@ -1217,13 +1243,6 @@ class Sidebar(QWidget):
 
 # ── Main Window ───────────────────────────────────────────────────────────────
 
-def _safe_get(row, key, default=None):
-    """Safely get a value from a sqlite3.Row, returning default if key missing."""
-    try:
-        return row[key]
-    except (IndexError, KeyError):
-        return default
-
 
 class MainWindow(QMainWindow):
     # Controller Support — emits the connected controller's name, or "" when
@@ -1233,6 +1252,14 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         db.init_db()
+
+        # One-time: move PC save backups under <Save Backup location>/PC/.
+        self._layout_msg = ""
+        try:
+            import save_layout
+            self._layout_msg = save_layout.run_startup_migration()
+        except Exception:
+            log.exception("Save backup folder reorganisation failed")
 
         self.setWindowTitle("VaultPlay")
         self.setMinimumSize(1100, 700)
@@ -1341,6 +1368,14 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.settings_view)  # index 2
         self.stack.addWidget(self.wishlist_view)  # index 3
 
+        # Controller: remember which page Settings was opened from so Start
+        # (pressed again in Settings) can return there.
+        self._ctrl_cur_index = 0
+        self._ctrl_return_index = None
+        self._ctrl_return_zone = None
+        self._ctrl_bg_input = False
+        self.stack.currentChanged.connect(self._on_stack_changed_ctrl)
+
         # Workers
         self._scan_worker:   ScanWorker    | None = None
         self._meta_worker:   MetadataWorker | None = None
@@ -1397,6 +1432,13 @@ class MainWindow(QMainWindow):
         # IDs of games found in the most recent scan, for auto-track pass
         self._pending_new_game_ids: list = []
 
+        # Controller round 2 (on-screen keyboard, letter bar, pad-aware dialogs)
+        try:
+            import ui.controller_ext as _cx
+            _cx.install(self)
+        except Exception:
+            log.exception("[CONTROLLER] round-2 extensions failed to load")
+
         # Show setup wizard on first run
         if db.get_setting("first_run_complete", "false") == "false":
             from PyQt6.QtCore import QTimer
@@ -1429,6 +1471,10 @@ class MainWindow(QMainWindow):
         The scan is stored as pending here and consumed by _on_trickle_finished.
         """
         self._load_library()
+
+        if getattr(self, "_layout_msg", ""):
+            QTimer.singleShot(
+                2500, lambda m=self._layout_msg: self.library_view.show_status(m, timeout=8000))
 
         # Collections / Playlists — populate the sidebar's Collections
         # section on startup. Independent of the games-library load above
@@ -1554,6 +1600,10 @@ class MainWindow(QMainWindow):
         self._detail_return_target = "library"
         self.detail_view.load_game(game_id)
         self.stack.setCurrentIndex(1)
+        # Entered with the gamepad (focus ring was on the tiles)? Hand the ring
+        # to the detail page, otherwise it is invisible and Down appears stuck.
+        if self._ctrl_zone in ("content", "header"):
+            self._ctrl_set_zone("content")
 
     def _show_wishlist_item_detail(self, item_id: str):
         """WishlistView.item_selected → open the Game Detail page in
@@ -1562,6 +1612,8 @@ class MainWindow(QMainWindow):
         self._detail_return_target = "wishlist"
         self.detail_view.load_wishlist_item(item_id)
         self.stack.setCurrentIndex(1)
+        if self._ctrl_zone in ("content", "header"):
+            self._ctrl_set_zone("content")
 
     def _on_detail_back(self):
         """GameDetailView.back_requested — routes to whichever page
@@ -2330,7 +2382,7 @@ class MainWindow(QMainWindow):
         if release is None:
             return  # failed check — do nothing silently, per spec
 
-        db.set_setting("update_check_last_at", datetime.datetime.utcnow().isoformat())
+        db.set_setting("update_check_last_at", _utcnow().isoformat())
         current_version = self.settings_view.APP_VERSION
 
         if update_check.is_update_available(current_version, release["tag"]):
@@ -2393,7 +2445,7 @@ class MainWindow(QMainWindow):
             wine_prefix = wine_prefix,
             parent      = self,
         )
-        self._register_watcher(game_id, watcher, datetime.datetime.utcnow())
+        self._register_watcher(game_id, watcher, _utcnow())
 
     def _register_watcher(self, game_id: int, watcher: playtime_mod.PlaytimeWatcher,
                           started_at: datetime.datetime):
@@ -2434,7 +2486,7 @@ class MainWindow(QMainWindow):
         title = ((game["title"] or game["display_name"] or game["folder_name"])
                  if game else f"Game {game_id}")
         self.sidebar.playing_indicator.show_playing(
-            game_id, title, started_at or datetime.datetime.utcnow())
+            game_id, title, started_at or _utcnow())
 
         cover_url = game["cover_url"] if game else None
         if cover_url:
@@ -2511,7 +2563,7 @@ class MainWindow(QMainWindow):
             watcher = playtime_mod.PlaytimeWatcher(
                 game_id=game_id, proc=attached_proc, wine_bin=wine_bin,
                 wine_prefix=wine_prefix, elapsed_seconds=elapsed, parent=self)
-            started_at = (datetime.datetime.utcnow()
+            started_at = (_utcnow()
                          - datetime.timedelta(seconds=elapsed))
             self._register_watcher(game_id, watcher, started_at)
             log.info("[PLAYTIME] Reattached to running game_id=%d "
@@ -2808,10 +2860,39 @@ class MainWindow(QMainWindow):
         (default on). Safe to call repeatedly — Settings calls this after
         its toggle changes."""
         enabled = db.get_setting("controller_enabled", "true") == "true"
+        self._ctrl_bg_input = (
+            db.get_setting("controller_background_input", "false") == "true")
+        if self.controller_watcher is not None:
+            try:
+                self.controller_watcher.long_press_ms = int(
+                    db.get_setting("selection_long_press_ms", "500"))
+            except (TypeError, ValueError):
+                pass
         if enabled and self.controller_watcher is None:
             self._start_controller()
         elif not enabled and self.controller_watcher is not None:
             self._stop_controller()
+
+    def _game_is_running(self) -> bool:
+        """True while any game VaultPlay is tracking is still running (a live
+        PlaytimeWatcher - covers fresh launches and games re-attached after a
+        restart)."""
+        try:
+            return any(w.isRunning() for w in list(self._playtime_watchers.values()))
+        except Exception:
+            return False
+
+    def _ctrl_bg_allowed(self) -> bool:
+        """May the controller drive VaultPlay while another app has focus?
+        Only if the user turned on background input AND no game is running -
+        otherwise button presses meant for the game (A, Start...) would also
+        click things in VaultPlay behind it."""
+        return bool(self._ctrl_bg_input) and not self._game_is_running()
+
+    def _ctrl_input_ignored(self) -> bool:
+        """True when a pad input must be dropped outright: VaultPlay isn't the
+        focused application and background input isn't allowed right now."""
+        return QApplication.activeWindow() is None and not self._ctrl_bg_allowed()
 
     def _start_controller(self):
         try:
@@ -2834,6 +2915,13 @@ class MainWindow(QMainWindow):
         w.scroll.connect(self._on_ctrl_scroll)
         w.open_settings.connect(self._on_ctrl_open_settings)
         w.focus_search.connect(self._on_ctrl_focus_search)
+        w.activate_long.connect(self._on_ctrl_activate_long)
+        w.favorite.connect(self._on_ctrl_favorite)
+        w.collection.connect(self._on_ctrl_collection)
+        try:
+            w.long_press_ms = int(db.get_setting("selection_long_press_ms", "500"))
+        except (TypeError, ValueError):
+            pass
         w.controller_connected.connect(self._on_ctrl_connected)
         w.controller_disconnected.connect(self._on_ctrl_disconnected)
         self.controller_watcher = w
@@ -2880,13 +2968,16 @@ class MainWindow(QMainWindow):
     def _on_ctrl_page_next(self):            self._on_ctrl_action("page_next")
     def _on_ctrl_open_settings(self):        self._on_ctrl_action("open_settings")
     def _on_ctrl_focus_search(self):         self._on_ctrl_action("focus_search")
+    def _on_ctrl_activate_long(self):        self._on_ctrl_action("activate_long")
+    def _on_ctrl_favorite(self):             self._on_ctrl_action("favorite")
+    def _on_ctrl_collection(self):           self._on_ctrl_action("collection")
 
     def _on_ctrl_scroll(self, delta: int):
         """Right stick — scrolls whatever page is currently showing,
         independent of the D-pad/sidebar zone model above (no "zone"
         gating here: the stick should scroll the visible page regardless
         of whether focus is currently on the sidebar or the content)."""
-        if not self.isActiveWindow():
+        if not self.isActiveWindow() and not self._ctrl_bg_allowed():
             return
         target = self._ctrl_scroll_target()
         if target is not None and hasattr(target, "controller_scroll"):
@@ -2918,6 +3009,10 @@ class MainWindow(QMainWindow):
     # ── Dispatch ──────────────────────────────────────────────────────────
 
     def _on_ctrl_action(self, action: str, arg=None):
+        # Hard stop before anything else (even popup/modal routing): another app
+        # has focus and background input is off - or a game is running.
+        if self._ctrl_input_ignored():
+            return
         # Order matters: an open menu/popup or modal dialog must receive
         # the input, never the window underneath it (otherwise A would
         # open a game while a context menu is showing).
@@ -2930,17 +3025,20 @@ class MainWindow(QMainWindow):
             self._ctrl_drive_modal(modal, action, arg)
             return
         # Ignore input while another window (e.g. a running game) has focus —
-        # SDL reads the pad even when VaultPlay isn't the active window.
-        if not self.isActiveWindow():
+        # SDL reads the pad even when VaultPlay isn't the active window; only
+        # act on it then if the user enabled 'controller works unfocused'.
+        if not self.isActiveWindow() and not self._ctrl_bg_allowed():
             return
 
         if action == "open_settings":
-            self._show_settings()
+            self._ctrl_toggle_settings()
             return
         if action == "focus_search":
+            if self._ctrl_zone == "header" and self.stack.currentIndex() == 0:
+                self._ctrl_set_zone("content")
+                return
             self.stack.setCurrentIndex(0)
-            self._ctrl_set_zone(None)
-            self.library_view.search_box.setFocus()
+            self._ctrl_enter_header("search")
             return
         if action == "back":
             self._ctrl_back()
@@ -2949,15 +3047,36 @@ class MainWindow(QMainWindow):
             self._ctrl_set_zone("sidebar")
             return
         if action == "page_next":
+            if self._ctrl_zone == "content" and self.stack.currentIndex() == 0:
+                self._ctrl_enter_header()
+                return
+            if self._ctrl_zone == "header":
+                self._ctrl_set_zone("content")
+                return
             cw = self._ctrl_content_widget()
             if cw is not None and cw.controller_has_targets():
                 self._ctrl_set_zone("content")
+            return
+
+        # LT / RT / long-press A only act once the focus ring is awake.
+        if action in ("activate_long", "favorite", "collection"):
+            if self._ctrl_zone == "content":
+                cw = self._ctrl_content_widget()
+                fn = getattr(cw, {"activate_long": "controller_long_press",
+                                  "favorite": "controller_favorite",
+                                  "collection": "controller_collection"}[action], None)
+                if fn is not None:
+                    fn()
             return
 
         # direction / activate / context_menu: first input just wakes the
         # focus ring up (console-style) instead of also acting.
         if self._ctrl_zone is None:
             self._ctrl_wake()
+            return
+
+        if self._ctrl_zone == "header":
+            self._ctrl_header_action(action, arg)
             return
 
         if action == "direction":
@@ -2975,7 +3094,9 @@ class MainWindow(QMainWindow):
                 if cw is not None:
                     cw.controller_activate()
         elif action == "context_menu":
-            if self._ctrl_zone == "content" and self.stack.currentIndex() == 0:
+            if self._ctrl_zone == "sidebar":
+                self.sidebar.controller_context_menu()
+            elif self._ctrl_zone == "content" and self.stack.currentIndex() == 0:
                 self.library_view.controller_context_menu()
 
     def _ctrl_content_widget(self):
@@ -3003,6 +3124,7 @@ class MainWindow(QMainWindow):
 
     def _ctrl_set_zone(self, zone: Optional[str]):
         self._ctrl_zone = zone
+        self.library_view.controller_header_set_visible(zone == "header")
         if zone == "sidebar":
             self.sidebar.controller_focus_default()
         else:
@@ -3025,6 +3147,9 @@ class MainWindow(QMainWindow):
     def _ctrl_back(self):
         idx = self.stack.currentIndex()
         if idx == 1:
+            # Carousel inner mode: B steps out of it first.
+            if self.detail_view.controller_back():
+                return
             self._on_detail_back()
             return
         if idx == 2:
@@ -3043,9 +3168,70 @@ class MainWindow(QMainWindow):
         if isinstance(fw, QLineEdit):
             fw.clearFocus()
             return
+        if self._ctrl_zone == "header":
+            self._ctrl_set_zone("content")
+            return
         self.library_view.controller_back()
 
     # ── Menus / dialogs ───────────────────────────────────────────────────
+
+    def _ctrl_send_tab(self, target, backward: bool):
+        key = Qt.Key.Key_Backtab if backward else Qt.Key.Key_Tab
+        mods = (Qt.KeyboardModifier.ShiftModifier if backward
+                else Qt.KeyboardModifier.NoModifier)
+        for etype in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+            QApplication.sendEvent(target, QKeyEvent(etype, key, mods))
+
+    def _on_stack_changed_ctrl(self, index: int):
+        if index == 2 and self._ctrl_cur_index != 2:
+            self._ctrl_return_index = self._ctrl_cur_index
+        self._ctrl_cur_index = index
+
+    def _ctrl_toggle_settings(self):
+        '''Start: open Settings; Start again returns to the previous page
+        (without reloading it) and restores the previous focus zone.'''
+        if self.stack.currentIndex() != 2:
+            self._ctrl_return_zone = self._ctrl_zone
+            self._show_settings()
+            return
+        try:
+            self.settings_view.set_controller_focus_visible(False)
+        except Exception:
+            pass
+        back = self._ctrl_return_index if self._ctrl_return_index in (0, 1, 3) else 0
+        self.stack.setCurrentIndex(back)
+        zone = self._ctrl_return_zone
+        if zone == "content":
+            # Re-show the ring where it was instead of resetting to the default row.
+            self._ctrl_zone = "content"
+            self.sidebar.controller_set_focus_visible(False)
+            cw = self._ctrl_content_widget()
+            if cw is not None:
+                cw.set_controller_focus_visible(True)
+        else:
+            self._ctrl_set_zone(zone)
+
+    def _ctrl_enter_header(self, item=None):
+        self._ctrl_set_zone("header")
+        if item:
+            self.library_view.controller_header_focus_item(item)
+
+    def _ctrl_header_action(self, action: str, arg):
+        lv = self.library_view
+        fw = QApplication.focusWidget()
+        typing = isinstance(fw, QLineEdit)
+        if action == "direction":
+            if typing:
+                fw.clearFocus()
+            if arg in ("left", "right"):
+                lv.controller_header_move(arg)
+            elif arg == "down":
+                self._ctrl_set_zone("content")
+        elif action == "activate":
+            if typing:
+                fw.clearFocus()
+            else:
+                lv.controller_header_activate()
 
     def _ctrl_drive_popup(self, popup, action: str, arg):
         """Route input into an open QMenu / popup panel as key presses."""
@@ -3083,10 +3269,15 @@ class MainWindow(QMainWindow):
             return
         fw = QApplication.focusWidget() or modal
         if action == "direction":
-            if arg in ("up", "left"):
-                fw.focusPreviousChild()
-            elif arg in ("down", "right"):
-                fw.focusNextChild()
+            # focusNextChild()/focusPreviousChild() are protected and raise
+            # RuntimeError on widgets Qt created itself — use Tab/Backtab.
+            if isinstance(fw, QLineEdit) and arg in ("left", "right"):
+                return
+            self._ctrl_send_tab(fw, backward=arg in ("up", "left"))
         elif action == "activate":
             if isinstance(fw, QAbstractButton):
                 fw.click()
+            else:
+                for etype in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+                    QApplication.sendEvent(fw, QKeyEvent(
+                        etype, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier))

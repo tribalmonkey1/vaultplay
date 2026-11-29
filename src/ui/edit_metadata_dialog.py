@@ -66,6 +66,7 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+from ui.widgets import SectionBox
 import json
 import logging
 import shutil
@@ -146,36 +147,6 @@ class _ThumbLoader(QRunnable):
 
 
 # ── Section box (mirrors cogwheel_menu.py / install_dialog.py's SectionBox) ──
-
-class SectionBox(QFrame):
-    def __init__(self, title: str = "", parent=None):
-        super().__init__(parent)
-        self.setStyleSheet(f"""
-            QFrame {{
-                background: {COLORS['surface2']};
-                border: 1px solid {COLORS['border']};
-                border-radius: 10px;
-            }}""")
-        self._inner = QVBoxLayout(self)
-        self._inner.setContentsMargins(16, 12, 16, 14)
-        self._inner.setSpacing(10)
-        if title:
-            lbl = QLabel(title.upper())
-            lbl.setFont(QFont("DM Mono", 8))
-            lbl.setStyleSheet(
-                f"color: {COLORS['text_muted']}; letter-spacing: 2px; {_LABEL_BASE}")
-            self._inner.addWidget(lbl)
-
-    def add(self, widget):
-        self._inner.addWidget(widget)
-        return widget
-
-    def add_separator(self):
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setFixedHeight(1)
-        sep.setStyleSheet(f"background: {COLORS['border']}; border: none;")
-        self._inner.addWidget(sep)
 
 
 def _field_row(label: str, widget: QWidget) -> QWidget:

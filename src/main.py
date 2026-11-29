@@ -96,6 +96,43 @@ import db
 import dbsafety
 from ui.main_window import MainWindow
 
+
+def _load_app_icon():
+    """
+    Build the application QIcon from the assets folder (icon_12/32/48/128 +
+    icon.png at 256). Searches the AppImage layout first, then a flattened
+    layout, then the source checkout (vaultplay/assets next to vaultplay/src).
+    Returns an empty QIcon (and logs a warning) if nothing is found.
+    """
+    from PyQt6.QtGui import QIcon
+
+    candidates = []
+    if _appdir:
+        candidates += [Path(_appdir) / "usr" / "bin" / "assets",
+                       Path(_appdir) / "usr" / "share" / "vaultplay" / "assets"]
+    candidates += [Path(_here) / "assets",              # flattened layout
+                   Path(_here).parent / "assets"]       # source checkout: vaultplay/assets
+    try:
+        candidates.append(Path(_real) / "assets")
+        candidates.append(Path(_real).parent / "assets")
+    except NameError:
+        pass
+
+    for d in candidates:
+        if (d / "icon.png").exists():
+            icon = QIcon()
+            for name in ("icon_12.png", "icon_32.png", "icon_48.png",
+                         "icon_128.png", "icon.png"):
+                p = d / name
+                if p.exists():
+                    icon.addFile(str(p))
+            log.info("App icon loaded from %s", d)
+            return icon
+
+    log.warning("App icon not found in any of: %s", [str(c) for c in candidates])
+    return QIcon()
+
+
 def main():
     _print_system_info()
     _log_phase("main() start")
@@ -119,9 +156,14 @@ def main():
     app = QApplication(sys.argv)
     app.aboutToQuit.connect(thread_guard.shutdown_all)
     app.setApplicationDisplayName("VaultPlay")
-    # setDesktopFileName links this process to the .desktop file so KDE
-    # can match the taskbar entry, pinning, and StartupWMClass correctly.
-    app.setDesktopFileName("VaultPlay")
+    # setDesktopFileName links this process to the .desktop file so KDE/
+    # Wayland can match the taskbar entry, pinning, and icon. It must match
+    # the .desktop file's name (minus extension) EXACTLY, case-sensitive:
+    # the file is vaultplay.desktop, so this is "vaultplay".
+    app.setDesktopFileName("vaultplay")
+    # Window/taskbar icon for every window and dialog. Needed when running
+    # from source (no installed launcher) and as a fallback everywhere else.
+    app.setWindowIcon(_load_app_icon())
     app.setFont(QFont("DM Sans", 11))
 
     # Snapshot the DB BEFORE anything can touch it this session. Skipped if
@@ -140,7 +182,16 @@ def main():
 
     code = app.exec()
     thread_guard.shutdown_all()
-    sys.exit(code)
+    # Leave without Python's normal teardown: freeing PyQt objects during
+    # interpreter shutdown can segfault (sip_api_get_address). Everything has
+    # been saved and the threads stopped by this point.
+    try:
+        logging.shutdown()
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(code)
 
 
 if __name__ == "__main__":

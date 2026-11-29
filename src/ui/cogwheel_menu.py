@@ -62,6 +62,8 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+from ui.widgets import NoScrollComboBox, SectionBox
+from utils import safe_get as _safe_get
 import json
 import logging
 import subprocess
@@ -94,13 +96,6 @@ COMMON_REDISTS = install_mod.COMMON_REDISTS
 _LABEL_BASE = "background: transparent; border: none;"
 
 
-def _safe_get(row, key, default=None):
-    try:
-        return row[key]
-    except (IndexError, KeyError):
-        return default
-
-
 def _is_proton_value(value: str) -> bool:
     """
     Best-effort check of whether a Proton/Wine combo's currently-selected
@@ -119,10 +114,6 @@ def _is_proton_value(value: str) -> bool:
 
 
 # ── Small reusable bits ───────────────────────────────────────────────────────
-
-class NoScrollComboBox(QComboBox):
-    def wheelEvent(self, event):
-        event.ignore()
 
 
 def _label(text: str, muted: bool = False, wrap: bool = False) -> QLabel:
@@ -292,40 +283,6 @@ class InstallPathsDialog(QDialog):
 
 
 # ── Section box (mirrors ui/install_dialog.py's SectionBox styling) ──────────
-
-class SectionBox(QFrame):
-    def __init__(self, title=None, parent=None, subtitle=None):
-        super().__init__(parent)
-        self.setStyleSheet(f"""
-            QFrame {{
-                background: {COLORS['surface2']};
-                border: 1px solid {COLORS['border']};
-                border-radius: 10px;
-            }}""")
-        self._inner = QVBoxLayout(self)
-        self._inner.setContentsMargins(16, 12, 16, 14)
-        self._inner.setSpacing(10)
-        if title:
-            lbl = QLabel(title.upper())
-            lbl.setFont(QFont("DM Mono", 8))
-            lbl.setWordWrap(True)   # long titles wrap instead of running off-screen
-            lbl.setStyleSheet(
-                f"color: {COLORS['text_muted']}; letter-spacing: 2px;"
-                f" {_LABEL_BASE}")
-            self._inner.addWidget(lbl)
-        if subtitle:
-            sub = QLabel(subtitle)
-            sub.setFont(QFont("DM Sans", 10))
-            sub.setWordWrap(True)
-            sub.setStyleSheet(f"color: {COLORS['text_muted']}; {_LABEL_BASE}")
-            self._inner.addWidget(sub)
-
-    def add(self, widget):
-        self._inner.addWidget(widget)
-        return widget
-
-    def inner_layout(self):
-        return self._inner
 
 
 # ── Manage Install dialog: Proton/Wine + Redistributables, one page ──────────
@@ -760,8 +717,6 @@ class ManageInstallDialog(QDialog):
         self._status_lbl.setStyleSheet(
             f"color: {COLORS['danger'] if is_error else '#4ade80'}; {_LABEL_BASE}")
         self.changed.emit(self._game_id)
-
-
 
 
 # ── Cogwheel button + menu ────────────────────────────────────────────────────

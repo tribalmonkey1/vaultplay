@@ -26,6 +26,9 @@ import os
 from pathlib import Path
 from typing import Optional
 
+import platforms
+import emulators
+
 # Use environment variables set by main.py at startup.
 # This guarantees the same absolute path in every thread and every module,
 # regardless of cwd, AppImage mount, or Python's idea of home directory.
@@ -144,7 +147,8 @@ def init_db():
                 folder_name     TEXT NOT NULL UNIQUE,  -- e.g. "PC", "3ds"
                 display_name    TEXT NOT NULL,          -- user-editable label
                 blacklisted     INTEGER DEFAULT 0,      -- 1 = skip scan + hide
-                sort_order      INTEGER DEFAULT 0
+                sort_order      INTEGER DEFAULT 0,
+                platform_type   TEXT NOT NULL DEFAULT 'pc'  -- see platforms.py
             );
 
             CREATE TABLE IF NOT EXISTS game_state (
@@ -458,6 +462,64 @@ def _migrate_db():
         ]:
             if col not in game_cols:
                 conn.execute(sql)
+        # categories.platform — which console (or PC) a category belongs to.
+        # Existing rows get a best-effort guess from the folder name ONCE, when
+        # the column is first added; anything unrecognized stays 'pc'. After
+        # that the value is only ever changed by the user (Settings ->
+        # Categories), never by a scan.
+        cat_cols = {row[1] for row in conn.execute("PRAGMA table_info(categories)").fetchall()}
+        if "platform" in cat_cols and "platform_type" not in cat_cols:
+            # Early builds called this column "platform" - keep the values.
+            conn.execute("ALTER TABLE categories RENAME COLUMN platform TO platform_type")
+        elif "platform_type" not in cat_cols:
+            conn.execute("ALTER TABLE categories ADD COLUMN platform_type TEXT NOT NULL DEFAULT 'pc'")
+            for row in conn.execute("SELECT folder_name FROM categories").fetchall():
+                conn.execute(
+                    "UPDATE categories SET platform_type=? WHERE folder_name=?",
+                    (platforms.guess_platform(row["folder_name"]), row["folder_name"])
+                )
+        # emulator_config - one row per NON-PC platform (keyed by platform, not
+        # by category: two category folders on the same platform share one
+        # config). Seeded with the spec's default ROM extensions and a bare
+        # "{rom}" argument template; emulator paths start blank. INSERT OR
+        # IGNORE means a user's edits are never overwritten, and a platform
+        # added later just gets its row on the next start.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS emulator_config (
+                platform_type      TEXT PRIMARY KEY,  -- matches categories.platform_type
+                emulator_path      TEXT,              -- path to the emulator binary
+                pkg_tool_path      TEXT,              -- PS4 only: ShadPs4Plus PKG Extractor
+                args_template      TEXT,              -- e.g. "{rom}" or "-fullscreen {rom}"
+                rom_extensions     TEXT,              -- JSON list, e.g. [".nsp", ".xci"]
+                save_path_template TEXT,              -- placeholder, unused for now
+                save_notes         TEXT               -- placeholder, unused for now
+            )
+        """)
+        # emulator_id - WHICH emulator the user picked for the platform (a
+        # catalog id from emulators.CATALOG, 'custom', or '' = not chosen).
+        # When the column is first added, existing rows are backfilled ONCE
+        # with the spec's default emulator for that platform; after that only
+        # the user (Settings -> Emulation) changes it.
+        _ec_cols = {row[1] for row in conn.execute("PRAGMA table_info(emulator_config)").fetchall()}
+        _ec_new_col = "emulator_id" not in _ec_cols
+        if _ec_new_col:
+            conn.execute("ALTER TABLE emulator_config ADD COLUMN emulator_id TEXT NOT NULL DEFAULT ''")
+        for _pid in emulators.EMULATOR_PLATFORMS:
+            conn.execute(
+                "INSERT OR IGNORE INTO emulator_config "
+                "(platform_type, emulator_path, pkg_tool_path, args_template, "
+                " rom_extensions, save_path_template, save_notes, emulator_id) "
+                "VALUES (?, '', '', ?, ?, '', '', ?)",
+                (_pid, emulators.DEFAULT_ARGS,
+                 json.dumps(emulators.default_extensions(_pid)),
+                 emulators.default_emulator_id(_pid))
+            )
+            if _ec_new_col:
+                conn.execute(
+                    "UPDATE emulator_config SET emulator_id=? "
+                    "WHERE platform_type=? AND emulator_id=''",
+                    (emulators.default_emulator_id(_pid), _pid)
+                )
         # The install-type override is retired: a chosen type must never be
         # permanent, so every rescan re-detects it. Clear any stale flags.
         conn.execute("UPDATE games SET install_tag_override=0 WHERE install_tag_override=1")
@@ -917,6 +979,7 @@ def clear_database():
             DROP TABLE IF EXISTS game_state;
             DROP TABLE IF EXISTS games;
             DROP TABLE IF EXISTS categories;
+            DROP TABLE IF EXISTS emulator_config;
             DROP TABLE IF EXISTS settings;
         """)
     # Wipe art cache directory
@@ -950,14 +1013,15 @@ def upsert_category(folder_name: str, display_name: str = "", sort_order: int = 
     display_name = display_name or folder_name
     with get_connection() as conn:
         conn.execute("""
-            INSERT INTO categories (folder_name, display_name, sort_order, blacklisted)
-            VALUES (?, ?, ?, 0)
+            INSERT INTO categories (folder_name, display_name, sort_order, blacklisted, platform_type)
+            VALUES (?, ?, ?, 0, ?)
             ON CONFLICT(folder_name) DO UPDATE SET
                 display_name = CASE WHEN categories.display_name = categories.folder_name
                                     THEN excluded.display_name
                                     ELSE categories.display_name END,
                 sort_order   = excluded.sort_order
-        """, (folder_name, display_name, sort_order))
+        """, (folder_name, display_name, sort_order,
+              platforms.guess_platform(folder_name)))
 
 
 def upsert_category_safe(folder_name: str, sort_order: int = 0):
@@ -967,11 +1031,12 @@ def upsert_category_safe(folder_name: str, sort_order: int = 0):
     """
     with get_connection() as conn:
         conn.execute("""
-            INSERT INTO categories (folder_name, display_name, sort_order, blacklisted)
-            VALUES (?, ?, ?, 1)
+            INSERT INTO categories (folder_name, display_name, sort_order, blacklisted, platform_type)
+            VALUES (?, ?, ?, 1, ?)
             ON CONFLICT(folder_name) DO UPDATE SET
                 sort_order = excluded.sort_order
-        """, (folder_name, folder_name, sort_order))
+        """, (folder_name, folder_name, sort_order,
+              platforms.guess_platform(folder_name)))
 
 
 def rename_category(folder_name: str, new_display_name: str):
@@ -988,6 +1053,47 @@ def set_category_blacklisted(folder_name: str, blacklisted: bool):
             "UPDATE categories SET blacklisted=? WHERE folder_name=?",
             (1 if blacklisted else 0, folder_name)
         )
+
+
+def set_category_platform(folder_name: str, platform: str):
+    """Associate a category with a platform id from platforms.PLATFORMS."""
+    if not platforms.is_valid_platform(platform):
+        raise ValueError(f"Invalid platform: {platform!r}")
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE categories SET platform_type=? WHERE folder_name=?",
+            (platform, folder_name)
+        )
+
+
+def get_category_platform(folder_name: Optional[str]) -> str:
+    """Platform id for a category folder. Unknown/missing category -> 'pc',
+    so uncategorized games keep the existing Wine/Proton behavior."""
+    if not folder_name:
+        return platforms.PC
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT platform_type FROM categories WHERE folder_name=?", (folder_name,)
+        ).fetchone()
+    p = row["platform_type"] if row else None
+    return p if platforms.is_valid_platform(p) else platforms.PC
+
+
+def get_game_platform(game_id: int) -> str:
+    """Platform id for a game, via its category."""
+    with get_connection() as conn:
+        row = conn.execute("""
+            SELECT c.platform_type FROM games g
+            LEFT JOIN categories c ON c.folder_name = g.category
+            WHERE g.id = ?
+        """, (game_id,)).fetchone()
+    p = row["platform_type"] if row else None
+    return p if platforms.is_valid_platform(p) else platforms.PC
+
+
+def is_game_pc(game_id: int) -> bool:
+    """The one check later steps use to decide PC flow vs. emulation flow."""
+    return platforms.is_pc(get_game_platform(game_id))
 
 
 def count_blacklisted_games(folder_name: Optional[str] = None) -> dict:
@@ -1222,7 +1328,9 @@ def get_games_missing_metadata() -> list:
             SELECT g.* FROM games g
             LEFT JOIN metadata m ON m.game_id = g.id
             LEFT JOIN categories c ON c.folder_name = g.category
-            WHERE m.game_id IS NULL
+            WHERE (m.game_id IS NULL
+                   OR (m.title IS NULL AND m.sgdb_id IS NULL
+                       AND m.igdb_id IS NULL AND m.steam_app_id IS NULL))
               AND (c.blacklisted IS NULL OR c.blacklisted = 0)
         """).fetchall()
 
@@ -1320,18 +1428,6 @@ def record_install(game_id: int, install_path: str, wine_prefix: str,
         """, (game_id, install_path, wine_prefix, install_method, exe_path,
               game_path, launcher_type, desktop_path, script_path,
               launch_cmd, launch_cwd, launch_icon, proton_version))
-
-
-def set_install_tag_override(game_id: int, install_tag: str):
-    """
-    Persist the user's manual install tag choice and lock it against future scans.
-    Sets install_tag_override=1 so scanner.upsert_game() CASE expression preserves it.
-    """
-    with get_connection() as conn:
-        conn.execute(
-            "UPDATE games SET install_tag=?, install_tag_override=1 WHERE id=?",
-            (install_tag, game_id)
-        )
 
 
 def remove_install(game_id: int):
@@ -1683,6 +1779,140 @@ def add_save_extra_path(game_id: int, source_path: str, canonical_path: str):
             ON CONFLICT(game_id, source_path) DO UPDATE SET
                 canonical_path = excluded.canonical_path
         """, (game_id, source_path, canonical_path))
+
+
+# -- Emulator config (Settings -> Emulation) ----------------------------------
+# One row per non-PC platform. See the emulator_config table in _migrate_db().
+
+_EMULATOR_TEXT_COLS = frozenset({
+    "emulator_path", "pkg_tool_path", "args_template",
+    "save_path_template", "save_notes",
+})
+
+
+def _emulator_cfg_from_row(platform_type: str, row) -> dict:
+    """Row -> plain dict, with sane fallbacks for a missing row or NULL cells."""
+    cfg = {
+        "platform_type":      platform_type,
+        "emulator_id":        "",
+        "emulator_path":      "",
+        "pkg_tool_path":      "",
+        "args_template":      emulators.DEFAULT_ARGS,
+        "rom_extensions":     emulators.default_extensions(platform_type),
+        "save_path_template": "",
+        "save_notes":         "",
+    }
+    if row is None:
+        return cfg
+    for col in _EMULATOR_TEXT_COLS:
+        if row[col] is not None:
+            cfg[col] = row[col]
+    try:
+        if row["emulator_id"] is not None:
+            cfg["emulator_id"] = row["emulator_id"]
+    except (IndexError, KeyError):
+        pass
+    raw = row["rom_extensions"]
+    if raw is not None:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                cfg["rom_extensions"] = emulators.parse_extensions(parsed)
+        except (json.JSONDecodeError, TypeError):
+            pass   # corrupt cell -> keep the defaults, never crash the caller
+    return cfg
+
+
+def get_emulator_config(platform_type: str) -> Optional[dict]:
+    """Config dict for one platform, or None for PC / an unknown platform."""
+    if platform_type not in emulators.EMULATOR_PLATFORMS:
+        return None
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM emulator_config WHERE platform_type=?", (platform_type,)
+        ).fetchone()
+    return _emulator_cfg_from_row(platform_type, row)
+
+
+def get_all_emulator_configs() -> list:
+    """Config dicts for every non-PC platform, in dropdown order (including
+    platforms with no emulator yet)."""
+    with get_connection() as conn:
+        rows = {r["platform_type"]: r
+                for r in conn.execute("SELECT * FROM emulator_config").fetchall()}
+    return [_emulator_cfg_from_row(pid, rows.get(pid))
+            for pid in emulators.EMULATOR_PLATFORMS]
+
+
+def set_emulator_config(platform_type: str, **fields):
+    """
+    Partial update of one platform's emulator config - only the fields passed
+    are written. Accepted: emulator_path, pkg_tool_path, args_template,
+    rom_extensions (a list, or text like ".gba, .gb"), save_path_template,
+    save_notes. Raises ValueError for PC / an unknown platform or field.
+    """
+    if platform_type not in emulators.EMULATOR_PLATFORMS:
+        raise ValueError(f"No emulator config for platform: {platform_type!r}")
+    updates, params = [], []
+    for key, value in fields.items():
+        if key == "rom_extensions":
+            value = json.dumps(emulators.parse_extensions(value))
+        elif key == "emulator_id":
+            value = (value or "").strip()
+            if not emulators.is_valid_choice(platform_type, value):
+                raise ValueError(
+                    f"Unknown emulator {value!r} for platform {platform_type!r}")
+        elif key in _EMULATOR_TEXT_COLS:
+            value = (value or "").strip()
+        else:
+            raise ValueError(f"Unknown emulator_config field: {key!r}")
+        updates.append(f"{key}=?")
+        params.append(value)
+    if not updates:
+        return
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO emulator_config (platform_type) VALUES (?)",
+            (platform_type,)
+        )
+        params.append(platform_type)
+        conn.execute(
+            f"UPDATE emulator_config SET {', '.join(updates)} WHERE platform_type=?",
+            params
+        )
+
+
+def get_rom_extensions(platform_type: str) -> list:
+    """The platform's accepted ROM extensions (e.g. ['.gba', '.gb']); [] for PC."""
+    cfg = get_emulator_config(platform_type)
+    if not cfg:
+        return []
+    exts = list(cfg["rom_extensions"])
+    return exts + [x for x in emulators.install_only_extensions(platform_type) if x not in exts]
+
+
+# -- Helpers for scanner.reclassify_category() --------------------------------
+
+def get_games_in_category(folder_name: str) -> list:
+    """(id, folder_name, nas_path) for every game already in a category."""
+    with get_connection() as conn:
+        return conn.execute(
+            "SELECT id, folder_name, nas_path FROM games WHERE category=?",
+            (folder_name,)
+        ).fetchall()
+
+
+def update_game_classification(game_id: int, file_type: str,
+                               archive_name, size_bytes: int, install_tag: str):
+    """Overwrite how a game was classified (no other column is touched).
+    Used when a category's platform changes, so the games already scanned get
+    the right install_tag without waiting for a full rescan."""
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE games SET file_type=?, archive_name=?, size_bytes=?, "
+            "install_tag=?, install_tag_override=0 WHERE id=?",
+            (file_type, archive_name, size_bytes, install_tag, game_id)
+        )
 
 
 def cache_art(url: str, local_path: str):
@@ -2044,7 +2274,9 @@ def get_best_versions_for_game(game_id: int) -> dict:
         rows = conn.execute("""
             SELECT vt.id, vt.dotted_version, vt.plain_version, vt.date_version,
                    vt.last_checked_at,
-                   (vs.base_url || vt.path || vs.suffix) AS source_url
+                   (vs.base_url || vt.path ||
+                    CASE WHEN vt.is_manual = 1 THEN '' ELSE vs.suffix END
+                   ) AS source_url
             FROM version_trackers vt
             JOIN version_sites vs ON vs.id = vt.site_id
             WHERE vt.game_id = ?

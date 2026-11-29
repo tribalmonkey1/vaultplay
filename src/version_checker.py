@@ -33,6 +33,8 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+from utils import utcnow as _utcnow
+from utils import safe_get as _safe_get
 import logging
 import time
 import datetime
@@ -46,20 +48,6 @@ import version_check as vc
 log = logging.getLogger(__name__)
 
 CHECK_DELAY_SECONDS = 0.5   # between individual HTTP checks in any batch
-
-
-def _safe_get(row, key, default=None):
-    """
-    Safely read a value from a sqlite3.Row.
-    sqlite3.Row supports row["key"] indexing but has no .get() method —
-    calling .get() on one raises AttributeError. This was crashing
-    VersionCheckWorker unconditionally the first time it ran against any
-    real trackers (db.get_all_trackers() returns sqlite3.Row objects).
-    """
-    try:
-        return row[key]
-    except (IndexError, KeyError):
-        return default
 
 
 # ── Shared progress/result signal shapes ─────────────────────────────────────
@@ -233,7 +221,7 @@ class VersionCheckWorker(QThread):
 
         # Stamp last_run_at
         db.set_setting("version_check_last_run_at",
-                       datetime.datetime.utcnow().isoformat())
+                       _utcnow().isoformat())
 
         log.info("VersionCheckWorker done: found=%d checked=%d errors=%d",
                  found, checked, errors)
@@ -375,7 +363,7 @@ def get_next_check_delay_ms() -> Optional[int]:
             return None  # nothing to check yet
         # Stamp now and arm for the full interval
         db.set_setting("version_check_last_run_at",
-                       datetime.datetime.utcnow().isoformat())
+                       _utcnow().isoformat())
         return interval_ms
 
     try:
@@ -386,7 +374,7 @@ def get_next_check_delay_ms() -> Optional[int]:
         return 0
 
     elapsed_ms = int(
-        (datetime.datetime.utcnow() - last_run).total_seconds() * 1000)
+        (_utcnow() - last_run).total_seconds() * 1000)
     remaining  = interval_ms - elapsed_ms
 
     return max(0, remaining)
@@ -399,7 +387,7 @@ def stamp_last_run_at():
     exposed here so MainWindow can stamp it before arming the next timer cycle.
     """
     db.set_setting("version_check_last_run_at",
-                   datetime.datetime.utcnow().isoformat())
+                   _utcnow().isoformat())
 
 
 def _count_all_trackers() -> int:

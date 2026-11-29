@@ -23,6 +23,9 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+from utils import utcnow as _utcnow
+from ui.widgets import SettingsToggle
+from utils import safe_get as _safe_get
 import logging
 from pathlib import Path
 
@@ -38,6 +41,8 @@ from PyQt6.QtGui import QFont, QColor
 import json
 import db
 import dbsafety
+import platforms
+import emulators
 import protondb as protondb_mod
 import scanner
 import update_check
@@ -132,65 +137,6 @@ class SettingsRow(QWidget):
         self.control_layout.addWidget(widget)
 
 
-class SettingsToggle(QWidget):
-    changed = pyqtSignal(bool)
-
-    def __init__(self, checked: bool = False, parent=None):
-        super().__init__(parent)
-        self.setFixedSize(44, 24)
-        self._checked = checked
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        # Controller Support — opt into Qt's native focus/tab chain. A
-        # plain QWidget defaults to NoFocus, which would make this toggle
-        # invisible to focusNextChild()/focusPreviousChild() traversal.
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self._update()
-
-    def _update(self):
-        # Background is drawn in paintEvent for proper antialiasing
-        self.setStyleSheet("")
-        self.update()
-
-    def paintEvent(self, event):
-        from PyQt6.QtGui import QPainter, QBrush, QPen
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        # Draw track background
-        track_color = QColor(COLORS["accent"]) if self._checked else QColor("#3a3f52")
-        p.setBrush(QBrush(track_color))
-        p.setPen(QPen(QColor("#555a70"), 1))
-        p.drawRoundedRect(0, 0, 44, 24, 12, 12)
-        # Draw knob
-        knob_color = QColor("#ffffff") if self._checked else QColor("#aaaaaa")
-        p.setBrush(QBrush(knob_color))
-        p.setPen(Qt.PenStyle.NoPen)
-        x = 23 if self._checked else 3
-        p.drawEllipse(x, 3, 18, 18)
-        p.end()
-
-    def toggle(self):
-        self._checked = not self._checked
-        self._update()
-        self.changed.emit(self._checked)
-
-    def mousePressEvent(self, event):
-        self.toggle()
-
-    def keyPressEvent(self, event):
-        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            self.toggle()
-        else:
-            super().keyPressEvent(event)
-
-    @property
-    def checked(self) -> bool:
-        return self._checked
-
-    def set_checked(self, val: bool):
-        self._checked = val
-        self._update()
-
-
 class PathEdit(QWidget):
     changed = pyqtSignal(str)
 
@@ -243,6 +189,61 @@ class SectionHeader(QWidget):
         layout.addWidget(sep)
 
 
+class FilePathEdit(QWidget):
+    """Line edit + Browse button for picking a single FILE (an emulator
+    binary). `committed` fires with the new text only when the value actually
+    changed - after typing + leaving the field, or after browsing - because
+    editingFinished fires on every focus loss, changed or not."""
+    committed = pyqtSignal(str)
+
+    def __init__(self, value: str = "", placeholder: str = "", parent=None):
+        super().__init__(parent)
+        self._saved = value or ""
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+
+        self.edit = QLineEdit(self._saved)
+        self.edit.setPlaceholderText(placeholder)
+        self.edit.setFont(QFont("DM Mono", 10))
+        self.edit.setStyleSheet(f"color: {COLORS['accent2']};")
+        self.edit.editingFinished.connect(self._on_finished)
+        layout.addWidget(self.edit, 1)
+
+        self.browse_btn = QPushButton("\u2026")
+        self.browse_btn.setFixedSize(30, 30)
+        self.browse_btn.setFont(QFont("DM Sans", 12))
+        self.browse_btn.setToolTip("Browse\u2026")
+        self.browse_btn.clicked.connect(self._browse)
+        layout.addWidget(self.browse_btn)
+
+    def _browse(self):
+        import os
+        current = os.path.expanduser(self.edit.text().strip())
+        start = os.path.dirname(current) if current and os.path.isdir(os.path.dirname(current)) \
+            else str(Path.home())
+        path, _ = QFileDialog.getOpenFileName(self, "Select Emulator", start)
+        if path:
+            self.edit.setText(path)
+            self._on_finished()
+
+    def set_text(self, value: str):
+        """Show a value set by code (e.g. auto-detect) WITHOUT emitting
+        `committed` - the caller has already saved it."""
+        self._saved = (value or "").strip()
+        self.edit.setText(self._saved)
+
+    def _on_finished(self):
+        text = self.edit.text().strip()
+        if text != self._saved:
+            self._saved = text
+            self.committed.emit(text)
+
+    @property
+    def text(self) -> str:
+        return self.edit.text()
+
+
 class ActionButton(QPushButton):
     def __init__(self, text: str, danger: bool = False, parent=None):
         super().__init__(text, parent)
@@ -263,7 +264,6 @@ class ActionButton(QPushButton):
                 color: {'#fca5a5' if danger else COLORS['text']};
             }}
         """)
-
 
 
 # ── Multi-path list widget ────────────────────────────────────────────────────
@@ -441,11 +441,29 @@ class InstallPathList(QWidget):
 
 # ── Settings View ─────────────────────────────────────────────────────────────
 
-def _safe_get(row, key, default=None):
-    try:
-        return row[key]
-    except (IndexError, KeyError):
-        return default
+
+from PyQt6.QtCore import QThread as _QThread, pyqtSignal as _pyqtSignal
+
+
+class _ReclassifyWorker(_QThread):
+    """Runs scanner.reclassify_category() for one category off the UI thread."""
+    done = _pyqtSignal(str, int)   # folder, games updated (-1 = failed)
+
+    def __init__(self, folder: str, parent=None):
+        super().__init__(parent)
+        self._folder = folder
+
+    def run(self):
+        n = -1
+        try:
+            import scanner
+            n = scanner.reclassify_category(
+                self._folder, should_stop=self.isInterruptionRequested)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception(
+                "[SETTINGS] reclassify failed for %s", self._folder)
+        self.done.emit(self._folder, n)
 
 
 class SettingsView(QWidget):
@@ -511,6 +529,8 @@ class SettingsView(QWidget):
             ("🗄  NAS Connection", self._build_nas_page),
             ("📁  Paths",          self._build_paths_page),
             ("🗂  Categories",     self._build_categories_page),
+            ("\U0001F579  Emulation",      self._build_emulation_page),
+            ("\U0001F4C2  Games Folders", self._build_games_folders_page),
             ("🏷  Tags",           self._build_tags_page),
             ("🔑  API Keys",       self._build_api_page),
             ("🍷  Wine / Lutris",  self._build_wine_page),
@@ -580,11 +600,16 @@ class SettingsView(QWidget):
         if hasattr(self, "tags_active_layout"):
             self._refresh_tags_list()
 
+        # Refresh emulator list
+        if hasattr(self, "emu_list_layout"):
+            self._refresh_emulation_list()
+
+        # Refresh games folders list
+        if hasattr(self, "gf_list_layout"):
+            self._refresh_games_folders()
+
         # Refresh last scan result label
         if hasattr(self, "_last_scan_row"):
-            result = db.get_setting("last_scan_result", "Never scanned")
-            self._last_scan_row.findChild(QLabel, "scan_desc").setText(result) if False else None
-            # Update via the stored reference
             if hasattr(self, "_last_scan_desc_lbl"):
                 self._last_scan_desc_lbl.setText(
                     db.get_setting("last_scan_result", "Never scanned")
@@ -986,8 +1011,10 @@ class SettingsView(QWidget):
 
         desc = QLabel(
             "Each subfolder inside your NAS Games path becomes a category filter "
-            "in the sidebar. You can rename categories for display purposes, or "
-            "blacklist them to hide them from the library and skip them during scanning."
+            "in the sidebar. You can rename categories for display purposes, "
+            "blacklist them to hide them from the library and skip them during scanning, "
+            "and set which platform each one is for. PC categories use Wine/Proton; "
+            "every other platform is treated as an emulated console."
         )
         desc.setFont(QFont("DM Sans", 11))
         desc.setStyleSheet(f"color: {COLORS['text_muted']}; padding-bottom: 12px;")
@@ -1094,6 +1121,21 @@ class SettingsView(QWidget):
         )
         row_l.addWidget(name_edit, 1)
 
+        # Platform (PC or a console). The current value is set BEFORE the
+        # signal is connected, so building the row never writes anything.
+        plat_combo = QComboBox()
+        plat_combo.setFont(QFont("DM Sans", 10))
+        plat_combo.setFixedWidth(120)
+        plat_combo.setToolTip("Which platform this category is for")
+        for pid, plabel in platforms.PLATFORMS:
+            plat_combo.addItem(plabel, pid)
+        current_platform = _safe_get(cat, "platform_type", platforms.PC)
+        plat_combo.setCurrentIndex(max(0, plat_combo.findData(current_platform)))
+        plat_combo.currentIndexChanged.connect(
+            lambda _, f=folder, c=plat_combo: self._on_platform_changed(f, c.currentData())
+        )
+        row_l.addWidget(plat_combo)
+
         # Blacklist toggle button
         bl_btn = QPushButton("🚫 Blacklisted" if is_blacklisted else "Blacklist")
         bl_btn.setFont(QFont("DM Sans", 10))
@@ -1136,6 +1178,16 @@ class SettingsView(QWidget):
         if new_name == (old_display or folder):
             return
         db.rename_category(folder, new_name)
+
+    def _on_platform_changed(self, folder: str, platform: str):
+        """currentIndexChanged only fires on a real change (the initial value is
+        set before it's connected), so this writes only when the user picks
+        something different. No list rebuild - the combo is already correct."""
+        if not platform:
+            return
+        db.set_category_platform(folder, platform)
+        self.reload_requested.emit()
+        self._start_reclassify(folder)
 
     def _toggle_blacklist(self, folder_name: str, blacklist: bool):
         if not blacklist:
@@ -1202,6 +1254,724 @@ class SettingsView(QWidget):
         removed = db.purge_blacklisted_games()
         QMessageBox.information(self, "Remove Blacklisted Entries",
                                 f"Removed {removed} entries.")
+        self.reload_requested.emit()
+
+    # ── Emulation ─────────────────────────────────────────────────────────────────────
+
+    def _build_emulation_page(self) -> QScrollArea:
+        scroll, layout = self._scrollable_page("Emulation")
+
+        desc = QLabel(
+            "One entry per console, shared by every category set to that "
+            "platform. Pick which emulator to use — VaultPlay then looks for "
+            "it on this computer (PATH, Flatpak, AppImages in Applications / "
+            "Downloads / Emulators folders) and fills in the program path. "
+            "Choose Custom for anything else; the path can also be a command "
+            "such as \"flatpak run <app-id>\". {rom} in the arguments is "
+            "replaced with the game's path when it launches. Changes save as "
+            "soon as you leave a field."
+        )
+        desc.setFont(QFont("DM Sans", 11))
+        desc.setStyleSheet(f"color: {COLORS['text_muted']}; padding-bottom: 12px;")
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(12)
+        self.emu_detect_all_btn = ActionButton("Detect all emulators")
+        self.emu_detect_all_btn.setToolTip(
+            "Look for every chosen emulator that has no path yet. Paths you "
+            "already set are never changed.")
+        self.emu_detect_all_btn.clicked.connect(self._emu_detect_all)
+        bar.addWidget(self.emu_detect_all_btn)
+        self.emu_detect_all_lbl = QLabel("")
+        self.emu_detect_all_lbl.setFont(QFont("DM Sans", 10))
+        self.emu_detect_all_lbl.setStyleSheet(f"color: {COLORS['text_muted']};")
+        self.emu_detect_all_lbl.setWordWrap(True)
+        bar.addWidget(self.emu_detect_all_lbl, 1)
+        layout.addLayout(bar)
+
+        layout.addWidget(SectionHeader("Platforms"))
+
+        self.emu_list_container = QWidget()
+        self.emu_list_container.setStyleSheet("background: transparent;")
+        self.emu_list_layout = QVBoxLayout(self.emu_list_container)
+        self.emu_list_layout.setContentsMargins(0, 0, 0, 0)
+        self.emu_list_layout.setSpacing(10)
+        layout.addWidget(self.emu_list_container)
+
+        self._refresh_emulation_list()
+
+        layout.addStretch()
+        return scroll
+
+    def _refresh_emulation_list(self):
+        while self.emu_list_layout.count():
+            item = self.emu_list_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        for cfg in db.get_all_emulator_configs():
+            self.emu_list_layout.addWidget(self._make_emulation_card(cfg))
+
+    @staticmethod
+    def _emu_path_status(path: str, inert: bool = False) -> tuple:
+        """(text, color) for the status badge. Advisory only - nothing is
+        blocked by it. Understands plain paths, commands on PATH and
+        'flatpak run <id>'."""
+        text, level = emulators.command_status(path, inert)
+        color = {"ok": "#4ade80", "warn": COLORS["accent"],
+                 "bad": COLORS["danger"]}.get(level, COLORS["text_muted"])
+        return text, color
+
+    @staticmethod
+    def _emu_args_warning(args: str) -> str:
+        if args.strip() and "{rom}" not in args:
+            return ("⚠ No {rom} in the arguments — the game's path "
+                    "won't be passed to the emulator.")
+        if not args.strip():
+            return ("⚠ Arguments are empty — the game's path "
+                    "won't be passed to the emulator.")
+        return ""
+
+    def _make_emulation_card(self, cfg: dict) -> QWidget:
+        pid = cfg["platform_type"]
+        inert = emulators.is_inert(pid)
+        current_id = cfg.get("emulator_id", "") or ""
+
+        card = QWidget()
+        card.setObjectName("emuCard")
+        card.setStyleSheet(f"""
+            QWidget#emuCard {{
+                background: {COLORS['surface2']};
+                border: 1px solid {COLORS['border']};
+                border-radius: 8px;
+            }}
+        """)
+        v = QVBoxLayout(card)
+        v.setContentsMargins(14, 12, 14, 12)
+        v.setSpacing(8)
+
+        def _plain(lbl, color, size=9, mono=True):
+            lbl.setFont(QFont("DM Mono" if mono else "DM Sans", size))
+            lbl.setStyleSheet(f"color: {color}; background: transparent; border: none;")
+            return lbl
+
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        title = QLabel(platforms.platform_label(pid))
+        title.setFont(QFont("DM Sans", 12, QFont.Weight.Medium))
+        title.setStyleSheet(f"color: {COLORS['text']}; background: transparent; border: none;")
+        head.addWidget(title)
+        head.addStretch()
+        status_text, status_color = self._emu_path_status(cfg["emulator_path"], inert)
+        status = _plain(QLabel(status_text), status_color)
+        head.addWidget(status)
+        v.addLayout(head)
+
+        def _row(label_text, widget):
+            r = QHBoxLayout()
+            r.setSpacing(10)
+            r.setContentsMargins(0, 0, 0, 0)
+            r.addWidget(_plain(QLabel(label_text), COLORS["text_muted"]))
+            r.itemAt(0).widget().setFixedWidth(118)
+            r.addWidget(widget, 1)
+            v.addLayout(r)
+
+        def _text_edit(value, placeholder=""):
+            e = QLineEdit(value)
+            e.setFont(QFont("DM Mono", 10))
+            e.setPlaceholderText(placeholder)
+            e.setStyleSheet(f"color: {COLORS['accent2']};")
+            return e
+
+        # Which emulator. The saved choice is set BEFORE the signal is
+        # connected, so building the card never writes anything.
+        combo = QComboBox()
+        combo.setFont(QFont("DM Sans", 10))
+        combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        for eid, label in emulators.choices_for(pid):
+            combo.addItem(label, eid)
+        combo.setCurrentIndex(max(0, combo.findData(current_id)))
+        _row("Emulator", combo)
+
+        note_text = emulators.choice_note(pid, current_id)
+        choice_note = _plain(QLabel(note_text), COLORS["text_muted"], size=10, mono=False)
+        choice_note.setWordWrap(True)
+        choice_note.setVisible(bool(note_text))
+        v.addWidget(choice_note)
+
+        path_edit = FilePathEdit(
+            cfg["emulator_path"],
+            "Path to the program, or a command like: flatpak run <app-id>")
+        detect_btn = ActionButton("Detect")
+        detect_btn.setToolTip("Look for the chosen emulator on this computer")
+        path_holder = QWidget()
+        path_holder.setStyleSheet("background: transparent;")
+        ph = QHBoxLayout(path_holder)
+        ph.setContentsMargins(0, 0, 0, 0)
+        ph.setSpacing(6)
+        ph.addWidget(path_edit, 1)
+        ph.addWidget(detect_btn)
+        _row("Program", path_holder)
+
+        detect_lbl = _plain(QLabel(""), COLORS["text_muted"], size=10, mono=False)
+        detect_lbl.setWordWrap(True)
+        detect_lbl.setVisible(False)
+        v.addWidget(detect_lbl)
+
+        ui = {"pid": pid, "inert": inert, "combo": combo, "note_lbl": choice_note,
+              "path_edit": path_edit, "detect_btn": detect_btn,
+              "detect_lbl": detect_lbl, "status": status}
+        detect_btn.setEnabled(not inert and emulators.get_entry(pid, current_id) is not None)
+
+        combo.currentIndexChanged.connect(lambda _i, u=ui: self._emu_on_choice(u))
+        path_edit.committed.connect(lambda text, u=ui: self._emu_on_path(u, text))
+        detect_btn.clicked.connect(
+            lambda _=False, u=ui: self._emu_detect_one(u, clear_if_missing=False))
+
+        widgets = [combo, path_edit.edit, path_edit.browse_btn, detect_btn]
+
+        if pid == "ps4":
+            pkg_edit = FilePathEdit(cfg["pkg_tool_path"], "Path to ShadPs4Plus PKG Extractor")
+            pkg_edit.committed.connect(
+                lambda text, p=pid: self._emu_commit(p, "pkg_tool_path", text))
+            _row("PKG extractor", pkg_edit)
+            widgets += [pkg_edit.edit, pkg_edit.browse_btn]
+
+        # Where this console's games are copied to when installed.
+        import console_games as _cg
+        _inst_saved = {"v": _cg.get_platform_install_path(pid)}
+        inst_edit = _text_edit(
+            _inst_saved["v"], "Default: the install paths in Settings → Paths")
+        inst_btn = QPushButton("…")
+        inst_btn.setFixedSize(30, 30)
+        inst_btn.setFont(QFont("DM Sans", 12))
+        inst_btn.setToolTip("Browse…")
+        inst_holder = QWidget()
+        inst_holder.setStyleSheet("background: transparent;")
+        ih = QHBoxLayout(inst_holder)
+        ih.setContentsMargins(0, 0, 0, 0)
+        ih.setSpacing(6)
+        ih.addWidget(inst_edit, 1)
+        ih.addWidget(inst_btn)
+        _row("Copy games to", inst_holder)
+
+        def _commit_inst(p=pid, e=inst_edit, st=_inst_saved):
+            # editingFinished fires on every focus loss; write only on a change.
+            text = e.text().strip()
+            if text != st["v"]:
+                _cg.set_platform_install_path(p, text)
+                st["v"] = text
+
+        def _browse_inst(p=pid, e=inst_edit):
+            import os
+            cur = os.path.expanduser(e.text().strip())
+            start = cur if cur and os.path.isdir(cur) else str(Path.home())
+            picked = QFileDialog.getExistingDirectory(
+                self, f"Where to copy {platforms.platform_label(p)} games", start)
+            if picked:
+                e.setText(picked)
+                _commit_inst()
+
+        inst_edit.editingFinished.connect(_commit_inst)
+        inst_btn.clicked.connect(_browse_inst)
+
+        # Console save backup: the emulator's save folder is moved into the
+        # Save Backup location and linked back, like PC game saves.
+        import console_saves as _cs
+        from PyQt6.QtWidgets import QMessageBox
+        if _cs.supports(pid) and not inert:
+            sv_saved = {"v": _cs.get_override(pid)}
+            sv_edit = _text_edit(sv_saved["v"], "Detected automatically - or type a folder")
+            sv_btn = QPushButton("…")
+            sv_btn.setFixedSize(30, 30)
+            sv_btn.setFont(QFont("DM Sans", 12))
+            sv_btn.setToolTip("Browse…")
+            sv_holder = QWidget()
+            sv_holder.setStyleSheet("background: transparent;")
+            sh = QHBoxLayout(sv_holder)
+            sh.setContentsMargins(0, 0, 0, 0)
+            sh.setSpacing(6)
+            sh.addWidget(sv_edit, 1)
+            sh.addWidget(sv_btn)
+            _row("Save folder", sv_holder)
+            bk_saved = {"v": _cs.get_backup_override(pid)}
+            bk_edit = _text_edit(
+                bk_saved["v"],
+                f"Default: <Save Backup location>/{_cs.default_backup_label(pid)}")
+            _row("Backup folder", bk_edit)
+
+            def _bk_commit(p=pid, e=bk_edit, st=bk_saved):
+                text = e.text().strip()
+                if text != st["v"]:
+                    _cs.set_backup_override(p, text)
+                    st["v"] = text
+                _sv_refresh()
+
+            bk_edit.editingFinished.connect(_bk_commit)
+            widgets.append(bk_edit)
+            sv_lbl = _plain(QLabel(""), COLORS["text_muted"], size=9, mono=False)
+            sv_lbl.setWordWrap(True)
+            v.addWidget(sv_lbl)
+            sv_act = ActionButton("Back up && link saves")
+            sv_row = QHBoxLayout()
+            sv_row.addStretch()
+            sv_row.addWidget(sv_act)
+            v.addLayout(sv_row)
+
+            def _sv_refresh(p=pid, lbl=sv_lbl, b=sv_act):
+                st = _cs.status(p)
+                lbl.setText(st["message"])
+                ok = st["state"] == "linked"
+                lbl.setStyleSheet(
+                    f"color: {'#4ade80' if ok else COLORS['text_muted']}; "
+                    "background: transparent; border: none;")
+                lbl.setVisible(bool(st["message"]))
+                b.setEnabled(st["state"] in ("ready", "missing_link", "conflict"))
+
+            def _sv_commit(p=pid, e=sv_edit, st=sv_saved):
+                text = e.text().strip()
+                if text != st["v"]:
+                    _cs.set_override(p, text)
+                    st["v"] = text
+                _sv_refresh()
+
+            def _sv_browse(p=pid, e=sv_edit):
+                import os
+                cur = os.path.expanduser(e.text().strip())
+                found = _cs.find_save_dir(p)
+                start = cur if cur and os.path.isdir(cur) else (
+                    str(found[0].parent) if found else str(Path.home()))
+                picked = QFileDialog.getExistingDirectory(
+                    self, f"{platforms.platform_label(p)} save folder", start)
+                if picked:
+                    e.setText(picked)
+                    _sv_commit()
+
+            def _sv_run(p=pid):
+                res = _cs.link(p)
+                if res["state"] == "conflict":
+                    ans = QMessageBox.question(
+                        self, "Save backup",
+                        res["message"] + "\n\nKeep the backup and link to it? "
+                        "Your current folder is kept next to it, renamed "
+                        "(nothing is deleted).")
+                    if ans == QMessageBox.StandardButton.Yes:
+                        res = _cs.link(p, prefer="backup")
+                    else:
+                        _sv_refresh()
+                        return
+                if not res["ok"]:
+                    QMessageBox.warning(self, "Save backup", res["message"])
+                _sv_refresh()
+
+            sv_edit.editingFinished.connect(_sv_commit)
+            sv_btn.clicked.connect(_sv_browse)
+            sv_act.clicked.connect(lambda _=False: _sv_run())
+            combo.currentIndexChanged.connect(lambda _=0: _sv_refresh())
+            _sv_refresh()
+            widgets += [sv_edit, sv_btn, sv_act]
+
+        args_edit = _text_edit(cfg["args_template"], "{rom}")
+        _row("Arguments", args_edit)
+        args_warn = _plain(QLabel(self._emu_args_warning(cfg["args_template"])),
+                           COLORS["accent"], size=9, mono=False)
+        args_warn.setWordWrap(True)
+        args_warn.setVisible(bool(args_warn.text()))
+        v.addWidget(args_warn)
+
+        ext_edit = _text_edit(emulators.format_extensions(cfg["rom_extensions"]),
+                              ".ext, .ext")
+        _row("ROM file types", ext_edit)
+        widgets += [args_edit, ext_edit]
+
+        args_edit.editingFinished.connect(
+            lambda p=pid, e=args_edit, w=args_warn: self._emu_on_args(p, e, w))
+        ext_edit.editingFinished.connect(
+            lambda p=pid, e=ext_edit: self._emu_on_extensions(p, e))
+
+        note = emulators.platform_note(pid)
+        if note:
+            note_lbl = _plain(QLabel(note), COLORS["text_muted"], size=10, mono=False)
+            note_lbl.setWordWrap(True)
+            v.addWidget(note_lbl)
+
+        if not inert:
+            reset_row = QHBoxLayout()
+            reset_row.addStretch()
+            reset_btn = ActionButton("Reset arguments && file types")
+            reset_btn.clicked.connect(
+                lambda _=False, p=pid, a=args_edit, e=ext_edit, w=args_warn:
+                    self._emu_reset_defaults(p, a, e, w))
+            reset_row.addWidget(reset_btn)
+            v.addLayout(reset_row)
+            widgets.append(reset_btn)
+
+        if inert:
+            for w in widgets:
+                w.setEnabled(False)
+
+        return card
+
+    def _emu_commit(self, pid: str, field: str, value) -> bool:
+        """Write one emulator_config field, but only if it actually changed.
+        Returns True if something was written."""
+        cfg = db.get_emulator_config(pid)
+        if cfg is None:
+            return False
+        if field == "rom_extensions":
+            new = emulators.parse_extensions(value)
+        else:
+            new = (value or "").strip()
+        if cfg.get(field) == new:
+            return False
+        db.set_emulator_config(pid, **{field: new})
+        return True
+
+    def _emu_refresh_status(self, ui):
+        text, color = self._emu_path_status(ui["path_edit"].text.strip(), ui["inert"])
+        ui["status"].setText(text)
+        ui["status"].setStyleSheet(
+            f"color: {color}; background: transparent; border: none;")
+
+    def _emu_set_detect_msg(self, ui, text: str, ok: bool):
+        lbl = ui["detect_lbl"]
+        lbl.setText(text)
+        lbl.setStyleSheet(
+            f"color: {'#4ade80' if ok else COLORS['accent']}; "
+            "background: transparent; border: none;")
+        lbl.setVisible(bool(text))
+
+    def _emu_on_path(self, ui, text):
+        self._emu_commit(ui["pid"], "emulator_path", text)
+        self._emu_refresh_status(ui)
+        ui["detect_lbl"].setVisible(False)
+
+    def _emu_on_choice(self, ui):
+        """The user picked a different emulator: save it, then look for it."""
+        pid = ui["pid"]
+        eid = ui["combo"].currentData() or ""
+        if not self._emu_commit(pid, "emulator_id", eid):
+            return
+        note = emulators.choice_note(pid, eid)
+        ui["note_lbl"].setText(note)
+        ui["note_lbl"].setVisible(bool(note))
+        is_catalog = emulators.get_entry(pid, eid) is not None
+        ui["detect_btn"].setEnabled(is_catalog and not ui["inert"])
+        if not is_catalog:
+            # "Not chosen" / "Custom": nothing to look for; keep whatever path is set.
+            ui["detect_lbl"].setVisible(False)
+            return
+        # The old path belonged to the previous emulator, so replace it with
+        # what we find - or clear it if we find nothing.
+        self._emu_detect_one(ui, clear_if_missing=True)
+
+    def _emu_detect_one(self, ui, clear_if_missing: bool):
+        pid = ui["pid"]
+        cfg = db.get_emulator_config(pid) or {}
+        eid = cfg.get("emulator_id", "")
+        entry = emulators.get_entry(pid, eid)
+        if entry is None:
+            return
+        from PyQt6.QtWidgets import QApplication
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            emulators.clear_detection_cache()
+            found = emulators.detect_emulator(pid, eid)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if found:
+            self._emu_commit(pid, "emulator_path", found["command"])
+            ui["path_edit"].set_text(found["command"])
+            self._emu_set_detect_msg(
+                ui, f"Found {entry['name']} ({found['source']}).", True)
+        else:
+            if clear_if_missing:
+                self._emu_commit(pid, "emulator_path", "")
+                ui["path_edit"].set_text("")
+            self._emu_set_detect_msg(
+                ui, f"Couldn't find {entry['name']} automatically. Use Browse…, "
+                    "or type its path (Flatpak: flatpak run <app-id>).", False)
+        self._emu_refresh_status(ui)
+
+    def _emu_detect_all(self):
+        """Fill in the path for every chosen emulator that has none yet.
+        A path that is already set is never overwritten."""
+        from PyQt6.QtWidgets import QApplication
+        found_n, missing, kept = 0, [], 0
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            emulators.clear_detection_cache()
+            for cfg in db.get_all_emulator_configs():
+                pid = cfg["platform_type"]
+                entry = emulators.get_entry(pid, cfg.get("emulator_id", ""))
+                if entry is None:
+                    continue
+                if cfg["emulator_path"].strip():
+                    kept += 1
+                    continue
+                found = emulators.detect_emulator(pid, entry["id"])
+                if found:
+                    db.set_emulator_config(pid, emulator_path=found["command"])
+                    found_n += 1
+                else:
+                    missing.append(f"{platforms.platform_label(pid)} ({entry['name']})")
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._refresh_emulation_list()
+        parts = [f"Found {found_n}."]
+        if kept:
+            parts.append(f"{kept} already had a path.")
+        if missing:
+            parts.append("Not found: " + ", ".join(missing) + ".")
+        self.emu_detect_all_lbl.setText(" ".join(parts))
+
+    def _emu_on_args(self, pid, edit, warn_lbl):
+        self._emu_commit(pid, "args_template", edit.text())
+        warn_lbl.setText(self._emu_args_warning(edit.text()))
+        warn_lbl.setVisible(bool(warn_lbl.text()))
+
+    def _emu_on_extensions(self, pid, edit):
+        self._emu_commit(pid, "rom_extensions", edit.text())
+        # Show what was actually stored (lowercased, dots added, de-duplicated).
+        tidy = emulators.format_extensions(edit.text())
+        if tidy != edit.text():
+            edit.setText(tidy)
+
+    def _emu_reset_defaults(self, pid, args_edit, ext_edit, warn_lbl):
+        """Put this platform's arguments and ROM file types back to the
+        shipped defaults. Does not touch the emulator choice or path."""
+        db.set_emulator_config(
+            pid,
+            args_template=emulators.DEFAULT_ARGS,
+            rom_extensions=emulators.default_extensions(pid),
+        )
+        args_edit.setText(emulators.DEFAULT_ARGS)
+        ext_edit.setText(emulators.format_extensions(emulators.default_extensions(pid)))
+        warn_lbl.setText("")
+        warn_lbl.setVisible(False)
+
+    # -- Games Folders -----------------------------------------------------------
+
+    def _build_games_folders_page(self) -> QScrollArea:
+        scroll, layout = self._scrollable_page("Games Folders")
+
+        desc = QLabel(
+            "Where each category's games are scanned from. By default that is "
+            "the category's own folder under the NAS Games Path - and for "
+            "Switch, its \"titles\" subfolder (the layout a NUT server needs) "
+            "when that folder exists. If you ever restructure, type or browse "
+            "to the new folder here: an absolute path, or one relative to the "
+            "category folder. Leave a field empty to use the default. "
+            "Changes apply on the next scan."
+        )
+        desc.setFont(QFont("DM Sans", 11))
+        desc.setStyleSheet(f"color: {COLORS['text_muted']}; padding-bottom: 12px;")
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(12)
+        self.gf_check_btn = ActionButton("Check folders")
+        self.gf_check_btn.setToolTip("Look at the disk and show whether each folder exists")
+        self.gf_check_btn.clicked.connect(self._gf_check_all)
+        bar.addWidget(self.gf_check_btn)
+        self.gf_rescan_btn = ActionButton("Rescan now")
+        self.gf_rescan_btn.clicked.connect(self._gf_rescan)
+        bar.addWidget(self.gf_rescan_btn)
+        self.gf_msg_lbl = QLabel("")
+        self.gf_msg_lbl.setFont(QFont("DM Sans", 10))
+        self.gf_msg_lbl.setStyleSheet(f"color: {COLORS['text_muted']};")
+        self.gf_msg_lbl.setWordWrap(True)
+        bar.addWidget(self.gf_msg_lbl, 1)
+        layout.addLayout(bar)
+
+        layout.addWidget(SectionHeader("Categories"))
+
+        self.gf_list_container = QWidget()
+        self.gf_list_container.setStyleSheet("background: transparent;")
+        self.gf_list_layout = QVBoxLayout(self.gf_list_container)
+        self.gf_list_layout.setContentsMargins(0, 0, 0, 0)
+        self.gf_list_layout.setSpacing(10)
+        layout.addWidget(self.gf_list_container)
+
+        self._gf_cards = []
+        self._refresh_games_folders()
+
+        layout.addStretch()
+        return scroll
+
+    def _refresh_games_folders(self):
+        import games_roots
+        while self.gf_list_layout.count():
+            item = self.gf_list_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self._gf_cards = []
+        try:
+            cats = games_roots.list_categories()
+        except Exception as e:
+            log.warning("Games Folders: could not read categories: %s", e)
+            cats = []
+        if not cats:
+            empty = QLabel("No categories yet. Set the NAS Games Path and run a scan first.")
+            empty.setFont(QFont("DM Sans", 11))
+            empty.setStyleSheet(f"color: {COLORS['text_muted']};")
+            self.gf_list_layout.addWidget(empty)
+            return
+        nas = db.get_setting("nas_path", "")
+        for cat in cats:
+            self.gf_list_layout.addWidget(self._make_games_folder_card(cat, nas))
+
+    def _make_games_folder_card(self, cat: dict, nas: str) -> QWidget:
+        import os
+        import games_roots
+        folder = cat["folder_name"]
+        pid = cat["platform_type"]
+        state = {"saved": cat["games_path"]}
+
+        card = QWidget()
+        card.setObjectName("gfCard")
+        card.setStyleSheet(f"""
+            QWidget#gfCard {{
+                background: {COLORS['surface2']};
+                border: 1px solid {COLORS['border']};
+                border-radius: 8px;
+            }}
+        """)
+        v = QVBoxLayout(card)
+        v.setContentsMargins(14, 12, 14, 12)
+        v.setSpacing(8)
+
+        def _plain(lbl, color, size=9, mono=True):
+            lbl.setFont(QFont("DM Mono" if mono else "DM Sans", size))
+            lbl.setStyleSheet(f"color: {color}; background: transparent; border: none;")
+            return lbl
+
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        title_text = cat["display_name"] + ("  (blacklisted)" if cat["blacklisted"] else "")
+        title = QLabel(title_text)
+        title.setFont(QFont("DM Sans", 12, QFont.Weight.Medium))
+        title.setStyleSheet(f"color: {COLORS['text']}; background: transparent; border: none;")
+        head.addWidget(title)
+        head.addStretch()
+        head.addWidget(_plain(QLabel(platforms.platform_label(pid)), COLORS["text_muted"]))
+        v.addLayout(head)
+
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        edit = QLineEdit(state["saved"])
+        edit.setFont(QFont("DM Mono", 10))
+        edit.setStyleSheet(f"color: {COLORS['accent2']};")
+        edit.setPlaceholderText("Default")
+        row.addWidget(edit, 1)
+        browse = QPushButton("…")
+        browse.setFixedSize(30, 30)
+        browse.setFont(QFont("DM Sans", 12))
+        browse.setToolTip("Browse…")
+        row.addWidget(browse)
+        reset = ActionButton("Use default")
+        row.addWidget(reset)
+        v.addLayout(row)
+
+        status = _plain(QLabel(""), COLORS["text_muted"], size=9)
+        status.setWordWrap(True)
+        v.addWidget(status)
+
+        def _show_default():
+            status.setText("Default: " + games_roots.default_hint(nas, folder, pid))
+            status.setStyleSheet(
+                f"color: {COLORS['text_muted']}; background: transparent; border: none;")
+
+        def _show_custom():
+            status.setText("Scanning: " + state["saved"])
+            status.setStyleSheet(
+                f"color: {COLORS['text_muted']}; background: transparent; border: none;")
+
+        (_show_custom if state["saved"] else _show_default)()
+
+        def _commit():
+            # editingFinished fires on every focus loss; write only on a real change.
+            text = edit.text().strip()
+            if text == state["saved"]:
+                return
+            games_roots.set_games_path(folder, text)
+            state["saved"] = text
+            (_show_custom if text else _show_default)()
+            self.gf_msg_lbl.setText("Saved. Rescan for it to take effect.")
+
+        def _browse():
+            cur = os.path.expanduser(edit.text().strip() or nas or "")
+            start = cur if cur and os.path.isdir(cur) else str(Path.home())
+            picked = QFileDialog.getExistingDirectory(
+                self, f"Games folder for {cat['display_name']}", start)
+            if picked:
+                edit.setText(picked)
+                _commit()
+
+        def _reset():
+            edit.setText("")
+            _commit()
+
+        edit.editingFinished.connect(_commit)
+        browse.clicked.connect(_browse)
+        reset.clicked.connect(_reset)
+
+        self._gf_cards.append({
+            "folder": folder, "pid": pid, "status": status,
+            "saved": lambda s=state: s["saved"],
+        })
+        return card
+
+    def _gf_check_all(self):
+        import games_roots
+        nas = db.get_setting("nas_path", "")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            for c in getattr(self, "_gf_cards", []):
+                text, ok = games_roots.check_text(nas, c["folder"], c["pid"], c["saved"]())
+                c["status"].setText(text)
+                c["status"].setStyleSheet(
+                    f"color: {'#4ade80' if ok else COLORS['danger']}; "
+                    "background: transparent; border: none;")
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def _gf_rescan(self):
+        nas = db.get_setting("nas_path", "")
+        if nas and nas.strip() not in ("", "/"):
+            self.rescan_requested.emit(nas)
+            self.gf_msg_lbl.setText("Scan started…")
+        else:
+            self.gf_msg_lbl.setText("Set the NAS Games Path first (NAS Connection).")
+
+    # -- Re-classify a category's games after its platform changes -------------
+
+    def _start_reclassify(self, folder: str):
+        """Games already scanned into this category keep their old install type
+        until the next scan - re-classify them now, off the UI thread."""
+        from PyQt6.QtWidgets import QApplication
+        workers = getattr(self, "_reclass_workers", None)
+        if workers is None:
+            workers = self._reclass_workers = []
+        w = _ReclassifyWorker(folder, self)
+        w.done.connect(self._on_reclassify_done)
+
+        def _cleanup(w=w):
+            if w in self._reclass_workers:
+                self._reclass_workers.remove(w)
+            w.deleteLater()
+        w.finished.connect(_cleanup)
+        app = QApplication.instance()
+        if app is not None:
+            # Never let the app exit with this thread still running.
+            app.aboutToQuit.connect(
+                lambda w=w: (w.requestInterruption(), w.wait(3000)))
+        workers.append(w)
+        w.start()
+
+    def _on_reclassify_done(self, folder: str, count: int):
         self.reload_requested.emit()
 
     # ── Tags ─────────────────────────────────────────────────────────────────
@@ -1581,6 +2351,63 @@ class SettingsView(QWidget):
                                "Default Wine Prefix Mode",
                                "Per-game prefixes keep games isolated from each other.",
                                prefix_combo)
+
+        layout.addSpacing(24)
+        layout.addWidget(SectionHeader("Wine Drives"))
+        drives_note = QLabel(
+            "New Wine prefixes map your external drives as D:, E:, ... Wine reads "
+            "every mapped drive when it starts, so a failing disk can make installs "
+            "hang. Turn a drive off to keep it out of Wine. The list comes from the "
+            "system mount table - nothing is read from the drives themselves."
+        )
+        drives_note.setFont(QFont("DM Sans", 11))
+        drives_note.setStyleSheet(f"color: {COLORS['text_muted']}; padding-bottom: 8px;")
+        drives_note.setWordWrap(True)
+        layout.addWidget(drives_note)
+        drives_holder = QWidget()
+        drives_lay = QVBoxLayout(drives_holder)
+        drives_lay.setContentsMargins(0, 0, 0, 0)
+        drives_lay.setSpacing(0)
+        layout.addWidget(drives_holder)
+
+        def _toggle_drive(path, mapped):
+            import installer as _inst
+            ex = set(_inst.excluded_mounts())
+            if mapped:
+                ex.discard(path)
+            else:
+                ex.add(path)
+            _inst.set_excluded_mounts(ex)
+            if not mapped:
+                _inst.unmap_excluded_drives()
+
+        def _fill_drives():
+            import installer as _inst
+            while drives_lay.count():
+                item = drives_lay.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.setParent(None)
+                    w.deleteLater()
+            mounts = _inst.list_candidate_mounts()
+            excluded = set(_inst.excluded_mounts())
+            if not mounts:
+                empty = QLabel("No external drives found under /run/media, /mnt or /media.")
+                empty.setFont(QFont("DM Sans", 11))
+                empty.setStyleSheet(f"color: {COLORS['text_muted']};")
+                drives_lay.addWidget(empty)
+                return
+            for mpath, fstype in mounts:
+                toggle = SettingsToggle(str(mpath) not in excluded)
+                toggle.changed.connect(lambda v, p=str(mpath): _toggle_drive(p, v))
+                row = SettingsRow(mpath.name, f"{mpath}  ({fstype}) - map as a Wine drive")
+                row.add_control(toggle)
+                drives_lay.addWidget(row)
+
+        drives_refresh = QPushButton("Refresh drive list")
+        drives_refresh.clicked.connect(lambda _=False: _fill_drives())
+        layout.addWidget(drives_refresh, alignment=Qt.AlignmentFlag.AlignLeft)
+        _fill_drives()
 
         layout.addSpacing(24)
         layout.addWidget(SectionHeader("Installed Proton / Wine Versions"))
@@ -2308,6 +3135,25 @@ class SettingsView(QWidget):
                                "How often to check for new games while the app is running",
                                interval_combo)
 
+        workers_combo = QComboBox()
+        _cur_workers = db.get_setting("scan_workers", "8") or "8"
+        _opts = [("1 (one at a time)", "1"), ("2", "2"), ("4", "4"), ("6", "6"),
+                 ("8 (default)", "8"), ("12", "12"), ("16", "16")]
+        if _cur_workers not in [v for _l, v in _opts]:
+            _opts.append((_cur_workers, _cur_workers))
+        for label, val in _opts:
+            workers_combo.addItem(label, val)
+        workers_combo.setCurrentIndex(max(0, workers_combo.findData(_cur_workers)))
+        workers_combo.currentIndexChanged.connect(
+            lambda: self._save("scan_workers", workers_combo.currentData())
+        )
+        self._make_setting_row(layout, "scan_workers",
+                               "Parallel Scan Workers",
+                               "How many game folders are scanned at the same time. "
+                               "Higher is faster on a NAS; lower it (or use 1) if the NAS "
+                               "or network struggles during a scan. Applies from the next scan.",
+                               workers_combo)
+
         layout.addSpacing(24)
         layout.addWidget(SectionHeader("Library Filters"))
 
@@ -2340,6 +3186,22 @@ class SettingsView(QWidget):
         self._last_scan_desc_lbl.setFont(QFont("DM Sans", 10))
         self._last_scan_desc_lbl.setStyleSheet(f"color: {COLORS['text_muted']}; padding: 0 0 8px 0;")
         layout.addWidget(self._last_scan_desc_lbl)
+
+        full_rescan_row = SettingsRow(
+            "Full Rescan",
+            "A normal scan skips games whose files haven't changed. A full rescan "
+            "re-reads every game (it also runs by itself once a week).")
+        full_rescan_btn = ActionButton("Full Rescan")
+
+        def _full_rescan():
+            nas = db.get_setting("nas_path", "")
+            if nas and nas.strip() not in ("", "/"):
+                db.set_setting("scan_force_full", "true")
+                self.rescan_requested.emit(nas)
+
+        full_rescan_btn.clicked.connect(lambda: _full_rescan())
+        full_rescan_row.add_control(full_rescan_btn)
+        layout.addWidget(full_rescan_row)
 
         layout.addSpacing(24)
         layout.addWidget(SectionHeader("Metadata (Cover Art & Game Info)"))
@@ -3222,7 +4084,7 @@ class SettingsView(QWidget):
         try:
             dt = datetime.datetime.fromisoformat(
                 last_run.replace("T", " ")[:19])
-            delta = (datetime.datetime.utcnow() - dt).days
+            delta = (_utcnow() - dt).days
             if delta == 0:
                 label = "Today"
                 color = "#4ade80"
@@ -3576,7 +4438,7 @@ class SettingsView(QWidget):
             import datetime
             try:
                 dt = datetime.datetime.fromisoformat(last_at.replace("T", " ")[:19])
-                delta = (datetime.datetime.utcnow() - dt).total_seconds()
+                delta = (_utcnow() - dt).total_seconds()
                 if delta < 60:
                     label = "Just now"
                 elif delta < 3600:
@@ -3668,7 +4530,7 @@ class SettingsView(QWidget):
             self._on_changelog_fetched(release)
 
         import datetime
-        db.set_setting("update_check_last_at", datetime.datetime.utcnow().isoformat())
+        db.set_setting("update_check_last_at", _utcnow().isoformat())
 
         if update_check.is_update_available(self.APP_VERSION, release["tag"]):
             db.set_setting("update_available_tag", release["tag"])
@@ -3808,12 +4670,15 @@ class SettingsView(QWidget):
         ("D-pad / Left Stick", "Move between items"),
         ("A", "Select / confirm"),
         ("B", "Back / cancel"),
-        ("Y", "Open a tile's right-click menu"),
+        ("A (hold)", "Multi-select a tile (like a mouse long-press)"),
+        ("Y", "Open the right-click menu for a tile or sidebar collection"),
+        ("LT", "Add the focused game (or selection) to favorites"),
+        ("RT", "Add the focused game (or selection) to a collection"),
         ("LB", "Jump to the sidebar"),
-        ("RB", "Jump to the main content (or into a settings page's own controls)"),
-        ("Right Stick", "Scroll the current page"),
-        ("Start", "Open Settings"),
-        ("Back / Select", "Jump to search"),
+        ("RB", "Toggle between the library and the header bar \u2014 sort, search, notifications, scan (left/right to choose, A to use)"),
+        ("Right Stick", "Scroll the current page (Up/Down then continue from there)"),
+        ("Start", "Open Settings; press again to return to where you were"),
+        ("Back / Select", "Jump to the header bar"),
     ]
 
     def _build_controller_page(self) -> QScrollArea:
@@ -3871,6 +4736,27 @@ class SettingsView(QWidget):
                                "Turn off to stop VaultPlay from reading gamepad "
                                "input entirely.",
                                ctrl_toggle)
+
+        bg_toggle = SettingsToggle(
+            db.get_setting("controller_background_input", "false") == "true")
+
+        def _on_bg_toggle(v):
+            self._save("controller_background_input", "true" if v else "false")
+            try:
+                main_win = self.window()
+                if hasattr(main_win, "_apply_controller_setting"):
+                    main_win._apply_controller_setting()
+            except Exception:
+                pass
+
+        bg_toggle.changed.connect(_on_bg_toggle)
+        self._make_setting_row(layout, "controller_background_input",
+                               "Controller works when window is unfocused",
+                               "Keep reading gamepad input while another window "
+                               "has focus (e.g. while a game is running). Off by "
+                               "default so a game's own controller input doesn't "
+                               "also drive VaultPlay.",
+                               bg_toggle)
 
         status_row = SettingsRow(
             "Detected Controller",

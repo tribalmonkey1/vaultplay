@@ -122,6 +122,7 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+from utils import utcnow as _utcnow
 import datetime
 import json
 import logging
@@ -547,7 +548,7 @@ def add_item(title: str, release_date: str = "", notes: str = "",
         "developer":    (developer or "").strip(),
         "publisher":    (publisher or "").strip(),
         "genres":       list(genres) if genres else [],
-        "created_at":   datetime.datetime.utcnow().isoformat(),
+        "created_at":   _utcnow().isoformat(),
     }
 
     def _apply(data):

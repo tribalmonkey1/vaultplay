@@ -45,6 +45,7 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+from utils import utcnow as _utcnow
 import datetime
 import logging
 import os
@@ -264,7 +265,7 @@ class PlaytimeWatcher(QThread):
 
     # ── main ──────────────────────────────────────────────────────────────
     def run(self):
-        start = datetime.datetime.utcnow() - datetime.timedelta(
+        start = _utcnow() - datetime.timedelta(
             seconds=self._elapsed_seconds)
         log.info("[PLAYTIME] Session started: game_id=%d  wine_bin=%s  prefix=%s"
                  "  elapsed_at_attach=%.0fs",
@@ -282,7 +283,7 @@ class PlaytimeWatcher(QThread):
                      self._game_id)
             return
 
-        end     = datetime.datetime.utcnow()
+        end     = _utcnow()
         elapsed = (end - start).total_seconds()
         minutes = int(elapsed / 60)
 

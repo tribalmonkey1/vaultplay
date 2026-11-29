@@ -65,6 +65,8 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+from gamematch import norm_title as _norm_title
+from utils import clean_subprocess_env as _clean_subprocess_env
 import json
 import logging
 import os
@@ -372,21 +374,6 @@ _EDITION_WORDS = {
 }
 
 
-def _norm_title(t: str) -> str:
-    """Loose comparison key: lowercase, drop (..)/[..] tags (scene/version
-    junk), '&'→'and', punctuation out, leading 'the' and edition words
-    ('GOTY', 'Remastered', 'Definitive'...) out."""
-    t = (t or "").lower()
-    t = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", t)
-    t = t.replace("&", " and ")
-    t = t.replace("game of the year", " ")
-    t = re.sub(r"[^a-z0-9]+", " ", t).strip()
-    words = [w for w in t.split() if w not in _EDITION_WORDS]
-    if words and words[0] == "the":
-        words = words[1:]
-    return " ".join(words)
-
-
 def _gog_search_product_id(title: str) -> Optional[int]:
     try:
         resp = SESSION.get(GOG_SEARCH_URL,
@@ -495,17 +482,6 @@ def _find_ytdlp_cli() -> Optional[str]:
              os.path.expanduser("~/.local/bin")]
     path = os.pathsep.join([os.environ.get("PATH", "")] + extra)
     return shutil.which("yt-dlp", path=path)
-
-
-def _clean_subprocess_env() -> dict:
-    """Environment for running the system yt-dlp from inside an AppImage:
-    the AppImage's bundled Python/libs (PYTHONHOME, LD_LIBRARY_PATH, ...)
-    must not leak into the user's own yt-dlp script."""
-    env = dict(os.environ)
-    if env.get("APPDIR"):
-        for k in ("PYTHONHOME", "PYTHONPATH", "LD_LIBRARY_PATH", "LD_PRELOAD"):
-            env.pop(k, None)
-    return env
 
 
 def _ytdlp_cli_search(exe: str, query: str, n: int = 5) -> list:

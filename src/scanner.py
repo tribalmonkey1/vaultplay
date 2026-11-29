@@ -28,11 +28,13 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+from utils import utcnow as _utcnow
 import os, re, logging, datetime, time, subprocess
 from pathlib import Path
 from typing import Optional
 
 import db
+import platforms
 
 log = logging.getLogger(__name__)
 
@@ -460,6 +462,62 @@ def _peek_zip(path):
         return None
 
 
+# ── Archive listing: one tool, asked once ─────────────────────────────────────
+# 7-Zip reads .7z, .rar (RAR4 and RAR5), .zip and multi-volume sets (start at
+# the first volume), so a single `7z l` call replaces the old chain of rarfile
+# -> unrar -> 7z (up to three attempts, each with its own timeout, per RAR).
+# The old per-format readers above are only used when 7-Zip isn't installed.
+# Results are cached for the length of one scan, so classifying a game and then
+# reading its version doesn't open the same archive twice.
+_PEEK_CACHE: dict = {}
+_NO_7Z = object()
+_7Z_TIMEOUT = 20
+
+
+def _peek_with_7zip(path):
+    """Entry names, None if unreadable, or _NO_7Z if 7-Zip isn't installed."""
+    import shutil as _shutil
+    binary = _shutil.which("7z") or _shutil.which("7zz") or _shutil.which("7za")
+    if not binary:
+        return _NO_7Z
+    try:
+        r = subprocess.run([binary, "l", "-slt", "-y", str(path)],
+                           capture_output=True, text=True, timeout=_7Z_TIMEOUT,
+                           stdin=subprocess.DEVNULL)
+    except Exception as e:
+        log.debug("7z listing error for %s: %s", path, e)
+        return None
+    if r.returncode not in (0, 1):
+        log.debug("7z listing failed for %s (rc=%d): %s", path, r.returncode, r.stderr[:200])
+        return None
+    names = re.findall(r"^Path = (.+)$", r.stdout, re.MULTILINE)
+    if names and names[0] in (str(path), Path(path).name):
+        names = names[1:]          # the first "Path =" is the archive itself
+    return names or None
+
+
+def _make_cached_peek(legacy, legacy_first=False):
+    def peek(path):
+        key = str(path)
+        if key in _PEEK_CACHE:
+            return _PEEK_CACHE[key]
+        names = legacy(path) if legacy_first else None
+        if not names:
+            found = _peek_with_7zip(path)
+            if found is _NO_7Z:                     # 7-Zip not installed
+                names = names if legacy_first else legacy(path)
+            else:
+                names = found
+        _PEEK_CACHE[key] = names
+        return names
+    return peek
+
+
+_peek_7z = _make_cached_peek(_peek_7z)
+_peek_rar = _make_cached_peek(_peek_rar)
+_peek_zip = _make_cached_peek(_peek_zip, legacy_first=True)    # stdlib zipfile is local and instant
+
+
 def _prefer_non_addon(paths: list) -> list:
     """
     Filter out files whose name matches an update/DLC/crackfix keyword
@@ -558,8 +616,75 @@ def format_size(size_bytes):
 
 # ── Game folder detection ──────────────────────────────────────────────────────
 
-def _has_game_files(folder_path: Path) -> bool:
-    """True if this folder directly contains archives, ISOs, or game EXEs."""
+# ── Emulated (console) categories ─────────────────────────────────────────────
+# A console category never peeks inside archives, never mounts an .iso and
+# never looks for .exe files: a game folder is one that holds a ROM / disc
+# image of a type configured for that platform (Settings -> Emulation), an
+# archive, or - for platforms whose games are folders (PS3, Wii U) - a launch
+# file nested somewhere inside.
+
+_ARCHIVE_EXTS = (".rar", ".7z", ".zip")
+_NESTED_LAUNCH_FILES = {
+    "ps3":  {"names": ("eboot.bin",), "exts": ()},
+    "wiiu": {"names": (), "exts": (".rpx",)},
+}
+_NESTED_MAX_DEPTH = 4
+
+
+def _is_rom_file(name: str, rom_exts) -> bool:
+    n = name.lower()
+    return any(n.endswith(x) for x in (rom_exts or ()))
+
+
+def _nested_launch_file(folder_path: Path, platform: Optional[str]) -> Optional[Path]:
+    """Shallowest EBOOT.BIN / .rpx (etc.) inside folder_path, or None."""
+    spec = _NESTED_LAUNCH_FILES.get(platform or "")
+    if not spec:
+        return None
+    from collections import deque
+    queue = deque([(folder_path, 0)])
+    while queue:
+        current, depth = queue.popleft()
+        entries = _safe_scandir(current)
+        for e in entries:
+            try:
+                if e.is_file(follow_symlinks=False):
+                    n = e.name.lower()
+                    if n in spec["names"] or (spec["exts"] and n.endswith(spec["exts"])):
+                        return Path(e.path)
+            except OSError:
+                continue
+        if depth < _NESTED_MAX_DEPTH:
+            for e in entries:
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        queue.append((Path(e.path), depth + 1))
+                except OSError:
+                    continue
+    return None
+
+
+def _has_console_game_files(folder_path: Path, platform: str, rom_exts) -> bool:
+    try:
+        for e in _safe_scandir(folder_path):
+            if not e.is_file(follow_symlinks=False):
+                continue
+            n = e.name.lower()
+            if (_is_rom_file(n, rom_exts) or n.endswith(_ARCHIVE_EXTS)
+                    or re.search(r"\.7z\.\d+$", n)):
+                return True
+    except OSError:
+        pass
+    return _nested_launch_file(folder_path, platform) is not None
+
+
+def _has_game_files(folder_path: Path, platform: Optional[str] = None,
+                    rom_exts=None) -> bool:
+    """True if this folder directly contains archives, ISOs, or game EXEs.
+    For a console platform: ROMs of the configured types, archives, or a
+    nested launch file instead (see above)."""
+    if platform and not platforms.is_pc(platform):
+        return _has_console_game_files(folder_path, platform, rom_exts)
     try:
         for e in _safe_scandir(folder_path):
             if not e.is_file(follow_symlinks=False):
@@ -574,8 +699,38 @@ def _has_game_files(folder_path: Path) -> bool:
     return False
 
 
-def classify_folder(folder_path: Path) -> dict:
-    """Classify a game folder → file_type, install_tag, archive_name, size_bytes."""
+def _classify_emulated_folder(folder_path: Path, platform: str, rom_exts) -> dict:
+    """Console game folder: install_tag is always "emulator". Nothing is peeked
+    or mounted, so it can never be flagged corrupted."""
+    info = {"file_type": "loose", "install_tag": "emulator",
+            "archive_name": None, "size_bytes": 0, "corrupted": False}
+    if not _path_is_real(folder_path):
+        return info
+    try:
+        has_rom = any(
+            e.is_file(follow_symlinks=False) and _is_rom_file(e.name, rom_exts)
+            for e in _safe_scandir(folder_path))
+        if not has_rom and _nested_launch_file(folder_path, platform) is None:
+            for finder, ftype in ((_find_primary_rar, "rar"),
+                                  (_find_primary_7z, "7zip"),
+                                  (_find_primary_zip, "zip")):
+                arc = finder(folder_path)
+                if arc:
+                    info["file_type"] = ftype
+                    info["archive_name"] = arc.name
+                    break
+        info["size_bytes"] = get_folder_size(folder_path)
+    except Exception as e:
+        log.debug("_classify_emulated_folder error %s: %s", folder_path, e)
+    return info
+
+
+def classify_folder(folder_path: Path, platform: Optional[str] = None,
+                    rom_exts=None) -> dict:
+    """Classify a game folder → file_type, install_tag, archive_name, size_bytes.
+    A console platform takes the emulator path instead (no archive peeking)."""
+    if platform and not platforms.is_pc(platform):
+        return _classify_emulated_folder(folder_path, platform, rom_exts or [])
     if not _path_is_real(folder_path):
         return {"file_type": "loose", "install_tag": "portable",
                 "archive_name": None, "size_bytes": 0}
@@ -714,7 +869,7 @@ def _scan_addons_for_game(game_folder: Path, game_id: int,
     Prunes any previously-registered addon whose backing file/folder is no
     longer present on this scan pass.
     """
-    scan_started_at = datetime.datetime.utcnow().isoformat(sep=" ", timespec="seconds")
+    scan_started_at = _utcnow().isoformat(sep=" ", timespec="seconds")
     exclude_files = _base_archive_group(game_folder, base_archive_name)
 
     try:
@@ -780,6 +935,164 @@ def _scan_addons_for_game(game_folder: Path, game_id: int,
 
 # ── Recursive game finder (up to 3 levels inside a category) ──────────────────
 
+# ── Skip games that haven't changed ───────────────────────────────────────────
+# A game folder's fingerprint is a hash of the names, sizes and modified times
+# of everything in it (two levels down, so update/ and dlc/ subfolders count),
+# plus the console's file-type settings. Same fingerprint as last scan and the
+# game already in the library -> nothing is opened, peeked or sized again.
+# Fingerprints live in their own table and are written once, at the end of a
+# completed scan. A full rescan (Settings > Scan & Cache, or automatically every
+# 7 days) ignores them.
+SCAN_FP_VERSION = "1"        # bump when classification changes: forces one full re-read
+_FP_FULL_EVERY_DAYS = 7
+_FP = {"old": {}, "new": {}, "full": True, "skipped": 0}
+
+
+def _fp_begin():
+    full = (db.get_setting("scan_force_full", "false") == "true")
+    try:
+        last = datetime.datetime.fromisoformat(db.get_setting("scan_last_full", "") or "")
+        if (datetime.datetime.now() - last).days >= _FP_FULL_EVERY_DAYS:
+            full = True
+    except ValueError:
+        full = True
+    old = {}
+    try:
+        with db.get_connection() as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS scan_fingerprints "
+                         "(nas_path TEXT PRIMARY KEY, sig TEXT NOT NULL)")
+            if not full:
+                old = {r[0]: r[1] for r in
+                       conn.execute("SELECT nas_path, sig FROM scan_fingerprints")}
+    except Exception as e:
+        log.warning("[SCAN] fingerprints unavailable, doing a full scan: %s", e)
+        full = True
+    if not old:
+        full = True
+    _FP.update(old=old, new={}, full=full, skipped=0)
+    _PEEK_CACHE.clear()
+    _pool_shutdown()
+    log.info("[SCAN] %s scan (%d fingerprints loaded), up to %d workers",
+             "full" if full else "incremental", len(old), _scan_workers())
+
+
+def _fp_end():
+    try:
+        with db.get_connection() as conn:
+            conn.execute("DELETE FROM scan_fingerprints")
+            conn.executemany("INSERT OR REPLACE INTO scan_fingerprints (nas_path, sig) VALUES (?, ?)",
+                             list(_FP["new"].items()))
+        if _FP["full"]:
+            db.set_setting("scan_last_full", datetime.datetime.now().isoformat())
+            db.set_setting("scan_force_full", "false")
+        log.info("[SCAN] %d unchanged games skipped, %d fingerprints saved",
+                 _FP["skipped"], len(_FP["new"]))
+    except Exception as e:
+        log.warning("[SCAN] could not save fingerprints: %s", e)
+    _pool_shutdown()
+    _PEEK_CACHE.clear()
+
+
+def _fp_signature(folder_path: Path, counters: dict, depth: int = 2) -> str:
+    """"" when the folder can't be listed (never cached)."""
+    import hashlib
+    try:
+        os.scandir(folder_path).close()
+    except OSError:
+        return ""
+    h = hashlib.sha1()
+    h.update(("%s|%s|%s" % (SCAN_FP_VERSION, counters.get("platform"),
+                            ",".join(sorted(counters.get("rom_exts") or [])))).encode())
+
+    def walk(p, d):
+        try:
+            entries = sorted(os.scandir(p), key=lambda e: e.name)
+        except OSError:
+            h.update(("!" + str(p)).encode())
+            return
+        for e in entries:
+            try:
+                st = e.stat(follow_symlinks=False)
+                isdir = e.is_dir(follow_symlinks=False)
+            except OSError:
+                h.update((e.name + "|?").encode())
+                continue
+            h.update(("%s|%d|%d|%d\n" % (e.name, isdir, 0 if isdir else st.st_size,
+                                          st.st_mtime_ns)).encode())
+            if isdir and d > 0:
+                walk(e.path, d - 1)
+
+    walk(folder_path, depth)
+    return h.hexdigest()
+
+
+# ── Parallel scanning ─────────────────────────────────────────────────────────
+# Game folders directly inside a category are scanned by a small thread pool: the work is
+# almost all waiting (NAS listings, archive peeks), so threads overlap it. Each job gets its
+# own counters (merged afterwards); the database layer opens a fresh connection per call.
+import threading as _threading
+from concurrent.futures import ThreadPoolExecutor as _TPE
+
+_CTR_LOCK = _threading.Lock()
+_TL = _threading.local()
+_POOL = {"pool": None, "workers": 0}
+_ACCUMULATORS = ("new", "updated", "errors", "new_game_ids", "corrupted_games")
+
+
+def _scan_workers() -> int:
+    try:
+        n = int((db.get_setting("scan_workers", "8") or "8").strip())
+    except (ValueError, TypeError):
+        n = 8
+    return max(1, min(16, n))
+
+
+def _scan_pool():
+    """The shared pool, or None when running one at a time (or inside a worker)."""
+    if getattr(_TL, "busy", False):
+        return None
+    if _POOL["pool"] is None:
+        n = _scan_workers()
+        if n <= 1:
+            return None
+        _POOL["pool"] = _TPE(max_workers=n, thread_name_prefix="vp-scan")
+        _POOL["workers"] = n
+    return _POOL["pool"]
+
+
+def _pool_shutdown():
+    p, _POOL["pool"] = _POOL["pool"], None
+    if p is not None:
+        p.shutdown(wait=True)
+
+
+def _entry_job(path, category, depth, new_set, existing, counters):
+    """One game folder (or IP-group folder) with its own counters. Returns them."""
+    _TL.busy = True
+    local = {k: v for k, v in counters.items() if k not in _ACCUMULATORS}
+    local.update(new=0, updated=0, errors=[])
+    try:
+        if _has_game_files(path, local.get("platform"), local.get("rom_exts")):
+            _register_console_folder(path, category, new_set, existing, local)
+        elif depth > 0:
+            _find_games_in(path, category, depth - 1, new_set, existing, local)
+    except Exception as e:
+        log.error("Error scanning %s: %s", path, e)
+        local["errors"].append(f"{path.name}: {e}")
+    finally:
+        _TL.busy = False
+    return local
+
+
+def _merge_counters(dst: dict, src: dict) -> None:
+    dst["new"] += src["new"]
+    dst["updated"] += src["updated"]
+    dst["errors"].extend(src["errors"])
+    for k in ("new_game_ids", "corrupted_games"):
+        if src.get(k):
+            dst.setdefault(k, []).extend(src[k])
+
+
 def _find_games_in(folder_path: Path, category: str, depth: int,
                    new_set: set, existing: set, counters: dict):
     """
@@ -796,7 +1109,32 @@ def _find_games_in(folder_path: Path, category: str, depth: int,
     except Exception:
         return
 
-    found_any = False
+    # Console categories: ROM / disc-image files directly in this folder are
+    # games too (not just subfolders).
+    _loose_found = False
+    if counters.get("rom_exts") and platforms.is_console(counters.get("platform")):
+        try:
+            _files = sorted(
+                (e for e in _safe_scandir(folder_path)
+                 if e.is_file(follow_symlinks=False)),
+                key=lambda e: e.name.lower())
+        except Exception:
+            _files = []
+        for _f in _files:
+            if _is_rom_file(_f.name, counters["rom_exts"]):
+                _register_rom_file(Path(_f.path), category, new_set, existing, counters)
+                _loose_found = True
+
+    _arch_found = False
+    if platforms.is_console(counters.get("platform")):
+        for _name, _first, _ftype, _size in _console_archive_units(folder_path):
+            _register_archive_file(_name, _first, _ftype, _size, category,
+                                   new_set, existing, counters)
+            _arch_found = True
+
+    found_any = _loose_found or _arch_found
+    _par_jobs = []
+    _par_pool = _scan_pool() if depth > 0 else None
     for entry in entries:
         name = entry.name
         path = Path(entry.path)
@@ -805,13 +1143,26 @@ def _find_games_in(folder_path: Path, category: str, depth: int,
             log.debug("Skipping: %s", path)
             continue
 
-        if _has_game_files(path):
-            _register_game(path, category, new_set, existing, counters)
+        if _par_pool is not None:
+            _par_jobs.append(_par_pool.submit(_entry_job, path, category, depth,
+                                              new_set, existing, counters))
+            found_any = True
+            continue
+
+        if _has_game_files(path, counters.get("platform"), counters.get("rom_exts")):
+            _register_console_folder(path, category, new_set, existing, counters)
             found_any = True
         elif depth > 0:
             # Recurse deeper (e.g. /Baldur's Gate/BG3/)
             _find_games_in(path, category, depth - 1, new_set, existing, counters)
             found_any = True
+
+    for _f in _par_jobs:
+        try:
+            _merge_counters(counters, _f.result())
+        except Exception as e:
+            log.error("Scan worker failed: %s", e)
+            counters["errors"].append(str(e))
 
     # If nothing game-like found at any depth, register the folder itself
     # (handles loose-file games with no recognised extensions)
@@ -820,12 +1171,164 @@ def _find_games_in(folder_path: Path, category: str, depth: int,
             _register_game(folder_path, category, new_set, existing, counters)
 
 
+# ── Console archives: one archive file = one game ────────────────────────────
+# A console games folder often holds many games as separate archives
+# (GBA/Pokemon Emerald.zip, 3ds/Pokemon/Pokemon X.rar, ...). PC games are one
+# folder per game; console ones are not, so each archive is its own game.
+_ARCHIVE_PART_RE = re.compile(r"^(.*?)[.\-_ ]?part0*(\d+)\.rar$", re.IGNORECASE)
+_ARCHIVE_7Z_VOL_RE = re.compile(r"^(.*)\.7z\.(\d+)$", re.IGNORECASE)
+
+
+def _archive_unit(name: str):
+    """(game name, is first volume, file type) for an archive file name, or None."""
+    low = name.lower()
+    m = _ARCHIVE_PART_RE.match(name)
+    if m:
+        return m.group(1), int(m.group(2)) == 1, "rar"
+    m = _ARCHIVE_7Z_VOL_RE.match(name)
+    if m:
+        return m.group(1), int(m.group(2)) == 1, "7zip"
+    for ext, ftype in ((".rar", "rar"), (".7z", "7zip"), (".zip", "zip")):
+        if low.endswith(ext):
+            return name[:-len(ext)], True, ftype
+    return None
+
+
+def _console_archive_units(folder_path: Path) -> list:
+    """[(game name, first-volume Path, file type, total size)] - multi-part
+    archives count once."""
+    groups = {}
+    try:
+        for e in _safe_scandir(folder_path):
+            if not e.is_file(follow_symlinks=False):
+                continue
+            unit = _archive_unit(e.name)
+            if not unit:
+                continue
+            stem, first, ftype = unit
+            g = groups.setdefault(stem, {"first": None, "type": ftype, "size": 0, "any": None})
+            try:
+                g["size"] += e.stat().st_size
+            except OSError:
+                pass
+            g["any"] = g["any"] or Path(e.path)
+            if first:
+                g["first"] = Path(e.path)
+    except OSError:
+        return []
+    out = []
+    for stem in sorted(groups, key=str.lower):
+        g = groups[stem]
+        out.append((stem, g["first"] or g["any"], g["type"], g["size"]))
+    return out
+
+
+def _register_archive_file(name: str, path: Path, ftype: str, size: int,
+                           category: str, new_set: set, existing: set, counters: dict):
+    """An archive holding one console game. nas_path points at the archive."""
+    try:
+        game_id = db.upsert_game(
+            folder_name  = name,
+            nas_path     = str(path),
+            display_name = folder_display_name(name),
+            file_type    = ftype,
+            archive_name = path.name,
+            size_bytes   = size,
+            install_tag  = "emulator",
+            category     = category,
+        )
+        new_set.add(name)
+        if name in existing:
+            counters["updated"] += 1
+        else:
+            counters["new"] += 1
+            counters.setdefault("new_game_ids", []).append(game_id)
+            log.info("New game (archive): %s in %s", name, category)
+    except Exception as e:
+        log.error("Error registering %s: %s", path, e)
+        counters["errors"].append(f"{name}: {e}")
+
+
+def _register_console_folder(path: Path, category: str,
+                             new_set: set, existing: set, counters: dict):
+    """A folder that directly holds game files. One archive (or none) = the
+    folder is the game, as before. Several archives = a folder of games (an
+    IP folder like 3ds/Pokemon/): each archive is its own game."""
+    if platforms.is_console(counters.get("platform")):
+        units = _console_archive_units(path)
+        if len(units) >= 2:
+            for name, first, ftype, size in units:
+                _register_archive_file(name, first, ftype, size, category,
+                                       new_set, existing, counters)
+            for e in sorted(_safe_scandir(path), key=lambda e: e.name.lower()):
+                if (e.is_file(follow_symlinks=False)
+                        and _is_rom_file(e.name, counters.get("rom_exts"))):
+                    _register_rom_file(Path(e.path), category, new_set, existing, counters)
+            return
+    _register_game(path, category, new_set, existing, counters)
+
+
+def _register_rom_file(file_path: Path, category: str,
+                       new_set: set, existing: set, counters: dict):
+    """A ROM / disc image sitting loose in a console games folder is a game on
+    its own (Switch .xci / .nsp / .nsz files in Switch/titles, for example).
+    The game's name is the file name without its extension and nas_path points
+    at the file itself. Install copies just that file."""
+    name = file_path.stem
+    try:
+        size = file_path.stat().st_size
+    except OSError:
+        size = 0
+    try:
+        game_id = db.upsert_game(
+            folder_name  = name,
+            nas_path     = str(file_path),
+            display_name = folder_display_name(name),
+            file_type    = "loose",
+            archive_name = None,
+            size_bytes   = size,
+            install_tag  = "emulator",
+            category     = category,
+        )
+        new_set.add(name)
+        if name in existing:
+            counters["updated"] += 1
+        else:
+            counters["new"] += 1
+            counters.setdefault("new_game_ids", []).append(game_id)
+            log.info("New game (single file): %s in %s", name, category)
+    except Exception as e:
+        log.error("Error registering %s: %s", file_path, e)
+        counters["errors"].append(f"{name}: {e}")
+
+
 def _register_game(folder_path: Path, category: str,
                    new_set: set, existing: set, counters: dict):
+    """Register a game folder - or, if nothing in it changed since the last
+    scan, just mark it as seen."""
+    name = folder_path.name
+    sig = _fp_signature(folder_path, counters)
+    key = str(folder_path)
+    if (sig and not _FP["full"] and name in existing and _FP["old"].get(key) == sig):
+        new_set.add(name)
+        counters["updated"] += 1
+        with _CTR_LOCK:
+            _FP["skipped"] += 1
+        _FP["new"][key] = sig
+        return
+    errors_before = len(counters["errors"])
+    _register_game_full(folder_path, category, new_set, existing, counters)
+    if sig and len(counters["errors"]) == errors_before:
+        _FP["new"][key] = sig
+
+
+def _register_game_full(folder_path: Path, category: str,
+                        new_set: set, existing: set, counters: dict):
     folder_name  = folder_path.name
     display_name = folder_display_name(folder_name)
     try:
-        info = classify_folder(folder_path)
+        info = classify_folder(folder_path, counters.get("platform"),
+                               counters.get("rom_exts"))
         game_id = db.upsert_game(
             folder_name  = folder_name,
             nas_path     = str(folder_path),
@@ -867,13 +1370,41 @@ def _register_game(folder_path: Path, category: str,
         # alongside the base game — runs on every scan pass (not just new
         # games), so newly-added updates for already-installed games are
         # caught the same way new games are, without a separate rescan.
-        try:
-            _scan_addons_for_game(folder_path, game_id, info["archive_name"])
-        except Exception as e:
-            log.error("Error scanning addons for %s: %s", folder_path, e)
+        if platforms.is_pc(counters.get("platform")):
+            try:
+                _scan_addons_for_game(folder_path, game_id, info["archive_name"])
+            except Exception as e:
+                log.error("Error scanning addons for %s: %s", folder_path, e)
     except Exception as e:
         log.error("Error registering %s: %s", folder_path, e)
         counters["errors"].append(f"{folder_name}: {e}")
+
+
+def reclassify_category(folder_name: str, should_stop=None) -> int:
+    """
+    Re-classify every game already in a category using the category's CURRENT
+    platform - called when the user changes a category's platform in Settings,
+    so existing games get the right install_tag immediately instead of waiting
+    for the next scan. Only file_type / archive_name / size / install_tag are
+    rewritten; metadata, installs, addons and user state are untouched.
+    should_stop: optional callable returning True to bail out early.
+    Returns how many games were updated.
+    """
+    plat = db.get_category_platform(folder_name)
+    rom_exts = db.get_rom_extensions(plat) if platforms.is_console(plat) else []
+    updated = 0
+    for g in db.get_games_in_category(folder_name):
+        if should_stop is not None and should_stop():
+            break
+        path = Path(g["nas_path"])
+        if not path.is_dir():
+            continue
+        info = classify_folder(path, plat, rom_exts)
+        db.update_game_classification(
+            g["id"], info["file_type"], info["archive_name"],
+            info["size_bytes"], info["install_tag"])
+        updated += 1
+    return updated
 
 
 # ── Public scan API ────────────────────────────────────────────────────────────
@@ -886,6 +1417,7 @@ def scan_nas(nas_path: str, progress_callback=None) -> dict:
     """
     _scan_t0 = time.monotonic()
     log.info("[SCAN] Starting scan of: %s", nas_path)
+    _fp_begin()
     if not nas_path or nas_path.strip() in ("", "/"):
         log.warning("scan_nas called with empty or root path — refusing to scan")
         return {"total": 0, "new": 0, "updated": 0,
@@ -929,17 +1461,48 @@ def scan_nas(nas_path: str, progress_callback=None) -> dict:
         db.upsert_category(cat_name, sort_order=i)
         cats_found.append(cat_name)
 
+        # Which platform is this category? Console categories are walked with
+        # that platform's ROM file types instead of the PC archive/exe rules.
+        plat = db.get_category_platform(cat_name)
+        counters["platform"] = plat
+        counters["rom_exts"] = (db.get_rom_extensions(plat)
+                                if platforms.is_console(plat) else [])
+
+        # Where this category's games actually live: its own folder, a
+        # platform default (Switch -> "titles"), or the path set in
+        # Settings -> Games Folders.
+        import games_roots
+        _scan_root, _root_note = games_roots.resolve_root(cat_path, cat_name, plat)
+        if _scan_root is None:
+            counters["errors"].append(_root_note)
+            log.warning("[SCAN] %s", _root_note)
+            continue
+        if _root_note:
+            log.info("[SCAN] %s", _root_note)
+
         # Search up to 3 levels deep inside the category for game folders
-        _find_games_in(cat_path, cat_name, depth=2,
+        _find_games_in(_scan_root, cat_name, depth=2,
                        new_set=new_set, existing=existing, counters=counters)
 
+    # Console games already copied into their console's install folder count
+    # as installed (so they show up under the Installed filter).
+    try:
+        import console_games
+        _n = console_games.sync_installed()
+        if _n:
+            log.info("[SCAN] %d console game(s) already on this computer "
+                     "marked installed", _n)
+    except Exception as e:
+        log.warning("[SCAN] console install sync failed: %s", e)
+
+    _fp_end()
     total = counters["new"] + counters["updated"]
     db.set_setting("last_scan_result",
                    f"{total} games, {counters['new']} new, {counters['updated']} updated")
     db.set_setting("last_scan_time", datetime.datetime.now().isoformat())
     log.info("[SCAN] Complete: %d total, %d new, %d updated, %d errors in %.1f s",
              total, counters["new"], counters["updated"], len(counters["errors"]),
-             time.monotonic())
+             time.monotonic() - _scan_t0)
 
     return {
         "total":        total,

@@ -613,22 +613,3 @@ def check_tracker(tracker_row, is_formula_site: bool = False) -> dict:
         return {**result_base, "status": "no_match", "error_msg": None}
 
 
-def check_and_store(tracker_row, is_formula_site: bool = False) -> dict:
-    """
-    Convenience wrapper: check_tracker() + db.update_version_tracker_result().
-
-    Returns the same CheckResult dict as check_tracker().
-    Caller is still responsible for the 0.5s inter-request delay between
-    batch calls (version_check.py never sleeps).
-    """
-    import db
-    result = check_tracker(tracker_row, is_formula_site=is_formula_site)
-    db.update_version_tracker_result(
-        tracker_id      = tracker_row["id"],
-        status          = result["status"],
-        dotted_version  = result["dotted_version"],
-        plain_version   = result["plain_version"],
-        date_version    = result["date_version"],
-        error_msg       = result["error_msg"],
-    )
-    return result

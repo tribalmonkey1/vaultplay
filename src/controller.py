@@ -1,36 +1,34 @@
 """
-controller.py — Gamepad input for VaultPlay (Controller Support, Phase A)
-
-Spec: Notion → Features → Fully Planned → Controller Support.
+controller.py — Gamepad input for VaultPlay (Controller Support)
 
 Pure input layer — no widgets, no knowledge of the UI. ControllerWatcher is a
 QThread that owns the SDL2 GameController loop and talks to the rest of the
-app only through pyqtSignals, the same isolation PlaytimeWatcher gives
-wineserver/proc.wait(). MainWindow decides what each signal means (see its
-"Controller Support" section).
+app only through pyqtSignals. MainWindow decides what each signal means.
 
-Uses pysdl2 (SDL_GameController), which normalizes Xbox / PlayStation /
-Switch Pro / generic pads via SDL's gamecontrollerdb mappings. If pysdl2 or
-libSDL2 isn't installed, is_available() returns False and the app runs
-exactly as before — controller support is purely additive.
+Uses pysdl2 (SDL_GameController). If pysdl2 or libSDL2 isn't installed,
+is_available() returns False and the app runs exactly as before.
 
 Signals
 -------
   direction(str)           "up" | "down" | "left" | "right"  (D-pad or left
                            stick; fires on press, then repeats — 400ms
                            initial hold delay, 150ms interval)
-  activate()               A / Cross
+  activate()               A / Cross — short press (fires on RELEASE, so a
+                           long press can be told apart)
+  activate_long()          A / Cross held past `long_press_ms` (fires once,
+                           while still held) — multi-select on a game tile
   back()                   B / Circle
   context_menu()           Y / Triangle
-  page_prev() / page_next()  Left / Right bumper (MainWindow: sidebar/content)
+  favorite()               Left trigger (LT / L2) — toggle favorite
+  collection()             Right trigger (RT / R2) — add to collection
+  page_prev() / page_next()  Left / Right bumper
   open_settings()          Start
   focus_search()           Back / Select
-  controller_connected(str)  controller name (emitted when the first pad appears)
-  controller_disconnected()  emitted when the last pad is removed
+  scroll(int)              Right stick, analog
+  controller_connected(str) / controller_disconnected()
 
 Ownership: the first controller to send input claims navigation; a second,
-idle pad never steals it. Ownership is released only when the owning
-controller disconnects.
+idle pad never steals it.
 """
 
 # ── AppImage path fix ─────────────────────────────────────────────────────────
@@ -61,18 +59,20 @@ except Exception as _e:   # ImportError, or pysdl2 failing to locate libSDL2
     sdl2 = None
     _IMPORT_ERROR = _e
 
-STICK_DEADZONE       = 8000    # SDL2's own default (~8000/32767)
-REPEAT_INITIAL_DELAY = 0.400   # seconds held before repeating starts
-REPEAT_INTERVAL      = 0.150   # seconds between repeats
+STICK_DEADZONE       = 8000
+REPEAT_INITIAL_DELAY = 0.400
+REPEAT_INTERVAL      = 0.150
 POLL_INTERVAL        = 0.016   # ~60Hz
 
-# Right-stick scrolling — independent of the left-stick/D-pad discrete
-# navigation above. Continuous/analog: emits every tick the stick is held
-# past the deadzone, no initial-delay/repeat-rate split, scaled by how far
-# the stick is pushed so a light nudge scrolls slowly and a full push
-# scrolls fast.
 RIGHT_STICK_DEADZONE   = 8000
 SCROLL_MAX_PX_PER_TICK = 22
+
+# Triggers are analog axes (0..32767). Hysteresis so a half-pulled trigger
+# doesn't chatter: "pressed" above HIGH, re-armed only once below LOW.
+TRIGGER_PRESS   = 16000
+TRIGGER_RELEASE = 8000
+
+DEFAULT_LONG_PRESS_MS = 500
 
 
 def is_available() -> bool:
@@ -84,15 +84,17 @@ def is_available() -> bool:
 class ControllerWatcher(QThread):
     direction               = pyqtSignal(str)
     activate                = pyqtSignal()
+    activate_long           = pyqtSignal()
     back                    = pyqtSignal()
     context_menu            = pyqtSignal()
+    favorite                = pyqtSignal()
+    collection              = pyqtSignal()
     page_prev               = pyqtSignal()
     page_next               = pyqtSignal()
-    # Right stick — scrolls whatever page is currently showing. Positive
-    # delta = scroll down (stick pushed down), negative = scroll up.
-    scroll                   = pyqtSignal(int)
+    scroll                  = pyqtSignal(int)
     open_settings           = pyqtSignal()
     focus_search            = pyqtSignal()
+    button_x                = pyqtSignal()
     controller_connected    = pyqtSignal(str)
     controller_disconnected = pyqtSignal()
 
@@ -103,6 +105,15 @@ class ControllerWatcher(QThread):
         self._active_id: Optional[int] = None  # controller that owns navigation
         self._held_dir: Optional[str] = None
         self._next_repeat = 0.0
+        # Plain attribute, written from the GUI thread and read here —
+        # a single int assignment is atomic in CPython, no lock needed.
+        self.long_press_ms: int = DEFAULT_LONG_PRESS_MS
+        # A-button long-press tracking
+        self._a_down_since: Optional[float] = None
+        self._a_long_fired = False
+        # Trigger edge state (True = currently held past TRIGGER_PRESS)
+        self._lt_down = False
+        self._rt_down = False
 
     # ── Lifecycle ─────────────────────────────────────────────────────────
 
@@ -118,7 +129,8 @@ class ControllerWatcher(QThread):
             return
         try:
             # Keep receiving pad events even when no SDL window has focus
-            # (we have none) — MainWindow gates on its own active state.
+            # (we have none) — MainWindow gates on its own active state,
+            # unless the "controller works in background" setting is on.
             sdl2.SDL_SetHint(b"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", b"1")
             if sdl2.SDL_Init(sdl2.SDL_INIT_GAMECONTROLLER) != 0:
                 log.warning("[CONTROLLER] SDL_Init failed: %s",
@@ -155,6 +167,7 @@ class ControllerWatcher(QThread):
                 self._handle_event(event)
             self._update_direction()
             self._update_scroll()
+            self._update_a_hold()
             time.sleep(POLL_INTERVAL)
 
     def _handle_event(self, event):
@@ -165,8 +178,15 @@ class ControllerWatcher(QThread):
             self._on_removed(event.cdevice.which)        # instance id
         elif et == sdl2.SDL_CONTROLLERBUTTONDOWN:
             self._on_button(event.cbutton.which, event.cbutton.button)
+        elif et == sdl2.SDL_CONTROLLERBUTTONUP:
+            self._on_button_up(event.cbutton.which, event.cbutton.button)
         elif et == sdl2.SDL_CONTROLLERAXISMOTION:
-            if abs(event.caxis.value) > STICK_DEADZONE:
+            axis = event.caxis.axis
+            value = event.caxis.value
+            if axis in (sdl2.SDL_CONTROLLER_AXIS_TRIGGERLEFT,
+                        sdl2.SDL_CONTROLLER_AXIS_TRIGGERRIGHT):
+                self._on_trigger(event.caxis.which, axis, value)
+            elif abs(value) > STICK_DEADZONE:
                 self._owns(event.caxis.which)            # claim on real stick input
 
     # ── Device add / remove ───────────────────────────────────────────────
@@ -212,6 +232,9 @@ class ControllerWatcher(QThread):
         if self._active_id == instance_id:
             self._active_id = None
             self._held_dir = None
+            self._a_down_since = None
+            self._a_long_fired = False
+            self._lt_down = self._rt_down = False
         if not self._controllers:
             self.controller_disconnected.emit()
 
@@ -230,9 +253,14 @@ class ControllerWatcher(QThread):
             return
         S = sdl2
         if button == S.SDL_CONTROLLER_BUTTON_A:
-            self.activate.emit()
+            # Don't emit yet — wait for release (short press) or the hold
+            # timer in _update_a_hold() (long press).
+            self._a_down_since = time.monotonic()
+            self._a_long_fired = False
         elif button == S.SDL_CONTROLLER_BUTTON_B:
             self.back.emit()
+        elif button == S.SDL_CONTROLLER_BUTTON_X:
+            self.button_x.emit()
         elif button == S.SDL_CONTROLLER_BUTTON_Y:
             self.context_menu.emit()
         elif button == S.SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
@@ -244,6 +272,41 @@ class ControllerWatcher(QThread):
         elif button == S.SDL_CONTROLLER_BUTTON_BACK:
             self.focus_search.emit()
         # D-pad buttons are handled by state polling in _update_direction()
+
+    def _on_button_up(self, instance_id: int, button: int):
+        if instance_id != self._active_id:
+            return
+        if button == sdl2.SDL_CONTROLLER_BUTTON_A:
+            was_down = self._a_down_since is not None
+            fired_long = self._a_long_fired
+            self._a_down_since = None
+            self._a_long_fired = False
+            if was_down and not fired_long:
+                self.activate.emit()
+
+    def _update_a_hold(self):
+        if self._a_down_since is None or self._a_long_fired:
+            return
+        if (time.monotonic() - self._a_down_since) * 1000.0 >= self.long_press_ms:
+            self._a_long_fired = True
+            self.activate_long.emit()
+
+    def _on_trigger(self, instance_id: int, axis: int, value: int):
+        if not self._owns(instance_id):
+            return
+        S = sdl2
+        if axis == S.SDL_CONTROLLER_AXIS_TRIGGERLEFT:
+            if not self._lt_down and value > TRIGGER_PRESS:
+                self._lt_down = True
+                self.favorite.emit()
+            elif self._lt_down and value < TRIGGER_RELEASE:
+                self._lt_down = False
+        else:
+            if not self._rt_down and value > TRIGGER_PRESS:
+                self._rt_down = True
+                self.collection.emit()
+            elif self._rt_down and value < TRIGGER_RELEASE:
+                self._rt_down = False
 
     def _read_direction(self, ctrl) -> Optional[str]:
         S = sdl2

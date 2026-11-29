@@ -168,6 +168,49 @@ def accent_button_style(danger=False) -> str:
     """
 
 
+def menu_style() -> str:
+    """Shared QMenu stylesheet — right-click menus, bulk menu, sidebar
+    collection menu. The selected row gets an accent tint, accent text and
+    a left accent bar so it is obvious which item is highlighted."""
+    return f"""
+        QMenu {{
+            background: {COLORS['surface2']};
+            border: 1px solid rgba(255,255,255,0.14);
+            border-radius: 8px;
+            padding: 4px;
+            color: {COLORS['text']};
+        }}
+        QMenu::item {{
+            padding: 7px 22px 7px 12px;
+            margin: 1px 2px;
+            font-size: 12px;
+            border-radius: 5px;
+            border-left: 3px solid transparent;
+            color: {COLORS['text']};
+        }}
+        QMenu::item:selected {{
+            background: rgba(232,199,106,0.22);
+            color: {COLORS['accent']};
+            border-left: 3px solid {COLORS['accent']};
+        }}
+        QMenu::item:disabled {{ color: {COLORS['text_muted']}; background: transparent; }}
+        QMenu::separator {{
+            height: 1px;
+            background: rgba(255,255,255,0.10);
+            margin: 4px 8px;
+        }}
+    """
+
+
+def preselect_first_action(menu) -> None:
+    """Highlight the first enabled item so a controller/keyboard user sees
+    where they are the moment the menu opens."""
+    for a in menu.actions():
+        if a.isEnabled() and not a.isSeparator() and a.text():
+            menu.setActiveAction(a)
+            return
+
+
 def card_style() -> str:
     return f"""
         QFrame {{

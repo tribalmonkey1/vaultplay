@@ -28,6 +28,9 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+from utils import utcnow as _utcnow
+from ui.widgets import NoScrollComboBox
+from utils import safe_get as _safe_get
 import json
 import logging
 import os
@@ -54,21 +57,15 @@ import db
 import metadata as meta_mod
 import scanner
 import protondb as protondb_mod
+import console_games
 import save_backup
 import wishlist_store
-from ui.style import COLORS, accent_button_style, card_style
+from ui.style import (COLORS, accent_button_style, card_style,
+                      menu_style, preselect_first_action)
 from ui.install_dialog import InstallDialog
 from ui.cogwheel_menu import CogwheelButton
 
 log = logging.getLogger(__name__)
-
-
-class NoScrollComboBox(QComboBox):
-    """QComboBox that ignores scroll wheel events — same pattern used in
-    install_dialog.py / cogwheel_menu.py, so accidental scrolling over the
-    dropdown never silently changes a game's completion status."""
-    def wheelEvent(self, event):
-        event.ignore()
 
 
 # Matches db.VALID_COMPLETION_STATUSES — (value, display label) in display order.
@@ -461,6 +458,8 @@ class _GalleryThumb(QWidget):
         self._is_video = is_video
         self._pix: QPixmap | None = None
         self._selected = False
+        self._focus = False
+        self._quiet = False
         self.setFixedSize(self.W, self.H)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -471,6 +470,17 @@ class _GalleryThumb(QWidget):
     def set_selected(self, selected: bool):
         if self._selected != selected:
             self._selected = selected
+            self.update()
+
+    def set_focus(self, on: bool):
+        if self._focus != on:
+            self._focus = on
+            self.update()
+
+    def set_quiet(self, on: bool):
+        '''Gallery ring is showing: the selected thumb keeps only a faint outline.'''
+        if self._quiet != on:
+            self._quiet = on
             self.update()
 
     def paintEvent(self, event):
@@ -499,8 +509,13 @@ class _GalleryThumb(QWidget):
         p.setClipping(False)
         p.setBrush(Qt.BrushStyle.NoBrush)
         if self._selected:
-            p.setPen(QPen(QColor(COLORS["accent"]), 2))
-            p.drawRoundedRect(QRectF(1, 1, self.W - 2, self.H - 2), 6, 6)
+            pw = 4 if self._focus else 2
+            if self._quiet and not self._focus:
+                pw = 1
+                p.setPen(QPen(QColor(255, 255, 255, 45), pw))
+            else:
+                p.setPen(QPen(QColor(COLORS["accent"]), pw))
+            p.drawRoundedRect(QRectF(pw / 2, pw / 2, self.W - pw, self.H - pw), 6, 6)
         else:
             p.setPen(QPen(QColor(255, 255, 255, 20), 1))
             p.drawRoundedRect(QRectF(0.5, 0.5, self.W - 1, self.H - 1), 6, 6)
@@ -527,6 +542,23 @@ class _HorizontalScrollArea(QScrollArea):
             event.ignore()
 
 
+class _GalleryRing(QWidget):
+    '''Single accent ring drawn around the whole gallery (big preview +
+    thumbnail strip) while it has controller focus.'''
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.hide()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(COLORS["accent"]), 3))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5), 12, 12)
+        p.end()
+
+
 class MediaGalleryWidget(QWidget):
     """
     Steam-style media gallery: big preview + scrollable thumbnail strip.
@@ -550,10 +582,12 @@ class MediaGalleryWidget(QWidget):
         self._pix_cache: dict = {}      # url -> raw loaded QPixmap
         self._requested: set = set()    # urls with a load already in flight/done
         self._current = -1
+        self._inner = False      # controller: stepping through the thumbnails
+        self._ctrl_on = False    # controller focus on this widget
         self._pool = QThreadPool.globalInstance()
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
+        root.setContentsMargins(5, 5, 5, 5)   # room for the focus ring
         root.setSpacing(10)
 
         self.preview = _GalleryPreview()
@@ -608,9 +642,15 @@ class MediaGalleryWidget(QWidget):
             f"color: {COLORS['text_muted']}; background: transparent;")
         root.addWidget(self.caption)
 
+        self._ring = _GalleryRing(self)
         self.hide()
 
     # ── Public API ────────────────────────────────────────────────────────
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._ring.setGeometry(self.rect())
+        self._ring.raise_()
 
     def has_items(self) -> bool:
         return bool(self._items)
@@ -626,11 +666,38 @@ class MediaGalleryWidget(QWidget):
         return True
 
     def controller_activate(self):
-        """A button — plays the selected item if it's a video."""
-        self._on_preview_clicked()
+        """A: outside inner mode, step INTO the thumbnails. Inside, a video
+        plays; on a screenshot A steps back out (B always does)."""
+        if not self._inner:
+            self.set_inner(True)
+            return
+        if (0 <= self._current < len(self._items)
+                and self._items[self._current].get("type") == "video"):
+            self._on_preview_clicked()
+        else:
+            self.set_inner(False)
+
+    def is_inner(self) -> bool:
+        return self._inner
+
+    def set_inner(self, inner: bool):
+        self._inner = bool(inner) and self._ctrl_on and self.has_items()
+        self._apply_ring()
+
+    def _apply_ring(self):
+        self._ring.setGeometry(self.rect())
+        self._ring.setVisible(self._ctrl_on and not self._inner and self.has_items())
+        if self._ring.isVisible():
+            self._ring.raise_()
+        for i, t in enumerate(self._thumbs):
+            t.set_focus(self._ctrl_on and self._inner and i == self._current)
+            t.set_quiet(self._ctrl_on and not self._inner)
 
     def set_controller_focused(self, on: bool):
-        self.preview.set_ring(on)
+        self._ctrl_on = on
+        if not on:
+            self._inner = False
+        self._apply_ring()
 
     def clear(self):
         for t in self._thumbs:
@@ -641,6 +708,7 @@ class MediaGalleryWidget(QWidget):
         self._pix_cache.clear()
         self._requested.clear()
         self._current = -1
+        self._inner = False
         self.preview.set_content(None, False)
         self.caption.setText("")
         self.hide()
@@ -700,6 +768,7 @@ class MediaGalleryWidget(QWidget):
         self._current = index
         for i, t in enumerate(self._thumbs):
             t.set_selected(i == index)
+        self._apply_ring()
         item = self._items[index]
         if item.get("type") != "video":
             # Full-size image is loaded lazily, only for the one being
@@ -733,52 +802,6 @@ class MediaGalleryWidget(QWidget):
         if item.get("type") != "video":
             return
         _open_video(item["url"])
-
-
-class InfoRow(QWidget):
-    def __init__(self, label: str, value: str, mono_value: bool = False, parent=None):
-        super().__init__(parent)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 7, 0, 7)
-        layout.setSpacing(8)
-
-        lbl = QLabel(label)
-        lbl.setFont(QFont("DM Sans", 11))
-        lbl.setStyleSheet(f"color: {COLORS['text_muted']};")
-        lbl.setFixedWidth(100)
-
-        val = QLabel(value or "—")
-        val.setFont(QFont("DM Mono" if mono_value else "DM Sans", 10 if mono_value else 11))
-        val.setStyleSheet(
-            f"color: {COLORS['accent2']};" if mono_value
-            else f"color: {COLORS['text']}; font-weight: 500;"
-        )
-        val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        val.setWordWrap(True)
-
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet(f"color: {COLORS['border']};")
-
-        layout.addWidget(lbl)
-        layout.addWidget(val, 1)
-
-        # Separator below
-        outer = QVBoxLayout()
-        outer.setSpacing(0)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.addLayout(layout)
-        sep2 = QFrame()
-        sep2.setFrameShape(QFrame.Shape.HLine)
-        sep2.setStyleSheet(f"background: {COLORS['border']}; border: none; max-height: 1px;")
-        outer.addWidget(sep2)
-        # Can't re-set layout, so just use the HBox and add separator to parent
-        self.setLayout(layout)
-        self._sep = sep2
-
-    def add_to(self, parent_layout):
-        parent_layout.addWidget(self)
-        parent_layout.addWidget(self._sep)
 
 
 class _TagChip(QFrame):
@@ -1535,6 +1558,7 @@ class GameDetailView(QWidget):
             self._hero_url_expected = ""
             self._cover_url_expected = ""
         self._apply_mode_visibility()
+        _keep_focus = None if _switching else self._ctrl_name_of(self._ctrl_focused_widget)
         self._ctrl_focused_widget = None
 
         self._game_id = game_id
@@ -1700,7 +1724,7 @@ class GameDetailView(QWidget):
                 import datetime as _dt
                 dt = _dt.datetime.fromisoformat(
                     str(last_played).replace("T", " ")[:19])
-                delta = (_dt.datetime.utcnow() - dt).days
+                delta = (_utcnow() - dt).days
                 if delta == 0:
                     lp_str = "Today"
                 elif delta == 1:
@@ -1833,7 +1857,10 @@ class GameDetailView(QWidget):
             self.install_btn.hide()
             self.locate_btn.hide()
             self.cogwheel_btn.set_game(game_id)
-            self.cogwheel_btn.show()
+            if console_games.is_console_game(game):
+                self.cogwheel_btn.hide()   # its actions are Wine/Proton-only
+            else:
+                self.cogwheel_btn.show()
             exe = (game["exe_path"] or "").strip()
             if exe and Path(exe).exists():
                 self.launch_btn.show()
@@ -1920,6 +1947,7 @@ class GameDetailView(QWidget):
         # ── Tags ──────────────────────────────────────────────────────────────
         self.tag_input.clear()
         self._refresh_tags_display()
+        self._ctrl_restore_focus(_keep_focus)
 
     # ── Load wishlist item ───────────────────────────────────────────────────
 
@@ -2432,7 +2460,7 @@ class GameDetailView(QWidget):
         self.load_game(game_id)
         self.install_finished.emit(game_id)
 
-    def _on_add_to_collection_clicked(self):
+    def _on_add_to_collection_clicked(self, _checked=False, controller=False):
         """
         Library Card's "Add to Collection…" button — same submenu content
         as GameTile's right-click "Add to Collection" (checkmarks per
@@ -2454,6 +2482,9 @@ class GameDetailView(QWidget):
             actions[act] = (c["id"], is_member)
         menu.addSeparator()
         new_action = menu.addAction("+ New Collection…")
+        menu.setStyleSheet(menu_style())
+        if controller:
+            preselect_first_action(menu)
 
         chosen = menu.exec(self.add_to_collection_btn.mapToGlobal(
             self.add_to_collection_btn.rect().bottomLeft()))
@@ -2480,6 +2511,12 @@ class GameDetailView(QWidget):
             return
         # Convert sqlite3.Row to plain dict so InstallDialog can use .get()
         game_dict = dict(game)
+        if console_games.is_console_game(game_dict):
+            from ui.console_install_dialog import ConsoleInstallDialog
+            cdlg = ConsoleInstallDialog(game_dict, parent=self)
+            cdlg.install_finished.connect(self._on_install_finished)
+            cdlg.exec()
+            return
         dlg = InstallDialog(game_dict, parent=self)
         dlg.install_finished.connect(self._on_install_finished)
         dlg.exec()
@@ -2491,11 +2528,43 @@ class GameDetailView(QWidget):
         game = db.get_game(self._game_id)
         if not game:
             return
+        if console_games.is_console_game(game):
+            self._locate_console_game(game)
+            return
         from ui.locate_game_dialog import LocateGameDialog
         dlg = LocateGameDialog(dict(game), parent=self)
         if dlg.exec():
             self.load_game(self._game_id)
             self.install_finished.emit(self._game_id)
+
+    def _locate_console_game(self, game):
+        """'Already installed? Locate Game…' for an emulated game: pick the
+        game FILE (Switch .xci/.nsp/.nsz, a ROM, ...), or the game FOLDER on
+        consoles whose games are folders (PS3, Wii U)."""
+        from PyQt6.QtWidgets import QFileDialog
+        plat = db.get_game_platform(self._game_id)
+        start = console_games.default_install_root(plat)
+        if not os.path.isdir(start):
+            start = str(Path.home())
+        if console_games.picks_folder(plat):
+            picked = QFileDialog.getExistingDirectory(
+                self, "Pick the game's folder", start)
+        else:
+            picked, _f = QFileDialog.getOpenFileName(
+                self, "Pick the game file", start, console_games.rom_filter(plat))
+        if not picked:
+            return
+        res = console_games.adopt_existing(self._game_id, picked)
+        if not res.get("success"):
+            QMessageBox.warning(self, "Locate Game", res.get("error") or "Failed.")
+            return
+        if not res.get("exe_path"):
+            QMessageBox.information(
+                self, "Located",
+                "Registered as installed, but no game file was found there "
+                "to launch.")
+        self.load_game(self._game_id)
+        self.install_finished.emit(self._game_id)
 
     def _maybe_snapshot_before_launch(self, game, wine_bin: str, wine_prefix: str):
         """
@@ -2745,6 +2814,24 @@ class GameDetailView(QWidget):
         if not game:
             return
 
+        if console_games.is_console_game(game):
+            try:
+                import installer as _inst
+                argv, cwd = console_games.launch_spec(self._game_id)
+                proc = self._spawn_process(
+                    argv, shell=False, cwd=cwd, env=_inst._clean_subprocess_env(),
+                    debug=debug, folder_name=game["folder_name"])
+                log.info("Launched console game via emulator: %s (cwd=%s)", argv, cwd)
+                # "emulator" is not a proton binary and the prefix is empty, so
+                # PlaytimeWatcher simply waits on this process.
+                self.game_launched.emit(self._game_id, proc, "emulator", "")
+            except console_games.LaunchError as e:
+                QMessageBox.warning(self, "Launch Error", str(e))
+            except Exception as e:
+                QMessageBox.warning(self, "Launch Error",
+                                    f"Could not start the emulator:\n{e}")
+            return
+
         folder_name  = game["folder_name"]
         exe_path     = (game["exe_path"]     or "").strip()
         wine_prefix  = (game["wine_prefix"]  or "").strip()
@@ -2861,7 +2948,10 @@ class GameDetailView(QWidget):
             )
             return
         try:
-            subprocess.Popen(["xdg-open", install_path])
+            _target = install_path
+            if Path(install_path).is_file():
+                _target = str(Path(install_path).parent)
+            subprocess.Popen(["xdg-open", _target])
         except Exception as e:
             QMessageBox.warning(self, "Open Folder",
                                 f"Could not open folder:\n{e}")
@@ -2883,7 +2973,8 @@ class GameDetailView(QWidget):
 
         from PyQt6.QtWidgets import QDialog
         from ui.uninstall_dialog import UninstallDialog
-        dlg = UninstallDialog(title, install_path, wine_prefix, parent=self)
+        dlg = UninstallDialog(title, install_path, wine_prefix, parent=self,
+                              show_prefix=not console_games.is_console_game(game))
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
@@ -2907,7 +2998,10 @@ class GameDetailView(QWidget):
 
         if dlg.delete_files() and install_path and Path(install_path).exists():
             try:
-                shutil.rmtree(install_path)
+                if Path(install_path).is_file():
+                    Path(install_path).unlink()   # a single-file console game
+                else:
+                    shutil.rmtree(install_path)
                 log.info("Deleted game files: %s", install_path)
             except Exception as e:
                 errors.append(f"Could not delete game files:\n{e}")
@@ -2994,17 +3088,14 @@ class GameDetailView(QWidget):
         if isinstance(widget, MediaGalleryWidget):
             widget.set_controller_focused(focused)
             return
-        key = id(widget)
-        orig = self._ctrl_orig_style.get(key)
-        if orig is None:
-            orig = widget.styleSheet()
-            self._ctrl_orig_style[key] = orig
+        mark = "/*vp-ring*/"
+        base = widget.styleSheet().split(mark)[0]
         if focused:
             selector = "QComboBox" if isinstance(widget, QComboBox) else "QPushButton"
             widget.setStyleSheet(
-                orig + f"\n{selector} {{ border: 2px solid {COLORS['accent']}; }}")
-        else:
-            widget.setStyleSheet(orig)
+                base + mark + "\n%s { border: 2px solid %s; }" % (selector, COLORS["accent"]))
+        elif mark in widget.styleSheet():
+            widget.setStyleSheet(base)
 
     def _ctrl_apply_focus(self):
         for row in self._ctrl_rows():
@@ -3031,9 +3122,22 @@ class GameDetailView(QWidget):
         rows = self._ctrl_rows()
         if not rows:
             return False
-        if (self._ctrl_focused_widget is self.media_gallery
-                and direction in ("left", "right")):
-            return self.media_gallery.controller_step(-1 if direction == "left" else 1)
+        g = self.media_gallery
+        if self._ctrl_focused_widget is g:
+            if g.is_inner():
+                # Inside the thumbnails: left/right change the big preview.
+                if direction in ("left", "right"):
+                    return g.controller_step(-1 if direction == "left" else 1)
+                return False
+            if direction == "right":
+                # Outside: Right jumps to the info / install column.
+                if len(rows) > 1:
+                    self._ctrl_focused_widget = rows[1][0]
+                    self._ctrl_apply_focus()
+                    return True
+                return False
+            if direction in ("left", "up"):
+                return False
         pos = self._ctrl_find_position(rows, self._ctrl_focused_widget)
         if pos is None:
             self._ctrl_focused_widget = rows[0][0]
@@ -3042,6 +3146,10 @@ class GameDetailView(QWidget):
         r, c = pos
         if direction == "left":
             if c <= 0:
+                if r > 0 and rows[0] and rows[0][0] is self.media_gallery:
+                    self._ctrl_focused_widget = self.media_gallery
+                    self._ctrl_apply_focus()
+                    return True
                 return False
             c -= 1
         elif direction == "right":
@@ -3076,21 +3184,51 @@ class GameDetailView(QWidget):
         self._ctrl_focus_visible = visible
         self._ctrl_apply_focus()
 
+    def controller_back(self) -> bool:
+        '''B: leave the carousel's inner (thumbnail) mode first.'''
+        g = self.media_gallery
+        if self._ctrl_focused_widget is g and g.is_inner():
+            g.set_inner(False)
+            return True
+        return False
+
+    def controller_favorite(self):
+        if self._mode == "game" and self._game_id:
+            self._on_favorite_clicked()
+
+    def controller_collection(self):
+        if self._mode == "game" and self._game_id:
+            self._on_add_to_collection_clicked(controller=True)
+
+    _CTRL_NAMES = ("media_gallery", "fav_btn", "hide_btn", "track_versions_btn",
+                   "edit_metadata_btn", "add_to_collection_btn", "install_btn",
+                   "locate_btn", "launch_btn", "cogwheel_btn", "open_folder_btn",
+                   "uninstall_btn", "wishlist_edit_btn", "wishlist_remove_btn",
+                   "notes_edit_btn")
+
+    def _ctrl_name_of(self, w):
+        if w is None:
+            return None
+        if w is getattr(self, "completion_combo", None):
+            return "completion_combo"
+        for n in self._CTRL_NAMES:
+            if getattr(self, n, None) is w:
+                return n
+        return None
+
+    def _ctrl_restore_focus(self, name):
+        if name:
+            w = getattr(self, name, None)
+            if w is not None and self._ctrl_find_position(self._ctrl_rows(), w) is not None:
+                self._ctrl_focused_widget = w
+        self._ctrl_apply_focus()
+
     def controller_scroll(self, delta: int):
         """Right-stick scroll (see controller.py) — applies to this page's
         own QScrollArea regardless of whether the D-pad focus ring is
         currently showing on it."""
         bar = self.scroll.verticalScrollBar()
         bar.setValue(bar.value() + delta)
-
-
-
-def _safe_get(row, key, default=None):
-    """Safely get a value from a sqlite3.Row, returning default if key missing."""
-    try:
-        return row[key]
-    except (IndexError, KeyError):
-        return default
 
 
 def _format_version_dict(v: dict) -> str:
@@ -3131,20 +3269,13 @@ def _parse_wine_bin(launch_cmd: str) -> str:
     return install_mod.parse_wine_bin_from_cmd(launch_cmd)
 
 
-def _file_type_label(file_type: str) -> str:
-    return {
-        "rar":   "RAR Archive",
-        "7zip":  "7-Zip Archive",
-        "loose": "Loose Files",
-    }.get(file_type or "", "Unknown")
-
-
 def _install_tag_label(tag: str) -> tuple[str, str, str]:
     """Returns (display_label, color, bg_color) for an install tag."""
     return {
         "installer": ("Installer",  "#5b8dee", "rgba(91,141,238,0.10)"),
         "portable":  ("Portable",   "#e8c76a", "rgba(232,199,106,0.10)"),
         "iso":       ("ISO",        "#b55be8", "rgba(181,91,232,0.10)"),
+        "emulator":  ("Emulated",   "#4ade80", "rgba(74,222,128,0.10)"),
     }.get(tag or "", ("Unknown", "#6b7280", "rgba(107,114,128,0.10)"))
 
 
@@ -3247,7 +3378,7 @@ class _VersionRow(QWidget):
             try:
                 dt = datetime.datetime.fromisoformat(
                     str(checked_at).replace("T", " ")[:19])
-                delta = (datetime.datetime.utcnow() - dt).days
+                delta = (_utcnow() - dt).days
                 if delta == 0:
                     age = "checked today"
                 elif delta == 1:

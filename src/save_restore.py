@@ -41,6 +41,8 @@ import shutil
 from pathlib import Path
 from typing import Optional
 
+import save_layout
+
 log = logging.getLogger(__name__)
 
 USER_TOKEN = "{USER}"
@@ -110,7 +112,7 @@ def _count_files(folder: Path):
 
 def _safety_dir(save_root: Path, folder_name: str) -> Path:
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    d = Path(save_root) / "_replaced" / "PC" / folder_name / stamp
+    d = save_layout.replaced_dir(save_root, folder_name) / stamp
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -125,7 +127,7 @@ def _same_target(link: Path, canonical: Path) -> bool:
 # ── manifest ──────────────────────────────────────────────────────────────────
 
 def manifest_path(save_root, folder_name: str) -> Path:
-    return Path(save_root) / "_manifests" / "PC" / f"{_safe(folder_name)}.json"
+    return save_layout.manifests_dir(save_root) / f"{_safe(folder_name)}.json"
 
 
 def _steam_id_for_folder(folder_name: str) -> Optional[int]:
@@ -164,11 +166,11 @@ def _migrate_alias(save_root, folder_name: str) -> None:
     try:
         save_root = Path(save_root)
         sid = _steam_id_for_folder(folder_name)
-        mdir = save_root / "_manifests" / "PC"
+        mdir = save_layout.manifests_dir(save_root)
         if not sid or not mdir.is_dir():
             return
-        dest_main = save_root / "PC" / folder_name
-        dest_x = save_root / "_extras" / "PC" / folder_name
+        dest_main = save_layout.main_dir(save_root, folder_name)
+        dest_x = save_layout.extras_dir(save_root, folder_name)
         if (manifest_path(save_root, folder_name).exists()
                 or dest_main.exists() or dest_x.exists()):
             return
@@ -182,8 +184,8 @@ def _migrate_alias(save_root, folder_name: str) -> None:
                 continue
             if _library_has_folder(old):
                 continue
-            for src, dst in ((save_root / "PC" / old, dest_main),
-                             (save_root / "_extras" / "PC" / old, dest_x)):
+            for src, dst in ((save_layout.main_dir(save_root, old), dest_main),
+                             (save_layout.extras_dir(save_root, old), dest_x)):
                 if src.exists():
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(src), str(dst))
@@ -255,7 +257,7 @@ def find_restorable(save_root, folder_name: str, drive_c, proton: bool,
     user = detect_user(drive_c, proton)
     out = {"main": None, "extras": [], "legacy_main": False, "skipped_extras": []}
 
-    canonical = save_root / "PC" / folder_name
+    canonical = save_layout.main_dir(save_root, folder_name)
     if canonical.is_dir():
         files, newest = _count_files(canonical)
         if files:
@@ -271,7 +273,7 @@ def find_restorable(save_root, folder_name: str, drive_c, proton: bool,
                 out["legacy_main"] = True
 
     linked = {str(c) for c in linked_extra_canonicals}
-    xroot = save_root / "_extras" / "PC" / folder_name
+    xroot = save_layout.extras_dir(save_root, folder_name)
     if xroot.is_dir():
         for f in sorted(xroot.rglob("*")):
             try:
@@ -378,7 +380,7 @@ def adopt_existing_backup(game_id: int, folder_name: str, chosen_folder, save_ro
     deleted), and write the manifest so future installs restore automatically.
     """
     import db
-    canonical = Path(save_root) / "PC" / folder_name
+    canonical = save_layout.main_dir(save_root, folder_name)
     r = restore_main(canonical, chosen_folder, save_root, folder_name)
     if r["ok"]:
         db.set_save_paths(game_id, save_path=str(canonical),

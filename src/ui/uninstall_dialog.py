@@ -28,7 +28,8 @@ _BASE = "background: transparent; border: none;"
 
 class UninstallDialog(QDialog):
     def __init__(self, title: str, install_path: str, wine_prefix: str,
-                 has_shortcuts: bool = True, parent=None):
+                 has_shortcuts: bool = True, show_prefix: bool = True,
+                 parent=None):
         super().__init__(parent)
         self.setWindowTitle("Uninstall Game")
         self.setModal(True)
@@ -71,12 +72,18 @@ class UninstallDialog(QDialog):
             install_path if files_ok else "No install folder found",
             checked=False, enabled=files_ok, danger=True, mono_detail=True)
 
-        prefix_ok = bool(wine_prefix) and Path(wine_prefix).exists()
-        self.prefix_cb = self._option(
-            bl, "Delete Wine prefix",
-            (wine_prefix + "\nOnly do this if no other game shares this prefix.")
-            if prefix_ok else "No Wine prefix found",
-            checked=False, enabled=prefix_ok, danger=True, mono_detail=True)
+        if show_prefix:
+            prefix_ok = bool(wine_prefix) and Path(wine_prefix).exists()
+            self.prefix_cb = self._option(
+                bl, "Delete Wine prefix",
+                (wine_prefix + "\nOnly do this if no other game shares this prefix.")
+                if prefix_ok else "No Wine prefix found",
+                checked=False, enabled=prefix_ok, danger=True, mono_detail=True)
+        else:
+            # Emulated games have no Wine prefix: keep an inert, unchecked box
+            # so the rest of the dialog logic is unchanged, but never show it.
+            self.prefix_cb = QCheckBox()
+            self.prefix_cb.setEnabled(False)
         root.addWidget(box)
 
         self.warn = QLabel("Deleted files cannot be recovered.")

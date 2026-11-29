@@ -35,6 +35,7 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+from utils import is_empty as _is_empty
 import datetime
 import html
 import logging
@@ -209,11 +210,6 @@ def fetch_fields(steam_app_id: int) -> dict:
     except Exception as e:
         log.debug("steam_store: fetch_fields failed for %s: %s", steam_app_id, e)
         return {}
-
-
-def _is_empty(v) -> bool:
-    return v is None or (isinstance(v, str) and v.strip() in ("", "[]")) \
-        or (isinstance(v, (list, tuple)) and not v)
 
 
 def fill_gaps(metadata: dict, steam_app_id: int) -> list:

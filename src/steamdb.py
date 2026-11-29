@@ -29,6 +29,7 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+from redists import KNOWN_REDIST_DEPOTS
 import logging
 import re
 from pathlib import Path
@@ -119,23 +120,6 @@ ENGINE_HINTS = [
 # ── Known Steam Common Redist depot IDs ───────────────────────────────────────
 # Used for opportunistic appinfo.vdf parsing.
 # Source: SteamDB depot page titles, confirmed via SteamCMD output.
-KNOWN_REDIST_DEPOTS = {
-    228981: ["vcrun2005"],
-    228982: ["vcrun2008"],
-    228983: ["vcrun2010"],
-    228984: ["vcrun2012"],
-    228985: ["vcrun2013"],
-    228986: ["vcrun2015"],
-    228987: ["vcrun2017"],
-    228988: ["vcrun2019"],
-    228989: ["vcrun2022"],
-    228990: ["d3dx9", "d3dx10", "d3dcompiler_47"],
-    228991: ["openal"],
-    228992: ["xact"],
-    228993: ["physx"],
-    1826330: ["dotnet48"],
-    1826331: ["dotnet48"],
-}
 
 # ── Baseline ──────────────────────────────────────────────────────────────────
 # Only added when ALL detection passes find nothing at all.

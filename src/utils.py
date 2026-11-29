@@ -1,0 +1,43 @@
+"""
+utils.py — small helpers shared across VaultPlay modules.
+
+Each of these used to be copy-pasted into several files; keep ONE copy here.
+"""
+import datetime
+import os
+
+
+def safe_get(row, key, default=None):
+    """Read row[key] from a sqlite3.Row (or dict), returning `default` if the
+    column is missing. sqlite3.Row has no .get(), and .get() on one raises
+    AttributeError, so use this instead."""
+    try:
+        return row[key]
+    except (IndexError, KeyError):
+        return default
+
+
+def utcnow() -> datetime.datetime:
+    """Naive UTC 'now' — a drop-in for the deprecated datetime.utcnow().
+
+    Deliberately NAIVE: timestamps are stored/compared as naive UTC ISO
+    strings throughout the app, and mixing in aware datetimes would raise
+    TypeError on comparison."""
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def clean_subprocess_env() -> dict:
+    """os.environ without the AppImage's bundled Python/libs (PYTHONHOME,
+    LD_LIBRARY_PATH, ...) leaking into the user's own wine/winetricks/yt-dlp."""
+    env = dict(os.environ)
+    if env.get("APPDIR"):
+        for k in ("PYTHONHOME", "PYTHONPATH", "LD_LIBRARY_PATH", "LD_PRELOAD"):
+            env.pop(k, None)
+    return env
+
+
+def is_empty(v) -> bool:
+    """True for None, blank/'[]' strings and empty lists/tuples (metadata
+    'gap' detection)."""
+    return v is None or (isinstance(v, str) and v.strip() in ("", "[]")) \
+        or (isinstance(v, (list, tuple)) and not v)

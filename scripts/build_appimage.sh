@@ -112,6 +112,9 @@ Image.open('${ASSET_DIR}/icon.png').resize((${SIZE}, ${SIZE})).save('${DEST}')
     fi
 done
 [ -f "${ASSET_DIR}/icon.png" ] && cp "${ASSET_DIR}/icon.png" "${APPDIR}/${APP_ID}.png"
+# .DirIcon: the icon file managers / AppImage launchers show for the AppImage
+# file itself. appimagetool usually derives it, but be explicit.
+[ -f "${ASSET_DIR}/icon.png" ] && cp "${ASSET_DIR}/icon.png" "${APPDIR}/.DirIcon"
 success "Icons installed."
 
 info "Creating .desktop file..."

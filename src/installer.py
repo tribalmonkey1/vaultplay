@@ -27,6 +27,7 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+from utils import clean_subprocess_env as _clean_subprocess_env
 import os
 import re
 import shutil
@@ -629,6 +630,9 @@ def _discover_mount_points() -> list[Path]:
         except PermissionError:
             continue
         for entry in entries:
+            if _is_drive_excluded(entry):
+                log.info("Not mapping %s (excluded in Settings -> Wine)", entry)
+                continue
             if not entry.is_dir():
                 continue
             try:
@@ -659,6 +663,88 @@ def _discover_mount_points() -> list[Path]:
     return result
 
 
+# ── Wine drive exclusions ─────────────────────────────────────────────────────
+# Mounted drives are mapped into new Wine prefixes as D:, E:, ... Wine reads
+# every mapped drive when it starts, so a failing disk can make winetricks /
+# installs hang. Drives listed in the "wine_excluded_mounts" setting (one mount
+# path per line; managed in Settings -> Wine) are never mapped, and nothing here
+# touches an excluded drive.
+
+def excluded_mounts() -> list:
+    raw = db.get_setting("wine_excluded_mounts", "") or ""
+    return [l.strip().rstrip("/") for l in raw.splitlines() if l.strip()]
+
+
+def set_excluded_mounts(paths) -> None:
+    db.set_setting("wine_excluded_mounts",
+                   "\n".join(sorted({str(p).rstrip("/") for p in paths if str(p).strip()})))
+
+
+def _is_drive_excluded(entry) -> bool:
+    ex = excluded_mounts()
+    return bool(ex) and str(entry).rstrip("/") in ex
+
+
+def list_candidate_mounts() -> list:
+    """[(Path, fstype)] of user drives, read from /proc/mounts only - the
+    drives themselves are never touched, so a dead disk can't hang this."""
+    import getpass
+    user = getpass.getuser()
+    roots = {"/run/media/" + user, "/mnt", "/media/" + user, "/media", "/run/mount"}
+    skip = {"tmpfs", "devtmpfs", "sysfs", "proc", "cgroup", "cgroup2", "pstore",
+            "efivarfs", "bpf", "tracefs", "debugfs", "securityfs", "fusectl",
+            "hugetlbfs", "mqueue", "configfs", "ramfs", "udf", "iso9660"}
+    out = []
+    try:
+        with open("/proc/mounts") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mp = parts[1].replace("\\040", " ")
+                if os.path.dirname(mp) in roots and parts[2] not in skip:
+                    out.append((Path(mp), parts[2]))
+    except OSError:
+        pass
+    return sorted(out)
+
+
+def _unmap_in(dosdevices: Path, excluded: set) -> int:
+    """Remove drive-letter links that point at an excluded drive."""
+    n = 0
+    try:
+        links = list(dosdevices.iterdir())
+    except OSError:
+        return 0
+    for link in links:
+        if len(link.name) != 2 or not link.name.endswith(":") or not os.path.islink(link):
+            continue
+        try:
+            target = os.readlink(link).rstrip("/")
+        except OSError:
+            continue
+        if target in excluded:
+            try:
+                os.unlink(link)
+                n += 1
+                log.info("Removed Wine drive %s (%s is excluded)", link, target)
+            except OSError as e:
+                log.warning("Could not remove %s: %s", link, e)
+    return n
+
+
+def unmap_excluded_drives() -> int:
+    """Drop links to excluded drives from every existing prefix."""
+    ex = set(excluded_mounts())
+    if not ex:
+        return 0
+    root = _wine_prefix_root()
+    n = 0
+    for dd in list(root.glob("*/dosdevices")) + list(root.glob("*/pfx/dosdevices")):
+        n += _unmap_in(dd, ex)
+    return n
+
+
 def map_all_drives(prefix_path: Path) -> dict[str, Path]:
     """
     Map all discovered mount points as Wine drive letters (D: onward).
@@ -668,6 +754,7 @@ def map_all_drives(prefix_path: Path) -> dict[str, Path]:
     Drive letter assignment is stable across calls for the same set of mounts
     because we sort mount points before assigning letters.
     """
+    _unmap_in(Path(prefix_path) / "dosdevices", set(excluded_mounts()))
     mounts = _discover_mount_points()
     if not mounts:
         log.info("map_all_drives: no mount points discovered")
@@ -749,16 +836,6 @@ def get_installed_redists(prefix_path: Path) -> set:
     if "vcrun2022" in found:
         found.add("vcrun2019")
     return found
-
-
-def _clean_subprocess_env() -> dict:
-    """os.environ without the AppImage's bundled Python/libs leaking into
-    the user's own winetricks/wine."""
-    env = dict(os.environ)
-    if env.get("APPDIR"):
-        for k in ("PYTHONHOME", "PYTHONPATH", "LD_LIBRARY_PATH", "LD_PRELOAD"):
-            env.pop(k, None)
-    return env
 
 
 def _winetricks_env(prefix_path: Path, wine_bin: str) -> dict:
@@ -1696,6 +1773,14 @@ def run_install(game_id: int, options: dict, progress_cb: Callable = None) -> di
     file_type    = game["file_type"]
     archive_name = game["archive_name"] or ""
     install_tag  = options.get("install_tag") or game["install_tag"]
+
+    if install_tag == "emulator":
+        import console_games
+        _res = console_games.install_console_game(
+            game_id, options.get("game_path") or "", progress_cb)
+        _res.setdefault("tmp_path", "")
+        _res.setdefault("cancelled", False)
+        return _res
 
     # ── Paths ─────────────────────────────────────────────────────────────────
     prefix_name = options.get("wine_prefix_name") or make_prefix_name(game["folder_name"])

@@ -50,6 +50,7 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+from utils import utcnow as _utcnow
 import datetime
 import json
 import logging
@@ -58,6 +59,8 @@ import re
 import shutil
 from pathlib import Path
 from typing import Optional
+
+import save_layout
 
 log = logging.getLogger(__name__)
 
@@ -99,7 +102,7 @@ def save_pending_snapshot(game_folder_name: str, snapshot: dict,
     is safe (no data loss, just a missed backup opportunity for this
     session)."""
     data = {
-        "taken_at":    datetime.datetime.utcnow().isoformat(),
+        "taken_at":    _utcnow().isoformat(),
         "prefix_path": str(actual_prefix_path),
         "snapshot":    snapshot,
     }
@@ -334,7 +337,7 @@ def move_and_link_file(source_file: Path, save_root: Path, game_folder_name: str
         rel = source_file.relative_to(drive_c)
     except ValueError:
         rel = Path(source_file.name)
-    canonical = Path(save_root) / "_extras" / "PC" / game_folder_name / rel
+    canonical = save_layout.extras_dir(save_root, game_folder_name) / rel
 
     if canonical.exists() and not overwrite_confirmed:
         raise SaveMoveConflict(str(canonical))
@@ -463,13 +466,13 @@ def _migrate_legacy_extra_canonical(canonical_path: Path, source_path: str,
     from here on. Never raises — a failed migration just leaves the entry
     at its old location for a future attempt, logged as a warning.
     """
-    old_root = Path(save_root) / "PC" / game_folder_name / "_extras"
+    old_root = save_layout.main_dir(save_root, game_folder_name) / "_extras"
     try:
         rel = canonical_path.relative_to(old_root)
     except ValueError:
         return canonical_path   # already new-style, or something else entirely
 
-    new_canonical = Path(save_root) / "_extras" / "PC" / game_folder_name / rel
+    new_canonical = save_layout.extras_dir(save_root, game_folder_name) / rel
     try:
         if canonical_path.exists() and not new_canonical.exists():
             new_canonical.parent.mkdir(parents=True, exist_ok=True)
@@ -501,7 +504,7 @@ def _cleanup_legacy_extras_root(save_root: Path, game_folder_name: str):
     than just leaving an empty _extras/ folder that still makes
     `any(canonical.iterdir())` true.
     """
-    old_root = Path(save_root) / "PC" / game_folder_name / "_extras"
+    old_root = save_layout.main_dir(save_root, game_folder_name) / "_extras"
     if not old_root.exists():
         return
     try:
@@ -883,7 +886,7 @@ def move_and_link(source_folder: Path, save_root: Path, game_folder_name: str,
     of an explicitly-confirmed overwrite.
     """
     source_folder = Path(source_folder)
-    canonical = Path(save_root) / "PC" / game_folder_name
+    canonical = save_layout.main_dir(save_root, game_folder_name)
 
     if canonical.exists() and any(canonical.iterdir()) and not overwrite_confirmed:
         raise SaveMoveConflict(str(canonical))
@@ -896,7 +899,7 @@ def move_and_link(source_folder: Path, save_root: Path, game_folder_name: str,
         # backup is MOVED to <save_root>/_replaced/ rather than deleted, so
         # even a confirmed overwrite is recoverable.
         import datetime as _dt
-        aside = (Path(save_root) / "_replaced" / "PC" / game_folder_name
+        aside = (save_layout.replaced_dir(save_root, game_folder_name)
                  / _dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
         aside.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(canonical), str(aside))
