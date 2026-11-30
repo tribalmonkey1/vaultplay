@@ -45,6 +45,7 @@ from utils import safe_get as _safe_get
 import datetime
 import logging
 import math
+from functools import lru_cache
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,12 +60,14 @@ from PyQt6.QtCore import (
     Qt, pyqtSignal, QTimer, QRunnable, QThreadPool, pyqtSlot, QObject,
     QPointF, QRectF, QPoint, QMimeData
 )
-from PyQt6.QtGui import (
+from PyQt6.QtGui import (QCursor,
     QPixmap, QFont, QColor, QPainter, QPen, QBrush, QPolygonF, QDrag,
     QShortcut, QKeySequence
 )
 
 import db
+import gamematch
+import platforms
 import metadata as meta_mod
 from ui.style import COLORS, menu_style, preselect_first_action
 
@@ -721,6 +724,11 @@ class ImageLoader(QRunnable):
 
 # ── Game tile ─────────────────────────────────────────────────────────────────
 
+@lru_cache(maxsize=50000)
+def _group_key(title: str) -> str:
+    return gamematch.group_key(title)
+
+
 class GameTile(QFrame):
     # game_id, Qt.KeyboardModifier — modifiers are what let LibraryView tell
     # a plain click from a modifier-held click (multi-select entry) or a
@@ -742,9 +750,16 @@ class GameTile(QFrame):
     def __init__(self, game, tile_width: int = 160, parent=None,
                  is_playing_fn=None, active_collection_fn=None,
                  is_selected_fn=None, multi_select_active_fn=None,
-                 long_press_enabled_fn=None, long_press_ms_fn=None):
+                 long_press_enabled_fn=None, long_press_ms_fn=None,
+                 variants_fn=None):
         super().__init__(parent)
         self.game_id     = game["id"]
+        # variants_fn(game_id) -> [(variant_game_id, platform_label, is_installed,
+        #                           is_favorite, is_hidden), ...]
+        # The other-platform copies of this game (same title on PC, PS1, …)
+        # when the All Games view shows them as one tile. Called fresh on
+        # every rebind/menu, never cached (tiles are pooled).
+        self._variants_fn = variants_fn
         self.tile_width  = tile_width
         # Zero-arg-per-call callable: is_playing_fn(game_id) -> bool.
         # Bound once at construction (tiles are pooled/reused across many
@@ -944,17 +959,22 @@ class GameTile(QFrame):
         self.game_id       = game["id"]
         self._is_favorite  = bool(_safe_get(game, "is_favorite", 0))
         self._is_hidden    = bool(_safe_get(game, "is_hidden",   0))
-        self._is_installed = bool(game["is_installed"])
+        variants = self._variants_fn(self.game_id) if self._variants_fn else []
+        self._is_installed = (bool(game["is_installed"])
+                              or any(v[2] for v in variants))
 
         title = game["title"] or game["display_name"] or game["folder_name"]
         elided = self.title_label.fontMetrics().elidedText(
             title, Qt.TextElideMode.ElideRight, self.tile_width - 20
         )
         self.title_label.setText(elided)
-        self.title_label.setToolTip(title)
+        tip = title
+        if len(variants) > 1:
+            tip += "\nAvailable on: " + " · ".join(v[1] for v in variants)
+        self.title_label.setToolTip(tip)
 
         self.badge_installed.setVisible(self._is_installed)
-        self.badge_favorite.setVisible(self._is_favorite)
+        self.badge_favorite.setVisible(self._is_favorite or any(v[3] for v in variants))
 
         # Re-check playing state on every rebind (not just construction) —
         # this is what makes the overlay correct for a pooled tile that
@@ -1212,61 +1232,98 @@ class GameTile(QFrame):
         # resolved fresh at click time (see _open_archive_directory) since
         # the lightweight library query this tile was built from doesn't
         # carry nas_path.
+        # When this tile stands for the same game on several platforms
+        # (All Games view), each directory entry becomes a per-platform submenu.
+        variants = self._variants_fn(self.game_id) if self._variants_fn else []
+        multi = len(variants) > 1
         open_install_action = None
-        if self._is_installed:
+        install_target = self.game_id
+        install_actions = {}
+        if multi:
+            inst = [v for v in variants if v[2]]
+            if len(inst) == 1:
+                open_install_action = menu.addAction("📁  Open Install Directory")
+                install_target = inst[0][0]
+            elif inst:
+                sub = menu.addMenu("📁  Open Install Directory")
+                for vid, label, *_ in inst:
+                    install_actions[sub.addAction(label)] = vid
+        elif self._is_installed:
             open_install_action = menu.addAction("📁  Open Install Directory")
-        open_archive_action = menu.addAction("🗄  Open Archive Directory")
-
-        # Metadata
-        menu.addSeparator()
-        edit_meta_action = menu.addAction("✏️  Edit Metadata…")
-
-        # Favorite / Hide
-        menu.addSeparator()
-        if self._is_favorite:
-            fav_action = menu.addAction("★  Remove from Favorites")
+        open_archive_action = None
+        archive_actions = {}
+        if multi:
+            sub = menu.addMenu("🗄  Open Archive Directory")
+            for vid, label, *_ in variants:
+                archive_actions[sub.addAction(label)] = vid
         else:
-            fav_action = menu.addAction("☆  Add to Favorites")
-        if self._is_hidden:
-            hide_action = menu.addAction("👁  Unhide Game")
-        else:
-            hide_action = menu.addAction("⊘  Hide Game")
+            open_archive_action = menu.addAction("🗄  Open Archive Directory")
 
-        # Version tracking
-        menu.addSeparator()
-        track_action = menu.addAction("🔔  Track Version Updates…")
-
-        # ── Collections ──────────────────────────────────────────────────────
-        menu.addSeparator()
-        active_collection_id, active_collection_name = (
-            self._active_collection_fn() if self._active_collection_fn else (None, None)
-        )
-
-        remove_from_active_action = None
-        if active_collection_id is not None:
-            remove_from_active_action = menu.addAction(
-                f"➖  Remove from {active_collection_name}")
-
-        add_to_collection_menu = menu.addMenu("➕  Add to Collection")
-        member_ids = db.get_collection_ids_for_game(self.game_id)
-        collections = db.get_collections_for_tile_menu()
+        multi_actions = {}      # action -> (kind, game_id, arg)  [multi-platform tiles]
+        edit_meta_action = fav_action = hide_action = track_action = None
+        new_collection_action = remove_from_active_action = None
         collection_actions = {}
-        for c in collections:
-            is_member = c["id"] in member_ids
-            label = ("✓  " if is_member else "") + c["name"]
-            act = add_to_collection_menu.addAction(label)
-            collection_actions[act] = (c["id"], is_member)
-        add_to_collection_menu.addSeparator()
-        new_collection_action = add_to_collection_menu.addAction("+ New Collection…")
+        if multi:
+            self._add_multi_platform_actions(menu, variants, multi_actions)
+        else:
+            # Metadata
+            menu.addSeparator()
+            edit_meta_action = menu.addAction("✏️  Edit Metadata…")
+
+            # Favorite / Hide
+            menu.addSeparator()
+            if self._is_favorite:
+                fav_action = menu.addAction("★  Remove from Favorites")
+            else:
+                fav_action = menu.addAction("☆  Add to Favorites")
+            if self._is_hidden:
+                hide_action = menu.addAction("👁  Unhide Game")
+            else:
+                hide_action = menu.addAction("⊘  Hide Game")
+
+            # Version tracking
+            menu.addSeparator()
+            track_action = menu.addAction("🔔  Track Version Updates…")
+
+            # ── Collections ──────────────────────────────────────────────────────
+            menu.addSeparator()
+            active_collection_id, active_collection_name = (
+                self._active_collection_fn() if self._active_collection_fn else (None, None)
+            )
+
+            remove_from_active_action = None
+            if active_collection_id is not None:
+                remove_from_active_action = menu.addAction(
+                    f"➖  Remove from {active_collection_name}")
+
+            add_to_collection_menu = menu.addMenu("➕  Add to Collection")
+            member_ids = db.get_collection_ids_for_game(self.game_id)
+            collections = db.get_collections_for_tile_menu()
+            collection_actions = {}
+            for c in collections:
+                is_member = c["id"] in member_ids
+                label = ("✓  " if is_member else "") + c["name"]
+                act = add_to_collection_menu.addAction(label)
+                collection_actions[act] = (c["id"], is_member)
+            add_to_collection_menu.addSeparator()
+            new_collection_action = add_to_collection_menu.addAction("+ New Collection…")
 
         menu.setStyleSheet(menu_style())
         if controller:
             preselect_first_action(menu)
         chosen = menu.exec(global_pos)
-        if open_install_action is not None and chosen == open_install_action:
-            self._open_install_directory()
-        elif chosen == open_archive_action:
-            self._open_archive_directory()
+        if chosen is None:
+            return
+        if chosen in multi_actions:
+            self._run_multi_action(*multi_actions[chosen])
+        elif open_install_action is not None and chosen == open_install_action:
+            self._open_install_directory(install_target)
+        elif chosen in install_actions:
+            self._open_install_directory(install_actions[chosen])
+        elif open_archive_action is not None and chosen == open_archive_action:
+            self._open_archive_directory(self.game_id)
+        elif chosen in archive_actions:
+            self._open_archive_directory(archive_actions[chosen])
         elif chosen == edit_meta_action:
             self.edit_metadata.emit(self.game_id)
         elif chosen == fav_action:
@@ -1289,6 +1346,64 @@ class GameTile(QFrame):
             collection_id, was_member = collection_actions[chosen]
             self.collection_toggled.emit(self.game_id, collection_id, not was_member)
 
+    # ── Multi-platform tiles: per-platform submenus ─────────────────────────
+    def _add_multi_platform_actions(self, menu, variants, out: dict):
+        """Edit / Favorite / Hide / Track / Collections for a tile that stands
+        for the same game on several platforms: each becomes a submenu with
+        one entry per platform, so the action hits exactly the copy you pick."""
+        menu.addSeparator()
+        sub = menu.addMenu("✏️  Edit Metadata…")
+        for vid, label, *_ in variants:
+            out[sub.addAction(label)] = ("edit", vid, None)
+
+        menu.addSeparator()
+        sub = menu.addMenu("☆  Favorites")
+        for vid, label, _inst, fav, _hid in variants:
+            text = f"{label}  —  " + ("★  Remove from Favorites" if fav else "☆  Add to Favorites")
+            out[sub.addAction(text)] = ("fav", vid, not fav)
+        sub = menu.addMenu("⊘  Hide Game")
+        for vid, label, _inst, _fav, hid in variants:
+            text = f"{label}  —  " + ("👁  Unhide" if hid else "⊘  Hide")
+            out[sub.addAction(text)] = ("hide", vid, not hid)
+
+        menu.addSeparator()
+        sub = menu.addMenu("🔔  Track Version Updates…")
+        for vid, label, *_ in variants:
+            out[sub.addAction(label)] = ("track", vid, None)
+
+        menu.addSeparator()
+        coll_menu = menu.addMenu("➕  Add to Collection")
+        collections = db.get_collections_for_tile_menu()
+        for vid, label, *_ in variants:
+            plat = coll_menu.addMenu(label)
+            member_ids = db.get_collection_ids_for_game(vid)
+            for c in collections:
+                is_member = c["id"] in member_ids
+                act = plat.addAction(("✓  " if is_member else "") + c["name"])
+                out[act] = ("coll", vid, (c["id"], not is_member))
+            plat.addSeparator()
+            out[plat.addAction("+ New Collection…")] = ("coll_new", vid, None)
+
+    def _run_multi_action(self, kind: str, vid: int, arg):
+        if kind == "edit":
+            self.edit_metadata.emit(vid)
+        elif kind == "fav":
+            db.set_favorite(vid, arg)
+            self.state_changed.emit(vid)
+        elif kind == "hide":
+            db.set_hidden(vid, arg)
+            self.state_changed.emit(vid)
+        elif kind == "track":
+            self.track_versions.emit(vid)
+        elif kind == "coll":
+            self.collection_toggled.emit(vid, arg[0], arg[1])
+        elif kind == "coll_new":
+            from PyQt6.QtWidgets import QInputDialog
+            name, ok = QInputDialog.getText(self, "New Collection", "Collection name:")
+            name = name.strip()
+            if ok and name:
+                self.collection_created.emit(vid, name)
+
     # ── Open directory actions ───────────────────────────────────────────────
     # Mirrors ui/cogwheel_menu.py's CogwheelButton._open_folder()/_open_path()
     # pattern exactly, so behavior (xdg-open, missing-folder messaging) is
@@ -1298,8 +1413,8 @@ class GameTile(QFrame):
     # nas_path for every tile — see its docstring) since this only runs
     # once, on an explicit user action.
 
-    def _open_install_directory(self):
-        game = db.get_game(self.game_id)
+    def _open_install_directory(self, game_id=None):
+        game = db.get_game(game_id if game_id is not None else self.game_id)
         if not game:
             return
         install_path = (game["install_path"] or "").strip()
@@ -1310,8 +1425,8 @@ class GameTile(QFrame):
             return
         self._open_path(install_path)
 
-    def _open_archive_directory(self):
-        game = db.get_game(self.game_id)
+    def _open_archive_directory(self, game_id=None):
+        game = db.get_game(game_id if game_id is not None else self.game_id)
         if not game:
             return
         nas_path = (game["nas_path"] or "").strip()
@@ -1443,6 +1558,9 @@ class LibraryView(QWidget):
         # a whole row's worth, ~cols of them, scrolling in at once), and were
         # previously found by scanning every live tile; this makes that O(1).
         self._tiles_by_game_id: dict[int, GameTile] = {}
+        # All Games view: representative game id -> every platform copy of it
+        self._variants_by_rep: dict[int, list] = {}
+        self._cat_label_cache = None
 
         # Tiles that scrolled out of range are hidden and parked here for
         # reuse rather than destroyed — recreating a GameTile from scratch
@@ -1763,6 +1881,7 @@ class LibraryView(QWidget):
 
     def load_games(self, games: list, reset_scroll: bool = True):
         self._all_games = games
+        self._cat_label_cache = None
         self._rebuild(reset_scroll=reset_scroll)
 
     def apply_filter(self, key: str):
@@ -2353,7 +2472,107 @@ class LibraryView(QWidget):
         # established above (Group B') is what's kept.
         games = self._sort_games(games, fs.sort)
 
+        # ── Same game on several platforms → one tile (All Games only) ───────
+        # With a platform/collection filter active every copy is shown on its
+        # own, so the PC filter opens the PC game and the PS1 filter the PS1.
+        if fs.sidebar_key == "all" and not fs.category and fs.collection is None:
+            games = self._collapse_platform_variants(games)
+        else:
+            self._variants_by_rep = {}
+
         return games
+
+    # ── Multi-platform games ─────────────────────────────────────────────────
+
+    def _category_label(self, category: str) -> str:
+        if self._cat_label_cache is None:
+            try:
+                self._cat_label_cache = {
+                    c["folder_name"]: (c["display_name"] or c["folder_name"])
+                    for c in db.get_all_categories()}
+            except Exception:
+                self._cat_label_cache = {}
+        return self._cat_label_cache.get(category) or category or "Other"
+
+    def _collapse_platform_variants(self, games: list) -> list:
+        """Merge copies of the same title that live in DIFFERENT platform
+        folders into one entry (the PC copy is the representative when there
+        is one). Two copies in the same platform folder stay separate."""
+        buckets: dict = {}
+        placed: dict = {}
+        for g in games:
+            key = _group_key(g["title"] or g["display_name"] or g["folder_name"])
+            cat = _safe_get(g, "category") or ""
+            lists = buckets.setdefault(key, [])
+            for lst in lists:
+                if all((_safe_get(m, "category") or "") != cat for m in lst):
+                    lst.append(g)
+                    placed[g["id"]] = lst
+                    break
+            else:
+                lst = [g]
+                lists.append(lst)
+                placed[g["id"]] = lst
+
+        pc_cache: dict = {}
+
+        def _is_pc(cat):
+            if cat not in pc_cache:
+                try:
+                    pc_cache[cat] = platforms.is_pc(db.get_category_platform(cat))
+                except Exception:
+                    pc_cache[cat] = False
+            return pc_cache[cat]
+
+        out, emitted, variants = [], set(), {}
+        for g in games:
+            lst = placed[g["id"]]
+            if id(lst) in emitted:
+                continue
+            emitted.add(id(lst))
+            if len(lst) == 1:
+                out.append(lst[0])
+                continue
+            rep = next((m for m in lst if _is_pc(_safe_get(m, "category") or "")), lst[0])
+            variants[rep["id"]] = lst
+            out.append(rep)
+        self._variants_by_rep = variants
+        return out
+
+    def _variant_entries(self, game_id: int) -> list:
+        """[(game_id, platform_label, is_installed, is_favorite, is_hidden)]
+        for a tile that stands
+        for several platform copies; [] for an ordinary tile."""
+        lst = self._variants_by_rep.get(game_id)
+        if not lst or len(lst) < 2:
+            return []
+        # Representative (the PC copy when there is one) first, rest A–Z.
+        ordered = [m for m in lst if m["id"] == game_id] + sorted(
+            (m for m in lst if m["id"] != game_id),
+            key=lambda m: self._category_label(_safe_get(m, "category") or "").lower())
+        return [(m["id"], self._category_label(_safe_get(m, "category") or ""),
+                 bool(m["is_installed"]),
+                 bool(_safe_get(m, "is_favorite", 0)),
+                 bool(_safe_get(m, "is_hidden", 0))) for m in ordered]
+
+    def _choose_variant(self, game_id: int, entries: list):
+        """Popup asking which platform's copy to open. Returns the chosen
+        game id, or None if dismissed."""
+        from PyQt6.QtWidgets import QMenu
+        menu = QMenu(self)
+        menu.setStyleSheet(menu_style())
+        header = menu.addAction("Open which version?")
+        header.setEnabled(False)
+        menu.addSeparator()
+        actions = {}
+        for vid, label, installed, *_ in entries:
+            actions[menu.addAction(label + ("   ✓ installed" if installed else ""))] = vid
+        tile = self._tiles_by_game_id.get(game_id)
+        pos = (tile.mapToGlobal(tile.rect().center()) if tile is not None
+               else QCursor.pos())
+        preselect_first_action(menu)
+        chosen = menu.exec(pos)
+        return actions.get(chosen)
 
     def _on_search(self, text: str):
         self._pending_search_text = text
@@ -2572,7 +2791,8 @@ class LibraryView(QWidget):
                                 is_selected_fn=self._is_game_selected,
                                 multi_select_active_fn=self._is_multi_select_active,
                                 long_press_enabled_fn=self._long_press_enabled,
-                                long_press_ms_fn=self._long_press_ms)
+                                long_press_ms_fn=self._long_press_ms,
+                                variants_fn=self._variant_entries)
                 tile.clicked.connect(self._on_tile_clicked)
                 tile.long_press_triggered.connect(self._on_tile_long_press)
                 tile.bulk_menu_requested.connect(self._on_tile_bulk_menu_requested)
@@ -2715,6 +2935,12 @@ class LibraryView(QWidget):
             return
         if self._modifier_enabled() and (modifiers & self._configured_modifier_flag()):
             self._enter_multi_select(game_id)
+            return
+        entries = self._variant_entries(game_id)
+        if len(entries) > 1:
+            chosen = self._choose_variant(game_id, entries)
+            if chosen is not None:
+                self.game_selected.emit(chosen)
             return
         self.game_selected.emit(game_id)
 

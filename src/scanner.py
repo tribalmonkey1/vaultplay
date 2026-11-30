@@ -1237,8 +1237,8 @@ def _register_archive_file(name: str, path: Path, ftype: str, size: int,
             install_tag  = "emulator",
             category     = category,
         )
-        new_set.add(name)
-        if name in existing:
+        new_set.add((category or "", name))
+        if (category or "", name) in existing:
             counters["updated"] += 1
         else:
             counters["new"] += 1
@@ -1290,8 +1290,8 @@ def _register_rom_file(file_path: Path, category: str,
             install_tag  = "emulator",
             category     = category,
         )
-        new_set.add(name)
-        if name in existing:
+        new_set.add((category or "", name))
+        if (category or "", name) in existing:
             counters["updated"] += 1
         else:
             counters["new"] += 1
@@ -1309,8 +1309,9 @@ def _register_game(folder_path: Path, category: str,
     name = folder_path.name
     sig = _fp_signature(folder_path, counters)
     key = str(folder_path)
-    if (sig and not _FP["full"] and name in existing and _FP["old"].get(key) == sig):
-        new_set.add(name)
+    gkey = (category or "", name)
+    if (sig and not _FP["full"] and gkey in existing and _FP["old"].get(key) == sig):
+        new_set.add(gkey)
         counters["updated"] += 1
         with _CTR_LOCK:
             _FP["skipped"] += 1
@@ -1339,8 +1340,8 @@ def _register_game_full(folder_path: Path, category: str,
             install_tag  = info["install_tag"],
             category     = category,
         )
-        new_set.add(folder_name)
-        if folder_name in existing:
+        new_set.add((category or "", folder_name))
+        if (category or "", folder_name) in existing:
             counters["updated"] += 1
         else:
             counters["new"] += 1
@@ -1439,7 +1440,9 @@ def scan_nas(nas_path: str, progress_callback=None) -> dict:
                 "errors": [str(e)], "categories": []}
 
     blacklisted = db.get_blacklisted_categories()
-    existing    = {g["folder_name"] for g in db.get_all_games()}
+    # A game is identified by (platform folder, folder name): the same title
+    # in two platform folders is two games.
+    existing    = {(g["category"] or "", g["folder_name"]) for g in db.get_all_games()}
     counters    = {"new": 0, "updated": 0, "errors": []}
     new_set     = set()
     cats_found  = []

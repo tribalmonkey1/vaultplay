@@ -464,7 +464,8 @@ class InstallDialog(QDialog):
         cl_inner.addWidget(cl_t)
         cl_inner.addWidget(cl_s)
         self.cleanup_check = SettingsToggle(
-            checked=db.get_setting("auto_cleanup_tmp", "true") == "true")
+            checked=db.get_setting("auto_cleanup_tmp", "true") == "true",
+            focus_ring=True)
         cl_row.addLayout(cl_inner)
         cl_row.addStretch()
         cl_row.addWidget(self.cleanup_check, 0, Qt.AlignmentFlag.AlignVCenter)

@@ -1810,7 +1810,10 @@ class GameDetailView(QWidget):
         # Rebuilt every load_game() call (info_card_layout is cleared above),
         # same as every other row in this card.
         completion_row = QWidget()
-        completion_row.setStyleSheet("background: transparent;")
+        # Scoped: an unscoped sheet cascades into the combo's popup list and
+        # made the dropdown transparent.
+        completion_row.setObjectName("completionRow")
+        completion_row.setStyleSheet("#completionRow { background: transparent; }")
         cr_layout = QHBoxLayout(completion_row)
         cr_layout.setContentsMargins(0, 10, 0, 0)
         cr_layout.setSpacing(8)

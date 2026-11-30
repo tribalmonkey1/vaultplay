@@ -3452,7 +3452,11 @@ class SettingsView(QWidget):
             self.rescan_requested.emit(nas_path)
 
     def _clear_cache(self):
-        db.clear_metadata_cache()
+        try:
+            db.clear_metadata_cache()
+        except ValueError as e:
+            from PyQt6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "Cache not cleared", str(e))
 
     def _trigger_metadata_fetch(self):
         sgdb_key = db.get_setting("sgdb_api_key", "")

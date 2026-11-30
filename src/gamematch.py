@@ -93,6 +93,59 @@ def norm_title(t: str) -> str:
     return " ".join(words)
 
 
+# Roman numerals → digits for cross-platform grouping, so "Final Fantasy IX",
+# "Final Fantasy 9" and "Final Fantasy X"/"Final Fantasy 10" all line up.
+# Any valid roman numeral (I … MMMCMXCIX), single letters included.
+_ROMAN_RE = re.compile(
+    r"(m{0,3})(cm|cd|d?c{0,3})(xc|xl|l?x{0,3})(ix|iv|v?i{0,3})")
+
+
+def _roman_value(w: str) -> int:
+    """Value of a roman-numeral token, or 0 if it isn't one."""
+    m = _ROMAN_RE.fullmatch(w)
+    if not w or not m:
+        return 0
+    thousands, hundreds, tens, ones = m.groups()
+    def part(s, one, five, ten):
+        if s == one + ten: return 9
+        if s == one + five: return 4
+        n = 5 if s.startswith(five) else 0
+        return n + s.count(one)
+    return (1000 * len(thousands) + 100 * part(hundreds, "c", "d", "m")
+            + 10 * part(tens, "x", "l", "c") + part(ones, "i", "v", "x"))
+
+
+# Games whose title really contains a roman numeral that is NOT a sequel
+# number, so it must stay as the letter instead of becoming a digit
+# ("Mega Man X" is the X series, not "Mega Man 10"). Normal behaviour is for
+# roman and arabic numerals to group together; ADD A TITLE HERE ONLY when two
+# genuinely different games would otherwise be merged. Matched anywhere in a
+# title, ignoring case, punctuation and "(USA)"-style tags.
+# ONLY USE ROMAN NUMERALS, NOT NUMERIC NUMBERS
+ROMAN_EXCEPTIONS = [
+    "Mega Man X",
+]
+
+
+def _exception_phrases() -> list:
+    return [tuple(norm_title(p).split()) for p in ROMAN_EXCEPTIONS if p]
+
+
+def group_key(t: str) -> str:
+    """Key used to recognise the SAME game on different platforms (the PC and
+    PS1 copies of Final Fantasy IX). norm_title() plus roman→arabic numerals,
+    except inside the titles listed in ROMAN_EXCEPTIONS."""
+    words = norm_title(t).split()
+    keep = set()                      # word positions inside an exception title
+    for phrase in _exception_phrases():
+        n = len(phrase)
+        for i in range(len(words) - n + 1):
+            if tuple(words[i:i + n]) == phrase:
+                keep.update(range(i, i + n))
+    return " ".join(w if i in keep else str(_roman_value(w) or w)
+                    for i, w in enumerate(words))
+
+
 def platform_key(category: Optional[str]) -> Optional[str]:
     """Library category folder name → canonical platform key, or None
     ("PC", unknown folders, blank)."""

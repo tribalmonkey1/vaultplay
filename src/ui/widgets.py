@@ -6,7 +6,7 @@ cogwheel_menu, install_dialog, edit_metadata_dialog, wishlist_dialog,
 game_detail, library_view and settings_view. Keep ONE copy here.
 """
 from PyQt6.QtWidgets import QComboBox, QFrame, QLabel, QVBoxLayout, QWidget
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QRectF, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPen
 
 from ui.style import COLORS
@@ -18,7 +18,19 @@ _LABEL_BASE = "background: transparent; border: none;"
 
 class NoScrollComboBox(QComboBox):
     """QComboBox that ignores scroll-wheel events so scrolling a page never
-    silently changes the selected value."""
+    silently changes the selected value. Its popup list gets an explicit
+    opaque style: a parent container with an unscoped `background:
+    transparent` stylesheet otherwise cascades into the popup and makes it
+    see-through."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.view().setStyleSheet(
+            f"QAbstractItemView {{ background: {COLORS['surface2']};"
+            f" border: 1px solid {COLORS['border']};"
+            f" selection-background-color: {COLORS['surface3']};"
+            f" color: {COLORS['text']}; padding: 4px; }}")
+
     def wheelEvent(self, event):
         event.ignore()
 
@@ -75,9 +87,17 @@ class SettingsToggle(QWidget):
     `changed`."""
     changed = pyqtSignal(bool)
 
-    def __init__(self, checked: bool = False, parent=None):
+    _PAD = 3   # room for the focus ring (same geometry as ui/focus_ring.py)
+
+    def __init__(self, checked: bool = False, parent=None, focus_ring: bool = False):
+        """focus_ring=True makes the toggle draw its own controller/keyboard
+        focus outline (same accent ring as ui/focus_ring.py). Use it in
+        dialogs; Settings pages draw the ring with a FocusRing overlay."""
         super().__init__(parent)
-        self.setFixedSize(44, 24)
+        self._focus_ring = focus_ring
+        self._show_ring = False
+        self._off = self._PAD if focus_ring else 0
+        self.setFixedSize(44 + 2 * self._off, 24 + 2 * self._off)
         self._checked = checked
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         # Opt into Qt's focus chain (plain QWidget defaults to NoFocus, which
@@ -87,15 +107,31 @@ class SettingsToggle(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        o = self._off
         track = QColor(COLORS["accent"]) if self._checked else QColor("#3a3f52")
         p.setBrush(QBrush(track))
         p.setPen(QPen(QColor("#555a70"), 1))
-        p.drawRoundedRect(0, 0, 44, 24, 12, 12)
+        p.drawRoundedRect(o, o, 44, 24, 12, 12)
         knob = QColor("#ffffff") if self._checked else QColor("#aaaaaa")
         p.setBrush(QBrush(knob))
         p.setPen(Qt.PenStyle.NoPen)
-        p.drawEllipse(23 if self._checked else 3, 3, 18, 18)
+        p.drawEllipse(o + (23 if self._checked else 3), o + 3, 18, 18)
+        if self._focus_ring and self._show_ring:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(COLORS["accent"]), 2))
+            p.drawRoundedRect(QRectF(1, 1, self.width() - 2, self.height() - 2), 8, 8)
         p.end()
+
+    def focusInEvent(self, event):
+        # Ring for keyboard/controller focus only — not for a mouse click.
+        self._show_ring = event.reason() != Qt.FocusReason.MouseFocusReason
+        self.update()
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event):
+        self._show_ring = False
+        self.update()
+        super().focusOutEvent(event)
 
     def toggle(self):
         self._checked = not self._checked

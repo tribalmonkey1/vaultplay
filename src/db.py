@@ -20,11 +20,15 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
+import logging
+import re
 import sqlite3
 import json
 import os
 from pathlib import Path
 from typing import Optional
+
+log = logging.getLogger(__name__)
 
 import platforms
 import emulators
@@ -75,7 +79,7 @@ def init_db():
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS games (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
-                folder_name     TEXT NOT NULL UNIQUE,
+                folder_name     TEXT NOT NULL,   -- unique per (category, folder_name), see idx_games_category_folder
                 nas_path        TEXT NOT NULL,
                 display_name    TEXT,
                 file_type       TEXT,   -- 'rar', '7zip', 'loose', 'installer'
@@ -312,7 +316,72 @@ def init_db():
             );
         """)
     _migrate_db()
+    _rekey_games_per_category()
     _init_default_settings()
+
+
+def _rekey_games_per_category():
+    """Make a game's identity (category, folder_name) instead of folder_name.
+
+    games.folder_name used to be UNIQUE on its own, so the same title in two
+    platform folders (e.g. PC/Final Fantasy IX and PS1/Final Fantasy IX) was
+    ONE row: scanning the second silently overwrote the first. SQLite can't
+    drop a column constraint in place, so for an old database the games table
+    is rebuilt (ids, and therefore every child row, are preserved) and a
+    UNIQUE index on (category, folder_name) is added. Safe to run repeatedly.
+    """
+    conn = get_connection()
+    try:
+        conn.isolation_level = None          # manual transaction control
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='games'"
+        ).fetchone()
+        if not row or not row["sql"]:
+            return
+        pat = re.compile(r"(folder_name\s+TEXT\s+NOT\s+NULL)\s+UNIQUE", re.I)
+        if pat.search(row["sql"]):
+            try:
+                import dbsafety
+                dbsafety.backup_now("before_games_rekey")
+            except Exception:
+                pass
+            new_sql = pat.sub(r"\1", row["sql"], count=1)
+            new_sql = re.sub(
+                r"^\s*CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?[\"`\[]?games[\"`\]]?",
+                "CREATE TABLE games_new", new_sql, count=1, flags=re.I)
+            extra = [r["sql"] for r in conn.execute(
+                "SELECT sql FROM sqlite_master WHERE tbl_name='games' "
+                "AND type IN ('index','trigger') AND sql IS NOT NULL")]
+            # foreign_keys must be OFF while the parent table is dropped,
+            # or ON DELETE CASCADE would wipe every child row.
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                conn.execute("BEGIN")
+                conn.execute("DROP TABLE IF EXISTS games_new")
+                conn.execute(new_sql)
+                conn.execute("INSERT INTO games_new SELECT * FROM games")
+                conn.execute("DROP TABLE games")
+                conn.execute("ALTER TABLE games_new RENAME TO games")
+                for stmt in extra:
+                    conn.execute(stmt)
+                bad = conn.execute("PRAGMA foreign_key_check").fetchall()
+                if bad:
+                    raise sqlite3.IntegrityError(
+                        f"foreign_key_check failed after games rebuild: {len(bad)} rows")
+                conn.execute("COMMIT")
+                log.info("games table rebuilt: identity is now (category, folder_name)")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("BEGIN")
+        conn.execute("UPDATE games SET category='' WHERE category IS NULL")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_games_category_folder "
+                     "ON games(category, folder_name)")
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
 
 
 def _init_default_settings():
@@ -943,6 +1012,63 @@ def get_all_settings() -> dict:
         return {row["key"]: row["value"] for row in rows}
 
 
+_CACHE_MARKER = ".vaultplay-cache"
+
+
+def _empty_cache_dir(cache: Path) -> None:
+    """Empty the art-cache folder (and recreate it), refusing anything that
+    doesn't look like a VaultPlay cache.
+
+    `cache_path` is a free-text user setting. Previously the clear functions
+    ran shutil.rmtree() on whatever it held, so pointing it at e.g. ~ or a
+    games folder and pressing 'Clear cache' (or a NAS-path change) would
+    delete that folder. Now we only ever delete the folder's CONTENTS, and
+    only when it is the default cache, carries our marker file, is empty, or
+    is plainly named like a cache. Raises ValueError otherwise."""
+    import shutil
+    try:
+        target = Path(os.path.expanduser(str(cache))).resolve()
+    except OSError as e:
+        raise ValueError(f"Bad cache location: {e}")
+    home = Path.home().resolve()
+    config = CONFIG_DIR.resolve()
+    default = (config / "cache")
+    protected = {Path("/"), home, config, config.parent, home.parent}
+    if target in protected or len(target.parts) < 3:
+        raise ValueError(f"Refusing to clear {target}: not a cache folder.")
+    nas = (get_setting("nas_path", "") or "").strip()
+    if nas:
+        nr = Path(os.path.expanduser(nas)).resolve()
+        if target == nr or nr in target.parents or target in nr.parents:
+            raise ValueError(f"Refusing to clear {target}: it overlaps the "
+                             "NAS game folder.")
+    if target.exists():
+        if not target.is_dir():
+            raise ValueError(f"{target} is not a folder.")
+        looks_ok = (target == default
+                    or (target / _CACHE_MARKER).exists()
+                    or "cache" in target.name.lower()
+                    or not any(target.iterdir()))
+        if not looks_ok:
+            raise ValueError(
+                f"Refusing to clear {target}: it has files in it and doesn't "
+                "look like a VaultPlay cache folder. Choose a dedicated, "
+                "empty folder for the cache.")
+        for child in target.iterdir():
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                try:
+                    child.unlink()
+                except OSError:
+                    pass
+    target.mkdir(parents=True, exist_ok=True)
+    try:
+        (target / _CACHE_MARKER).touch()
+    except OSError:
+        pass
+
+
 def clear_all_games():
     """Remove all games and their metadata/installs. Called when NAS path changes."""
     with get_connection() as conn:
@@ -952,11 +1078,7 @@ def clear_all_games():
         conn.execute("DELETE FROM game_addons")
         conn.execute("DELETE FROM games")
         conn.execute("DELETE FROM categories")
-    import shutil
-    cache = Path(get_setting("cache_path", str(CONFIG_DIR / "cache")))
-    if cache.exists():
-        shutil.rmtree(cache)
-    cache.mkdir(parents=True, exist_ok=True)
+    _empty_cache_dir(Path(get_setting("cache_path", str(CONFIG_DIR / "cache"))))
 
 
 def clear_database():
@@ -983,10 +1105,7 @@ def clear_database():
             DROP TABLE IF EXISTS settings;
         """)
     # Wipe art cache directory
-    cache = Path.home() / ".config" / "vaultplay" / "cache"
-    if cache.exists():
-        shutil.rmtree(cache)
-    cache.mkdir(parents=True, exist_ok=True)
+    _empty_cache_dir(CONFIG_DIR / "cache")
     # Re-initialize
     init_db()
 
@@ -1200,7 +1319,7 @@ def upsert_game(folder_name: str, nas_path: str, display_name: str,
                 (folder_name, nas_path, display_name, file_type, archive_name,
                  size_bytes, install_tag, category, last_scanned)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-            ON CONFLICT(folder_name) DO UPDATE SET
+            ON CONFLICT(category, folder_name) DO UPDATE SET
                 nas_path     = excluded.nas_path,
                 display_name = excluded.display_name,
                 file_type    = excluded.file_type,
@@ -1210,9 +1329,10 @@ def upsert_game(folder_name: str, nas_path: str, display_name: str,
                 category     = excluded.category,
                 last_scanned = datetime('now')
         """, (folder_name, nas_path, display_name, file_type,
-              archive_name, size_bytes, install_tag, category))
+              archive_name, size_bytes, install_tag, category or ""))
         row = conn.execute(
-            "SELECT id FROM games WHERE folder_name=?", (folder_name,)
+            "SELECT id FROM games WHERE category=? AND folder_name=?",
+            (category or "", folder_name)
         ).fetchone()
         game_id = row["id"]
         # Ensure a game_state row exists — INSERT OR IGNORE preserves any
@@ -1949,11 +2069,7 @@ def get_cache_size_bytes() -> int:
 
 def clear_metadata_cache():
     """Remove all cached artwork files and art_cache records."""
-    import shutil
-    cache_path = Path(get_setting("cache_path", str(CONFIG_DIR / "cache")))
-    if cache_path.exists():
-        shutil.rmtree(cache_path)
-    cache_path.mkdir(parents=True, exist_ok=True)
+    _empty_cache_dir(Path(get_setting("cache_path", str(CONFIG_DIR / "cache"))))
     with get_connection() as conn:
         conn.execute("DELETE FROM art_cache")
         conn.execute("DELETE FROM metadata")

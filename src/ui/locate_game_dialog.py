@@ -77,13 +77,17 @@ class _PathRow(QWidget):
 
     def __init__(self, label, placeholder, browse_fn, parent=None):
         super().__init__(parent)
-        self.setStyleSheet("background: transparent; border: none;")
+        # Scoped by objectName: an unscoped sheet here cascaded into the
+        # line edit and Browse button and stripped their backgrounds.
+        self.setObjectName("pathRow")
+        self.setStyleSheet("#pathRow { background: transparent; border: none; }")
         col = QVBoxLayout(self)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(4)
         lbl = QLabel(label)
         lbl.setFont(QFont("DM Mono", 8))
-        lbl.setStyleSheet(f"color: {COLORS['text_muted']}; letter-spacing: 1px;")
+        lbl.setStyleSheet(f"color: {COLORS['text_muted']}; letter-spacing: 1px;"
+                          " background: transparent; border: none;")
         col.addWidget(lbl)
         row = QHBoxLayout()
         row.setSpacing(8)
