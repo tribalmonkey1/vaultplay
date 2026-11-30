@@ -44,7 +44,7 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
-from ui.widgets import SectionBox
+from ui.widgets import SectionBox, scope_transparent
 import logging
 from pathlib import Path
 from typing import Optional
@@ -72,7 +72,7 @@ _LABEL_BASE = "background: transparent; border: none;"
 
 def _field_row(label: str, widget: QWidget) -> QWidget:
     row = QWidget()
-    row.setStyleSheet("background: transparent;")
+    scope_transparent(row)
     l = QHBoxLayout(row)
     l.setContentsMargins(0, 0, 0, 0)
     l.setSpacing(10)

@@ -41,9 +41,9 @@ from typing import Optional, Callable
 
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit,
-    QWidget, QFrame, QScrollArea, QGridLayout, QSizePolicy
+    QWidget, QFrame, QScrollArea, QGridLayout
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QThread, QRunnable, QThreadPool, pyqtSlot, QObject, QSize
+from PyQt6.QtCore import Qt, pyqtSignal, QThread, QRunnable, QThreadPool, pyqtSlot, QObject
 from PyQt6.QtGui import QFont, QPixmap
 
 import metadata as meta_mod

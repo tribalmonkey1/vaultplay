@@ -66,7 +66,7 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
-from ui.widgets import SectionBox
+from ui.widgets import SectionBox, scope_transparent
 import json
 import logging
 import shutil
@@ -153,7 +153,7 @@ def _field_row(label: str, widget: QWidget) -> QWidget:
     """Labeled row: fixed-width muted label + the field, used for every
     plain text field in the Basic Info section."""
     row = QWidget()
-    row.setStyleSheet("background: transparent;")
+    scope_transparent(row)
     l = QHBoxLayout(row)
     l.setContentsMargins(0, 0, 0, 0)
     l.setSpacing(10)
@@ -607,7 +607,7 @@ class SteamAppPickerDialog(QDialog):
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setMaximumHeight(320)
         self._results_body = QWidget()
-        self._results_body.setStyleSheet("background: transparent;")
+        scope_transparent(self._results_body)
         self._results_layout = QVBoxLayout(self._results_body)
         self._results_layout.setContentsMargins(0, 0, 0, 0)
         self._results_layout.setSpacing(6)
@@ -892,7 +892,7 @@ class EditMetadataDialog(QDialog):
         # ── Steam App ID ──────────────────────────────────────────────────────
         steam_box = SectionBox("Steam App ID")
         steam_row = QWidget()
-        steam_row.setStyleSheet("background: transparent;")
+        scope_transparent(steam_row)
         steam_row_l = QHBoxLayout(steam_row)
         steam_row_l.setContentsMargins(0, 0, 0, 0)
         steam_row_l.setSpacing(8)
@@ -927,7 +927,7 @@ class EditMetadataDialog(QDialog):
         # still needs to stick the way a hand-typed URL would.
         trailer_box = SectionBox("Trailer")
         trailer_row = QWidget()
-        trailer_row.setStyleSheet("background: transparent;")
+        scope_transparent(trailer_row)
         trailer_row_l = QHBoxLayout(trailer_row)
         trailer_row_l.setContentsMargins(0, 0, 0, 0)
         trailer_row_l.setSpacing(8)

@@ -37,13 +37,11 @@ if _here not in _sys.path:
 # ─────────────────────────────────────────────────────────────────────────────
 
 import logging
-import os
 import re
 import shlex
 import shutil
 import subprocess
 import time
-from pathlib import Path
 from typing import Optional
 
 import db

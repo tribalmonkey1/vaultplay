@@ -9,7 +9,6 @@ Result: exec() == Accepted → restore what's ticked.
         self.never is True → user chose "Don't ask again for this game".
 """
 import datetime
-from pathlib import Path
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont

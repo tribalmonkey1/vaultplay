@@ -35,16 +35,15 @@ from typing import Optional
 
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
-    QLabel, QPushButton, QStackedWidget, QSizePolicy,
-    QFrame, QApplication, QMessageBox, QLineEdit, QAbstractButton, QDialog,
-    QAbstractItemView
+    QLabel, QPushButton, QStackedWidget, QFrame,
+    QApplication, QMessageBox, QLineEdit, QAbstractButton, QDialog, QAbstractItemView,
+    QScrollArea
 )
-from PyQt6.QtCore import Qt, QThread, QThreadPool, QTimer, pyqtSignal, QSize, QPoint, QEvent
-from PyQt6.QtGui import QFont, QIcon, QPixmap, QColor, QKeyEvent
+from PyQt6.QtCore import Qt, QThread, QThreadPool, QTimer, pyqtSignal, QPoint, QEvent
+from PyQt6.QtGui import QFont, QPixmap, QKeyEvent
 
 import db
 import dbsafety
-import scanner
 import scan_reconcile
 import metadata as meta_mod
 import protondb as protondb_mod
@@ -616,9 +615,28 @@ class Sidebar(QWidget):
         self.setFixedWidth(220)
         self.setStyleSheet(f"background: {COLORS['surface']}; border-right: 1px solid {COLORS['border']};")
 
-        layout = QVBoxLayout(self)
+        # The groups (title … Completion Status) live in a scroll area so that
+        # expanding Tags/Categories never squeezes the rows below their natural
+        # height; the playing indicator and NAS/Settings footer stay pinned
+        # below it (added to `outer`, not `layout`).
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self._scroll = QScrollArea()
+        self._scroll.setObjectName("sidebarScroll")
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setStyleSheet("#sidebarScroll { background: transparent; border: none; }")
+        self._scroll.viewport().setAutoFillBackground(False)
+        body = QWidget()
+        body.setObjectName("sidebarBody")
+        body.setStyleSheet("#sidebarBody { background: transparent; border: none; }")
+        layout = QVBoxLayout(body)
         layout.setContentsMargins(0, 16, 0, 0)
         layout.setSpacing(0)
+        self._scroll.setWidget(body)
+        outer.addWidget(self._scroll, 1)
 
         # App title
         title_container = QWidget()
@@ -765,11 +783,13 @@ class Sidebar(QWidget):
         pi_layout = QHBoxLayout(pi_container)
         pi_layout.setContentsMargins(8, 0, 8, 8)
         pi_layout.addWidget(self.playing_indicator)
-        layout.addWidget(pi_container)
+        outer.addWidget(pi_container)
 
         # Status bar at bottom
         status_frame = QFrame()
-        status_frame.setStyleSheet(f"border-top: 1px solid {COLORS['border']}; background: transparent;")
+        status_frame.setObjectName("sidebarStatus")
+        status_frame.setStyleSheet(
+            f"#sidebarStatus {{ border-top: 1px solid {COLORS['border']}; background: transparent; }}")
         status_layout = QVBoxLayout(status_frame)
         status_layout.setContentsMargins(16, 12, 16, 12)
         status_layout.setSpacing(4)
@@ -798,7 +818,7 @@ class Sidebar(QWidget):
         settings_btn.clicked.connect(self.settings_requested)
         status_layout.addWidget(settings_btn)
 
-        layout.addWidget(status_frame)
+        outer.addWidget(status_frame)
 
         # Activate 'all' by default
         self.items["all"].active = True
@@ -1003,9 +1023,16 @@ class Sidebar(QWidget):
         keys = {self._ctrl_key_of(w) for w in widgets}
         if self._ctrl_focus_key not in keys:
             self._ctrl_focus_key = None
+        focused = None
         for w in widgets:
-            w.set_focused(self._ctrl_focus_visible
+            is_focused = (self._ctrl_focus_visible
                           and self._ctrl_key_of(w) == self._ctrl_focus_key)
+            w.set_focused(is_focused)
+            if is_focused:
+                focused = w
+        if focused is not None:
+            # Keep the controller-focused row on screen now that the sidebar scrolls.
+            self._scroll.ensureWidgetVisible(focused, 0, 24)
 
     def controller_set_focus_visible(self, visible: bool):
         self._ctrl_focus_visible = visible

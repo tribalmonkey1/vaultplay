@@ -34,7 +34,7 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
-from ui.widgets import NoScrollComboBox, SectionBox, SettingsToggle
+from ui.widgets import NoScrollComboBox, SectionBox, SettingsToggle, scope_transparent
 import json
 import logging
 import shutil
@@ -43,8 +43,8 @@ from pathlib import Path
 
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QFrame, QCheckBox, QComboBox, QWidget, QProgressBar,
-    QScrollArea, QLineEdit, QMessageBox, QSizePolicy
+    QFrame, QCheckBox, QWidget, QProgressBar, QScrollArea,
+    QLineEdit, QMessageBox, QSizePolicy
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QThread
 from PyQt6.QtGui import QFont, QColor
@@ -379,7 +379,7 @@ class InstallDialog(QDialog):
             f"Redistributables  ·  {n_auto} detected  ·  {self._redist_source}")
         self._redist_checks = {}
         grid_w = QWidget()
-        grid_w.setStyleSheet("background: transparent; border: none;")
+        scope_transparent(grid_w, border=True, children=("QCheckBox",))
         grid_l = QHBoxLayout(grid_w)
         grid_l.setContentsMargins(0, 0, 0, 0)
         col1, col2 = QVBoxLayout(), QVBoxLayout()
@@ -430,7 +430,7 @@ class InstallDialog(QDialog):
             )
             addon_box = SectionBox(f"Updates & DLC  ·  {len(pending_addons)} found")
             addon_w = QWidget()
-            addon_w.setStyleSheet("background: transparent; border: none;")
+            scope_transparent(addon_w, border=True, children=("QCheckBox",))
             addon_col = QVBoxLayout(addon_w)
             addon_col.setContentsMargins(0, 0, 0, 0)
             addon_col.setSpacing(4)

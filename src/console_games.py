@@ -487,6 +487,40 @@ def sync_installed() -> int:
     if not rows:
         return 0
 
+    def _real(p):
+        try:
+            return str(Path(os.path.expanduser(str(p))).resolve())
+        except OSError:
+            return str(p)
+
+    # Install folders already owned by a NON-console game (a Windows install
+    # under ~/Games, say). The general install paths are searched for console
+    # games too, and matching is by name, so a PC "Final Fantasy IX" folder
+    # used to be mistaken for the PS1 copy of the same game. A console game
+    # must never claim a folder a PC game owns.
+    with db.get_connection() as conn:
+        owned = conn.execute(
+            "SELECT i.game_id, i.install_path, g.install_tag FROM installs i "
+            "JOIN games g ON g.id = i.game_id "
+            "WHERE i.install_path IS NOT NULL AND i.install_path != ''"
+        ).fetchall()
+    pc_owned = {_real(r["install_path"]): r["game_id"]
+                for r in owned if r["install_tag"] != EMULATOR_TAG}
+    # Undo wrong matches recorded by earlier scans.
+    for r in owned:
+        if r["install_tag"] != EMULATOR_TAG:
+            continue
+        owner = pc_owned.get(_real(r["install_path"]))
+        if owner is not None and owner != r["game_id"]:
+            try:
+                db.remove_install(r["game_id"])
+                log.info("sync_installed: game %s is not installed at %s "
+                         "(that folder belongs to game %s)",
+                         r["game_id"], r["install_path"], owner)
+            except Exception as e:
+                log.warning("sync_installed: could not clear wrong install "
+                            "for game %s: %s", r["game_id"], e)
+
     listings = {}
 
     def listing(root):
@@ -513,6 +547,8 @@ def sync_installed() -> int:
         for r in roots:
             ls = listing(r)
             hit = ls.get(base) or ls.get(_alt_3ds_name(base))
+            if hit is not None and _real(hit) in pc_owned:
+                hit = None                     # a PC game's install, not this one
             if hit is not None:
                 launch = find_launch_file(hit, plat, cfg.get("rom_extensions"))
                 import console_assist
@@ -522,7 +558,8 @@ def sync_installed() -> int:
                     found = (hit, launch)
                     break
             sub = ls.get(folder_name)          # older layout: <root>/<name>/<file>
-            if sub is not None and sub.is_dir() and base != folder_name:
+            if (sub is not None and sub.is_dir() and base != folder_name
+                    and _real(sub) not in pc_owned):
                 launch = find_launch_file(sub, plat, cfg.get("rom_extensions"))
                 if launch is not None:
                     found = (sub, launch)
@@ -592,7 +629,7 @@ def launch_spec(game_id: int) -> Tuple[List[str], str]:
         if _ov is not None:
             args = _ov
     except Exception:
-        pass
+        log.warning("console_assist.launch_args failed; using default launch args", exc_info=True)
 
     # Fresh OS / fresh emulator install: point the emulator back at the
     # backed-up saves before the game starts. Never blocks the launch.
@@ -600,7 +637,7 @@ def launch_spec(game_id: int) -> Tuple[List[str], str]:
         import console_saves
         console_saves.ensure_linked(plat)
     except Exception:
-        pass
+        log.warning("console_saves.ensure_linked failed for %s", plat, exc_info=True)
 
     cwd = str(Path(rom).parent)
     return argv0 + args, cwd

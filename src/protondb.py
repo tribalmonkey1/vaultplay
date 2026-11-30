@@ -783,7 +783,6 @@ def download_ge_proton(tag: str, download_url: str,
     Returns (success: bool, message: str)
     """
     import tarfile as _tarfile
-    import tempfile
 
     def prog(stage, pct, msg):
         if progress_cb:
@@ -963,6 +962,18 @@ def fetch_and_store(game_id: int,
                             game_id, steam_app_id, internal_id)
                 # Wipe cached hash so next refresh recomputes from scratch
                 internal_id = None
+
+        # Nothing came back at all (offline, endpoint down) and we already
+        # hold data for this game: keep it rather than overwriting it with an
+        # empty "pending" record.
+        try:
+            had_data = bool(game["protondb_tier"] or game["protondb_version_counts"])
+        except (IndexError, KeyError):
+            had_data = False
+        if not summary and not version_counts and had_data:
+            log.warning("ProtonDB: no data fetched for game %d (app %d) — "
+                        "keeping the data already stored", game_id, steam_app_id)
+            return None
 
         # ── Step 4: Store ─────────────────────────────────────────────────────
         # Embed sample_size in the counts dict under a reserved key so the

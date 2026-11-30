@@ -410,7 +410,7 @@ def _peek_rar(path):
                     with rarfile.RarFile(str(p2)) as rf2:
                         names = list(set(names) | set(rf2.namelist()))
                 except Exception:
-                    pass
+                    log.debug("could not read extra RAR volume %s", p2, exc_info=True)
         if names:
             return names
     except Exception as e:

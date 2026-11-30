@@ -70,7 +70,6 @@ from utils import clean_subprocess_env as _clean_subprocess_env
 import json
 import logging
 import os
-import re
 import shutil
 import subprocess
 import time

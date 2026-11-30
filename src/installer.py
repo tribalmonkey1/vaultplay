@@ -30,6 +30,7 @@ if _parent not in _sys.path:
 from utils import clean_subprocess_env as _clean_subprocess_env
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import logging
@@ -958,6 +959,10 @@ def install_redists(prefix_path: Path, redists: list, progress_cb=None,
 
 # ── Executable finders ────────────────────────────────────────────────────────
 
+# NOTE: scanner.INSTALLER_RE is deliberately a superset (it also matches
+# "start*.exe" so NAS folders get tagged 'installer'); this one picks the
+# actual installer exe to RUN, so it stays strict. Don't merge them.
+#
 # Matches setup/install/autorun/autoplay anywhere in the filename (e.g.
 # "Gw2Setup-64.exe", "setup.exe", "install_game.exe"), but never uninstallers
 # or DirectX/redistributable setups (unins*, dxsetup*, *redist*).
@@ -971,12 +976,8 @@ INSTALLER_RE = re.compile(
 _INSTALLER_SKIP_DIR_RE = re.compile(
     r"(redist|directx|dotnet|prereq|physx)", re.IGNORECASE
 )
-SKIP_EXE_RE = re.compile(
-    r"(setup|install|unins|uninstall|crash|report|redist|vcredist"
-    r"|directx|dxsetup|ue4prereq|dotnet|oalinst|physx|browser|helper"
-    r"|update|patch)",
-    re.IGNORECASE
-)
+# Same pattern the scanner uses to ignore non-game executables (single definition).
+SKIP_EXE_RE = scanner.SKIP_EXE_RE
 
 
 def find_installer_exe(search_root: Path) -> Optional[Path]:
@@ -1110,11 +1111,11 @@ def create_script_launcher(title: str, exe_path: str,
 
     script_content = f"""#!/bin/bash
 # VaultPlay launcher for {title}
-export WINEPREFIX="{prefix_path}"
+export WINEPREFIX={shlex.quote(str(prefix_path))}
 # Add any additional environment variables below:
 # export WINEDLLOVERRIDES="..."
 
-exec wine "{exe_path}" "$@"
+exec wine {shlex.quote(str(exe_path))} "$@"
 """
     script.write_text(script_content)
     script.chmod(0o755)
@@ -1131,6 +1132,25 @@ Categories=Game;
 
     log.info("Created script launcher: %s + %s", script, desktop)
     return str(script), str(desktop)
+
+
+def _build_launch_cmd(prefix_path, wine_bin: str, exe_path: str,
+                      is_proton: bool, steam_root: str = "") -> str:
+    """The shell command that starts a Windows game. Every path goes through
+    shlex.quote: the command is run with shell=True, and "double quotes" do
+    not stop $, backticks or " in a folder name from being interpreted (a
+    game folder called "Game $5 Edition" launched with part of its path
+    missing)."""
+    q = shlex.quote
+    if is_proton:
+        return (
+            f'env WINEPREFIX={q(str(Path(prefix_path) / "pfx"))}'
+            f' STEAM_COMPAT_DATA_PATH={q(str(prefix_path))}'
+            f' STEAM_COMPAT_CLIENT_INSTALL_PATH={q(str(steam_root))}'
+            f' PROTON_LOG=0'
+            f' {q(str(wine_bin))} run {q(str(exe_path))}'
+        )
+    return f'env WINEPREFIX={q(str(prefix_path))} {q(str(wine_bin))} {q(str(exe_path))}'
 
 
 def _extract_launch_info(title: str, prefix_path: Path, exe_path: str,
@@ -1182,7 +1202,7 @@ def _extract_launch_info(title: str, prefix_path: Path, exe_path: str,
             if _g and _g["desktop_path"]:
                 own_files.add(str(_g["desktop_path"]))
         except Exception:
-            pass
+            log.debug("could not read desktop_path for game %s", game_id, exc_info=True)
 
     # Try to find a winemenubuilder .desktop first
     for f in (APPS_DIR.glob("*.desktop") if use_shortcuts else ()):
@@ -1218,20 +1238,8 @@ def _extract_launch_info(title: str, prefix_path: Path, exe_path: str,
             continue
 
     # No winemenubuilder match — construct from raw values
-    if is_proton:
-        steam_root  = _find_steam_root()
-        wineprefix  = str(prefix_path / "pfx")
-        compat_data = str(prefix_path)
-        launch_cmd = (
-            f'env WINEPREFIX="{wineprefix}"'
-            f' STEAM_COMPAT_DATA_PATH="{compat_data}"'
-            f' STEAM_COMPAT_CLIENT_INSTALL_PATH="{steam_root}"'
-            f' PROTON_LOG="0"'
-            f' "{wine_bin}" run "{exe_path}"'
-        )
-    else:
-        launch_cmd = f'env WINEPREFIX="{prefix_path}" "{wine_bin}" "{exe_path}"'
-
+    launch_cmd = _build_launch_cmd(prefix_path, wine_bin, exe_path, is_proton,
+                                   _find_steam_root() if is_proton else "")
     return _finalize(launch_cmd, game_dir, "")
 
 
@@ -1923,7 +1931,7 @@ def run_install(game_id: int, options: dict, progress_cb: Callable = None) -> di
                     if cached:
                         icon_path = cached
         except Exception:
-            pass
+            log.debug("icon art cache lookup failed", exc_info=True)
 
         launch_cmd = launch_cwd = launch_icon = ""
         if exe_path:
@@ -2026,7 +2034,7 @@ def run_install(game_id: int, options: dict, progress_cb: Callable = None) -> di
                     if cached:
                         icon_path = cached
         except Exception:
-            pass
+            log.debug("icon art cache lookup failed", exc_info=True)
 
         launch_cmd = launch_cwd = launch_icon = ""
         if exe_path:
@@ -2120,7 +2128,7 @@ def run_install(game_id: int, options: dict, progress_cb: Callable = None) -> di
                     if cached:
                         icon_path = cached
         except Exception:
-            pass
+            log.debug("icon art cache lookup failed", exc_info=True)
 
         prog("Creating launcher", 85, "Generating .desktop launcher…")
         launch_cmd, launch_cwd, _ = _extract_launch_info(
@@ -2284,7 +2292,7 @@ def regenerate_launch(game_id: int, proton_version: str,
             if extracted:
                 icon_path = extracted
         except Exception:
-            pass
+            log.debug("exe icon extraction failed for %s", exe_path, exc_info=True)
     try:
         desktop_path = create_direct_desktop(title, launch_cmd, launch_cwd, icon_path)
     except Exception as e:

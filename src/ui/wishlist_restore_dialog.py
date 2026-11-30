@@ -35,6 +35,7 @@ from PyQt6.QtGui import QPixmap, QFont
 import metadata as meta_mod
 import wishlist_store
 from ui.style import COLORS, accent_button_style
+from ui.widgets import scope_transparent
 
 log = logging.getLogger(__name__)
 
@@ -90,7 +91,7 @@ class _RestoreTile(QFrame):
         lay.addWidget(self.cover)
 
         foot = QWidget()
-        foot.setStyleSheet("background: transparent; border: none;")
+        scope_transparent(foot, border=True)
         fl = QVBoxLayout(foot)
         fl.setContentsMargins(8, 6, 8, 6)
         fl.setSpacing(2)

@@ -33,19 +33,18 @@ if _parent not in _sys.path:
 
 from utils import utcnow as _utcnow
 import logging
-from pathlib import Path
 
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QFrame, QWidget, QScrollArea, QLineEdit, QSizePolicy,
-    QMessageBox
+    QFrame, QWidget, QScrollArea, QLineEdit, QMessageBox
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QThread
-from PyQt6.QtGui import QFont, QColor
+from PyQt6.QtGui import QFont
 
 import db
 import version_check as vc
-from ui.style import COLORS, accent_button_style
+from ui.style import COLORS
+from ui.widgets import scope_transparent
 
 log = logging.getLogger(__name__)
 
@@ -678,7 +677,7 @@ class VersionTrackerDialog(QDialog):
 
         # Tracker rows container — rebuilt by _refresh_trackers()
         self._trackers_container = QWidget()
-        self._trackers_container.setStyleSheet("background: transparent;")
+        scope_transparent(self._trackers_container)
         self._trackers_layout = QVBoxLayout(self._trackers_container)
         self._trackers_layout.setContentsMargins(0, 0, 0, 0)
         self._trackers_layout.setSpacing(8)

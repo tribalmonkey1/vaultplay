@@ -29,7 +29,7 @@ if _parent not in _sys.path:
 # ─────────────────────────────────────────────────────────────────────────────
 
 from utils import utcnow as _utcnow
-from ui.widgets import NoScrollComboBox
+from ui.widgets import NoScrollComboBox, scope_transparent
 from utils import safe_get as _safe_get
 import json
 import logging
@@ -41,12 +41,12 @@ from pathlib import Path
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QScrollArea, QFrame, QGridLayout, QSizePolicy, QMessageBox, QComboBox,
-    QTextEdit, QLineEdit, QCompleter
+    QScrollArea, QFrame, QSizePolicy, QMessageBox, QComboBox, QTextEdit,
+    QLineEdit, QCompleter
 )
 from PyQt6.QtCore import (
-    Qt, pyqtSignal, QRunnable, QThreadPool, pyqtSlot, QObject, QTimer,
-    QStringListModel, QPointF, QRectF
+    Qt, pyqtSignal, QRunnable, QThreadPool, pyqtSlot, QObject, QStringListModel,
+    QPointF, QRectF
 )
 from PyQt6.QtGui import (
     QPixmap, QFont, QColor, QPainter, QLinearGradient, QBrush, QPolygonF,
@@ -60,8 +60,8 @@ import protondb as protondb_mod
 import console_games
 import save_backup
 import wishlist_store
-from ui.style import (COLORS, accent_button_style, card_style,
-                      menu_style, preselect_first_action)
+from ui.style import (COLORS, accent_button_style, menu_style,
+                      preselect_first_action)
 from ui.install_dialog import InstallDialog
 from ui.cogwheel_menu import CogwheelButton
 
@@ -628,7 +628,7 @@ class MediaGalleryWidget(QWidget):
         """)
 
         self.strip_body = QWidget()
-        self.strip_body.setStyleSheet("background: transparent;")
+        scope_transparent(self.strip_body)
         self.strip_layout = QHBoxLayout(self.strip_body)
         self.strip_layout.setContentsMargins(0, 0, 0, 6)
         self.strip_layout.setSpacing(8)
@@ -1243,7 +1243,7 @@ class GameDetailView(QWidget):
         self.tags_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         self.tags_chip_row = QWidget()
-        self.tags_chip_row.setStyleSheet("background: transparent;")
+        scope_transparent(self.tags_chip_row)
         self.tags_chip_layout = QHBoxLayout(self.tags_chip_row)
         self.tags_chip_layout.setContentsMargins(0, 0, 0, 0)
         self.tags_chip_layout.setSpacing(6)
@@ -1605,16 +1605,11 @@ class GameDetailView(QWidget):
             tag_lbl, tag_color, tag_bg = _install_tag_label(raw_tag)
             t = QLabel(tag_lbl)
             t.setFont(QFont("DM Mono", 9))
-            border = tag_color.replace(")", ", 0.35)").replace("rgb(", "rgba(") if "rgb" in tag_color else tag_color
-            t.setStyleSheet(f"""
-                QLabel {{
-                    color: {tag_color};
-                    background: {tag_bg};
-                    border: 1px solid {tag_color.replace(")", "").replace("rgb(","rgba(") + ", 0.35)" if "rgb" in tag_color else tag_color.replace("#", "rgba(") };
-                    border-radius: 4px;
-                    padding: 2px 8px;
-                }}
-            """)
+            t.setStyleSheet(
+                "QLabel { color: " + tag_color + "; background: " + tag_bg + "; "
+                "border: 1px solid " + _hex_rgba(tag_color, 0.35) + "; "
+                "border-radius: 4px; padding: 2px 8px; }"
+            )
             self.tags_layout.addWidget(t)
 
         if game["is_installed"]:
@@ -1745,7 +1740,6 @@ class GameDetailView(QWidget):
                     "dotted_url": None, "plain_url": None,
                     "dotted_checked_at": None, "plain_checked_at": None}
 
-        import version_check as _vc
         for label, val_key, url_key, checked_key in [
             ("Latest (v)",     "dotted", "dotted_url", "dotted_checked_at"),
             ("Latest (build)", "plain",  "plain_url",  "plain_checked_at"),
@@ -3272,6 +3266,14 @@ def _parse_wine_bin(launch_cmd: str) -> str:
     return install_mod.parse_wine_bin_from_cmd(launch_cmd)
 
 
+def _hex_rgba(color: str, alpha: float) -> str:
+    """'#rrggbb' -> 'rgba(r, g, b, alpha)' (anything else is returned as-is)."""
+    c = color.lstrip("#")
+    if color.startswith("#") and len(c) == 6:
+        return f"rgba({int(c[0:2], 16)}, {int(c[2:4], 16)}, {int(c[4:6], 16)}, {alpha})"
+    return color
+
+
 def _install_tag_label(tag: str) -> tuple[str, str, str]:
     """Returns (display_label, color, bg_color) for an install tag."""
     return {
@@ -3292,7 +3294,7 @@ class _InfoRow(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
 
         content = QWidget()
-        content.setStyleSheet("background: transparent;")
+        scope_transparent(content)
         row = QHBoxLayout(content)
         row.setContentsMargins(0, 6, 0, 6)
         row.setSpacing(8)
@@ -3341,7 +3343,7 @@ class _VersionRow(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
 
         content = QWidget()
-        content.setStyleSheet("background: transparent;")
+        scope_transparent(content)
         row = QHBoxLayout(content)
         row.setContentsMargins(0, 6, 0, 4)
         row.setSpacing(8)

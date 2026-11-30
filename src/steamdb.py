@@ -35,19 +35,9 @@ import re
 from pathlib import Path
 from typing import Optional
 
-import requests
-import requests.adapters
+import steam_store
 
 log = logging.getLogger(__name__)
-
-SESSION = requests.Session()
-SESSION.headers["User-Agent"] = "VaultPlay/1.0"
-_adapter = requests.adapters.HTTPAdapter(
-    pool_connections=2, pool_maxsize=2, max_retries=1)
-SESSION.mount("https://", _adapter)
-SESSION.mount("http://", _adapter)
-
-STEAM_APPDETAILS = "https://store.steampowered.com/api/appdetails"
 
 # ── Text-based redistributable patterns ──────────────────────────────────────
 # Applied against pc_requirements HTML.
@@ -202,29 +192,7 @@ def _lookup_appinfo_vdf(steam_app_id: int) -> Optional[list]:
 
 
 # ── Pass 2: Steam appdetails API ──────────────────────────────────────────────
-
-def fetch_app_details(steam_app_id: int) -> Optional[dict]:
-    """
-    Fetch app details from Steam public API.
-    NOTE: 'filters' param intentionally omitted — using it causes Steam to
-    silently return empty fields (name, pc_requirements etc.) with HTTP 200.
-    """
-    try:
-        resp = SESSION.get(
-            STEAM_APPDETAILS,
-            params={"appids": steam_app_id, "cc": "US", "l": "english"},
-            timeout=12
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        resp.close()
-        key = str(steam_app_id)
-        if key in data and data[key].get("success"):
-            return data[key]["data"]
-    except Exception as e:
-        log.warning("Steam appdetails failed for %d: %s", steam_app_id, e)
-    return None
-
+# Fetched via steam_store.get_app_details() — the shared, cached, rate-limit-aware call.
 
 def _strip_html(html: str) -> str:
     return re.sub(r"<[^>]+>", " ", html or "")
@@ -287,7 +255,7 @@ def detect_redists_for_game(steam_app_id: int, game_title: str = "") -> dict:
                      steam_app_id)
             # Still run pc_requirements for DirectX detection since that's
             # separate from the Common Redist system
-            details = fetch_app_details(steam_app_id)
+            details = steam_store.get_app_details(steam_app_id)
             if details:
                 req_verbs = _detect_from_requirements(details)
                 if req_verbs:
@@ -309,7 +277,7 @@ def detect_redists_for_game(steam_app_id: int, game_title: str = "") -> dict:
     if vdf_verbs:
         log.info("steamdb: app %d — appinfo.vdf hit: %s", steam_app_id, vdf_verbs)
         # Also run requirements text to catch DirectX version
-        details = fetch_app_details(steam_app_id)
+        details = steam_store.get_app_details(steam_app_id)
         req_verbs = _detect_from_requirements(details) if details else []
         combined = list(vdf_verbs)
         for v in req_verbs:
@@ -321,7 +289,7 @@ def detect_redists_for_game(steam_app_id: int, game_title: str = "") -> dict:
         }
 
     # ── Pass 2: pc_requirements text ─────────────────────────────────────────
-    details = fetch_app_details(steam_app_id)
+    details = steam_store.get_app_details(steam_app_id)
     if not details:
         log.info("steamdb: app %d — no Steam API data, using baseline", steam_app_id)
         return {

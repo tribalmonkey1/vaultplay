@@ -7,16 +7,15 @@ press Install. The game is copied/extracted there and counts as installed.
 import logging
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import QThread, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QComboBox,
-    QProgressBar, QFileDialog, QMessageBox,
+    QProgressBar, QMessageBox,
 )
 
 import db
 import console_games
-import emulators
 import platforms
 import scanner
 from ui.style import COLORS

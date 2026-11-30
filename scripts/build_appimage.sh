@@ -72,6 +72,7 @@ success "Dependencies installed."
 # ── AppDir structure ─────────────────────────────────────────────────────────
 info "Setting up AppDir..."
 mkdir -p "${APPDIR}/usr/bin/ui"
+mkdir -p "${APPDIR}/usr/bin/db"
 mkdir -p "${APPDIR}/usr/bin/assets"
 mkdir -p "${APPDIR}/usr/lib/${PYVER_SHORT}/site-packages"
 mkdir -p "${APPDIR}/usr/share/applications"
@@ -82,6 +83,10 @@ done
 info "Copying app source from src/ ..."
 cp "${SRC_DIR}/"*.py "${APPDIR}/usr/bin/"
 cp "${SRC_DIR}/ui/"*.py "${APPDIR}/usr/bin/ui/"
+# db/ is a package (split out of the old db.py). The *.py glob above is not
+# recursive, so it has to be copied explicitly or `import db` fails at startup.
+cp "${SRC_DIR}/db/"*.py "${APPDIR}/usr/bin/db/"
+[ -f "${APPDIR}/usr/bin/db/__init__.py" ] || { echo "ERROR: db/ package missing from AppDir" >&2; exit 1; }
 cp "${REPO_DIR}/assets/"* "${APPDIR}/usr/bin/assets/" 2>/dev/null || true
 # Bundled so settings_view.py's APP_VERSION can read it at runtime — see
 # SettingsView._load_app_version() in src/ui/settings_view.py.

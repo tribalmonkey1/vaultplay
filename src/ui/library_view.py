@@ -40,7 +40,7 @@ if _parent not in _sys.path:
 # ─────────────────────────────────────────────────────────────────────────────
 
 from utils import utcnow as _utcnow
-from ui.widgets import NoScrollComboBox
+from ui.widgets import NoScrollComboBox, scope_transparent
 from utils import safe_get as _safe_get
 import datetime
 import logging
@@ -53,8 +53,7 @@ from typing import Optional
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QScrollArea, QStackedWidget,
-    QLabel, QPushButton, QLineEdit, QFrame, QSizePolicy, QComboBox,
-    QMessageBox
+    QLabel, QPushButton, QLineEdit, QFrame, QMessageBox
 )
 from PyQt6.QtCore import (
     Qt, pyqtSignal, QTimer, QRunnable, QThreadPool, pyqtSlot, QObject,
@@ -370,7 +369,7 @@ class NotificationPanel(QWidget):
         layout.setSpacing(0)
 
         header = QWidget()
-        header.setStyleSheet("background: transparent; border: none;")
+        scope_transparent(header, border=True)
         h_l = QHBoxLayout(header)
         h_l.setContentsMargins(14, 10, 10, 10)
         h_l.setSpacing(8)
@@ -405,7 +404,7 @@ class NotificationPanel(QWidget):
         self.scroll.setMaximumHeight(380)
 
         self.list_body = QWidget()
-        self.list_body.setStyleSheet("background: transparent;")
+        scope_transparent(self.list_body)
         self.list_layout = QVBoxLayout(self.list_body)
         self.list_layout.setContentsMargins(6, 6, 6, 6)
         self.list_layout.setSpacing(4)
@@ -519,6 +518,8 @@ SORT_OPTIONS_STANDARD = [
     ("Playtime (Least First)",    "playtime_asc"),
     ("Last Played (Recent First)", "last_played_desc"),
     ("Last Played (Oldest First)", "last_played_asc"),
+    ("Date Added (Newest First)", "added_desc"),
+    ("Date Added (Oldest First)", "added_asc"),
 ]
 
 # Group D filter — (display label, FilterState.completion value). None = no filter.
@@ -532,6 +533,16 @@ COMPLETION_FILTER_OPTIONS = [
 
 
 # ── Filter state ──────────────────────────────────────────────────────────────
+
+def _default_sort(sidebar_key: str, collection: Optional[int] = None) -> str:
+    """The sort a view starts on: Custom Order inside a collection, newest
+    first for Recently Added (it's a "what's new" view), A→Z everywhere else."""
+    if collection is not None:
+        return "custom"
+    if sidebar_key == "recent":
+        return "added_desc"
+    return "az"
+
 
 @dataclass
 class FilterState:
@@ -571,7 +582,8 @@ class FilterState:
     Sort (Sort Library feature) — one of SORT_OPTIONS_STANDARD's values, or
     "custom" (collections only, orders by collection_games.sort_order —
     see with_sort()'s docstring for the persistence rules). Defaults to
-    "az" for every standard view and "custom" when entering a collection —
+    "az" for most views, "added_desc" (newest first) for Recently Added, and
+    "custom" when entering a collection —
     matching the sort dropdown's per-view default. Resets to that default
     on sidebar navigation (with_sidebar()/with_category()/with_collection());
     preserved across search/completion/tag changes and across a detail-page
@@ -613,7 +625,7 @@ class FilterState:
             completion=self.completion,
             search=self.search,
             tags=self.tags,
-            sort="az",
+            sort=_default_sort(key),
         )
 
     def with_category(self, cat: Optional[str]) -> "FilterState":
@@ -627,7 +639,7 @@ class FilterState:
             completion=self.completion,
             search=self.search,
             tags=self.tags,
-            sort="az",
+            sort=_default_sort(self.sidebar_key),
         )
 
     def with_collection(self, collection_id: Optional[int]) -> "FilterState":
@@ -642,7 +654,7 @@ class FilterState:
             completion=self.completion,
             search=self.search,
             tags=self.tags,
-            sort=("custom" if collection_id is not None else "az"),
+            sort=_default_sort(self.sidebar_key, collection_id),
         )
 
     def with_completion(self, status: Optional[str]) -> "FilterState":
@@ -1995,6 +2007,17 @@ class LibraryView(QWidget):
                        reverse=(sort_key == "last_played_desc"))
             unplayed.sort(key=title_key)
             return played + unplayed
+
+        if sort_key in ("added_desc", "added_asc"):
+            # first_seen is "YYYY-MM-DD HH:MM:SS", so string order == time
+            # order. Games found in the same scan share a timestamp; sorting
+            # A→Z first and relying on sort stability keeps those ties
+            # alphabetical in both directions. Undated games go last.
+            dated   = sorted((g for g in games if _safe_get(g, "first_seen")), key=title_key)
+            undated = sorted((g for g in games if not _safe_get(g, "first_seen")), key=title_key)
+            dated.sort(key=lambda g: str(_safe_get(g, "first_seen")).replace("T", " ")[:19],
+                       reverse=(sort_key == "added_desc"))
+            return dated + undated
 
         return games   # "custom" (see docstring) or anything unrecognized
 

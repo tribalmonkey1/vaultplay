@@ -29,14 +29,14 @@ import os
 from pathlib import Path
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QLineEdit, QWidget, QFrame, QFileDialog, QStackedWidget,
-    QScrollArea
+    QLineEdit, QWidget, QFrame, QFileDialog, QScrollArea
 )
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QFont
 
 import db
 from ui.style import COLORS, accent_button_style
+from ui.widgets import scope_transparent
 
 
 class SetupWizard(QDialog):
@@ -176,7 +176,7 @@ class SetupWizard(QDialog):
 
     def _section(self, title: str, desc: str) -> QWidget:
         w = QWidget()
-        w.setStyleSheet("background: transparent;")
+        scope_transparent(w)
         l = QVBoxLayout(w)
         l.setContentsMargins(0, 0, 0, 4)
         l.setSpacing(5)
@@ -227,7 +227,6 @@ class SetupWizard(QDialog):
             db.set_setting("sgdb_api_key", sgdb)
         if install:
             db.set_setting("install_path", install)
-            import json
             db.set_install_paths([install])
         db.set_setting("first_run_complete", "true")
 

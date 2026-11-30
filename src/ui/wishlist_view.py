@@ -52,7 +52,6 @@ if _parent not in _sys.path:
 # ─────────────────────────────────────────────────────────────────────────────
 
 import logging
-import subprocess
 from typing import Optional
 
 from PyQt6.QtWidgets import (

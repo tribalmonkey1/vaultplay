@@ -37,12 +37,12 @@ import json
 import re
 import subprocess
 
-import db
 import installer
 import protondb as protondb_mod
 import adopt_install
 import dbsafety
 from ui.style import COLORS, accent_button_style
+from ui.widgets import scope_transparent
 from ui.install_dialog import (
     SectionBox, NoScrollComboBox, GEDownloadWorker,
     _is_ge_proton_key, _canonical_to_value_key,
@@ -254,7 +254,7 @@ class LocateGameDialog(QDialog):
             f"color: {COLORS['text_muted']}; background: transparent; border: none;")
         self.redist_box.add(self.redist_note)
         grid_w = QWidget()
-        grid_w.setStyleSheet("background: transparent; border: none;")
+        scope_transparent(grid_w, border=True, children=("QCheckBox",))
         gl = QHBoxLayout(grid_w)
         gl.setContentsMargins(0, 0, 0, 0)
         c1, c2 = QVBoxLayout(), QVBoxLayout()

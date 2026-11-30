@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QRectF, QSize
-from PyQt6.QtGui import QPixmap, QIcon, QPainter, QColor, QFont, QPen, QBrush
+from PyQt6.QtGui import QPixmap, QIcon, QPainter, QColor, QFont, QPen
 
 NAMES = ("a", "b", "x", "y", "lb", "rb", "lt", "rt", "start", "back",
          "ls", "rs", "ls_click", "rs_click", "dpad",

@@ -62,7 +62,7 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
-from ui.widgets import NoScrollComboBox, SectionBox
+from ui.widgets import NoScrollComboBox, SectionBox, scope_transparent
 from utils import safe_get as _safe_get
 import json
 import logging
@@ -129,7 +129,7 @@ def _label(text: str, muted: bool = False, wrap: bool = False) -> QLabel:
 def _browse_row(initial: str, placeholder: str, is_dir: bool = True) -> tuple[QWidget, QLineEdit]:
     """Build a QLineEdit + Browse button row. Returns (row_widget, edit)."""
     row = QWidget()
-    row.setStyleSheet("background: transparent;")
+    scope_transparent(row)
     l = QHBoxLayout(row)
     l.setContentsMargins(0, 0, 0, 0)
     l.setSpacing(6)
@@ -536,7 +536,7 @@ class ManageInstallDialog(QDialog):
         redist_box = SectionBox("Redistributables", subtitle=redist_sub)
         self._checks: dict[str, QCheckBox] = {}
         grid_w = QWidget()
-        grid_w.setStyleSheet("background: transparent; border: none;")
+        scope_transparent(grid_w, border=True, children=("QCheckBox",))
         grid_l = QHBoxLayout(grid_w)
         grid_l.setContentsMargins(0, 0, 0, 0)
         col1, col2 = QVBoxLayout(), QVBoxLayout()

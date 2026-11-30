@@ -53,7 +53,7 @@ from PyQt6.QtCore import Qt, pyqtSignal, QThread, QRunnable, QThreadPool, pyqtSl
 from PyQt6.QtGui import QFont, QPixmap
 
 import metadata as meta_mod
-from ui.style import COLORS, accent_button_style
+from ui.style import COLORS
 
 log = logging.getLogger(__name__)
 

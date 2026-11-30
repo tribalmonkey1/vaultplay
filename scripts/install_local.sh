@@ -132,6 +132,7 @@ deactivate
 # =============================================================================
 info "Setting up AppDir..."
 mkdir -p "${APPDIR}/usr/bin/ui"
+mkdir -p "${APPDIR}/usr/bin/db"
 mkdir -p "${APPDIR}/usr/bin/assets"
 mkdir -p "${APPDIR}/usr/lib/${PYVER_SHORT}/site-packages"
 mkdir -p "${APPDIR}/usr/share/applications"
@@ -145,6 +146,10 @@ mkdir -p "${APPDIR}/usr/share/icons/hicolor/256x256/apps"
 info "Copying app source files from src/..."
 cp "${SRC_DIR}/"*.py      "${APPDIR}/usr/bin/"
 cp "${SRC_DIR}/ui/"*.py   "${APPDIR}/usr/bin/ui/"
+# db/ is a package (split out of the old db.py). The *.py globs are not
+# recursive, so it has to be copied explicitly or `import db` fails at startup.
+cp "${SRC_DIR}/db/"*.py   "${APPDIR}/usr/bin/db/"
+[ -f "${APPDIR}/usr/bin/db/__init__.py" ] || error "db/ package missing from AppDir"
 cp "${ASSET_DIR}/"*       "${APPDIR}/usr/bin/assets/" 2>/dev/null || true
 # Bundled so SettingsView._load_app_version() can read it at runtime — see
 # src/ui/settings_view.py.
@@ -236,7 +241,7 @@ fi
 # Set PYVER for site-packages path
 PYVER="\$(\$PYTHON -c 'import sys; print(f"python{sys.version_info.major}.{sys.version_info.minor}")')"
 
-# PYTHONPATH: app source dir FIRST (so debug.py, db.py etc. are always found),
+# PYTHONPATH: app source dir FIRST (so debug.py, the db/ package etc. are always found),
 # then bundled site-packages (PyQt6, requests etc.)
 export PYTHONPATH="\${APPDIR}/usr/bin:\${APPDIR}/usr/lib/\${PYVER}/site-packages:\${PYTHONPATH}"
 

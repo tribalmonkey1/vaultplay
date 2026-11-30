@@ -9,11 +9,38 @@ from PyQt6.QtWidgets import QComboBox, QFrame, QLabel, QVBoxLayout, QWidget
 from PyQt6.QtCore import Qt, QRectF, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPen
 
+from itertools import count
+
 from ui.style import COLORS
 
 # Bare QLabels inside dialogs need this explicitly (the app-wide stylesheet
 # doesn't reliably cascade into modal dialogs).
 _LABEL_BASE = "background: transparent; border: none;"
+
+
+_scope_ids = count()
+
+
+def scope_transparent(widget, border=False, children=()):
+    """Make *widget* (a container) transparent WITHOUT leaking into children.
+
+    A bare `widget.setStyleSheet("background: transparent;")` is a universal
+    rule: it cascades into every descendant, flattening child inputs, buttons
+    and combo popups (the source of the see-through dropdown and the
+    background-less Locate Game inputs). Scoping by objectName limits it to
+    the widget itself. Use this for containers; plain QLabels are safe either
+    way because the app-wide stylesheet already makes them transparent.
+
+    `children`: type selectors (e.g. "QCheckBox") whose descendants should
+    ALSO be transparent, for containers of bare checkboxes/radios that sit
+    directly on the container's background."""
+    name = widget.objectName() or f"vpT{next(_scope_ids)}"
+    widget.setObjectName(name)
+    extra = " border: none;" if border else ""
+    sheet = f"#{name} {{ background: transparent;{extra} }}"
+    for sel in children:
+        sheet += f" #{name} {sel} {{ background: transparent; }}"
+    widget.setStyleSheet(sheet)
 
 
 class NoScrollComboBox(QComboBox):

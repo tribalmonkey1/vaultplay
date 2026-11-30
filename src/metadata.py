@@ -22,7 +22,12 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
-import os, re, logging, datetime, time, hashlib, resource
+import os
+import logging
+import datetime
+import time
+import hashlib
+import resource
 from pathlib import Path
 from typing import Optional
 
@@ -157,7 +162,7 @@ def download_art(url: str) -> Optional[str]:
         if cached:
             return cached
     except Exception:
-        pass
+        log.debug("art cache lookup failed for %s", url, exc_info=True)
 
     local_path = _cache_path_for_url(url)
     try:
@@ -170,7 +175,7 @@ def download_art(url: str) -> Optional[str]:
         try:
             db.cache_art(url, str(local_path))
         except Exception:
-            pass
+            log.debug("art cache write failed for %s", url, exc_info=True)
         return str(local_path)
     except Exception as e:
         log.debug("download_art failed for %s: %s", url, e)
@@ -835,7 +840,7 @@ def fetch_all_missing(progress_callback=None, game_done_callback=None) -> int:
             try:
                 progress_callback(i + 1, len(games), display)
             except Exception:
-                pass
+                log.debug("progress callback raised", exc_info=True)
 
         try:
             _t0 = time.monotonic()
@@ -850,7 +855,7 @@ def fetch_all_missing(progress_callback=None, game_done_callback=None) -> int:
                     try:
                         game_done_callback(game["id"])
                     except Exception:
-                        pass
+                        log.debug("game_done callback raised", exc_info=True)
             else:
                 log.debug("[METADATA] %-40s  \u2013 no data (%.0f ms)", display[:40], _ms)
         except Exception as e:
