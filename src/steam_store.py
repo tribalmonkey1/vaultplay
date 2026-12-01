@@ -20,21 +20,6 @@ Two jobs:
 No Qt here — pure logic, same split as trailers.py / protondb.py.
 """
 
-# ── AppImage path fix ─────────────────────────────────────────────────────────
-import sys as _sys, os as _os
-_appdir = _os.environ.get("APPDIR", "")
-if _appdir:
-    _bin = _os.path.join(_appdir, "usr", "bin")
-    if _bin not in _sys.path:
-        _sys.path.insert(0, _bin)
-_here = _os.path.dirname(_os.path.abspath(__file__))
-if _here not in _sys.path:
-    _sys.path.insert(0, _here)
-_parent = _os.path.dirname(_here)
-if _parent not in _sys.path:
-    _sys.path.insert(0, _parent)
-# ─────────────────────────────────────────────────────────────────────────────
-
 from utils import is_empty as _is_empty
 import datetime
 import html

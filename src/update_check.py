@@ -36,18 +36,6 @@ the Project Log's standing rule — NOT duplicated here). Every function below t
 needs "the current version" takes it as a parameter from the caller instead.
 """
 
-# ── AppImage path fix ─────────────────────────────────────────────────────────
-import sys as _sys, os as _os
-_appdir = _os.environ.get("APPDIR", "")
-if _appdir:
-    _bin = _os.path.join(_appdir, "usr", "bin")
-    if _bin not in _sys.path:
-        _sys.path.insert(0, _bin)
-_here = _os.path.dirname(_os.path.abspath(__file__))
-if _here not in _sys.path:
-    _sys.path.insert(0, _here)
-# ─────────────────────────────────────────────────────────────────────────────
-
 import datetime
 import logging
 import os

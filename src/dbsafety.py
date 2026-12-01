@@ -139,7 +139,7 @@ def parse_exec(exec_line: str) -> dict:
         import installer
         info["wine_bin"] = installer.parse_wine_bin_from_cmd(exec_line)
     except Exception:
-        pass
+        log.debug("parse_exec: ignored error", exc_info=True)
     exes = [t for t in tokens if t.lower().endswith((".exe", ".lnk", ".bat"))]
     if exes:
         info["exe"] = exes[-1]

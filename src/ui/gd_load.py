@@ -1,0 +1,657 @@
+"""ui.gd_load — GameDetailView: loading a game or wishlist item into the page,
+plus art/trailer/gallery loading (split from game_detail.py, code unchanged)."""
+from utils import utcnow as _utcnow
+from ui.widgets import NoScrollComboBox
+from utils import safe_get as _safe_get
+import json
+from pathlib import Path
+from PyQt6.QtWidgets import (
+    QWidget, QHBoxLayout, QLabel
+)
+from PyQt6.QtCore import (
+    Qt
+)
+from PyQt6.QtGui import (
+    QPixmap, QFont
+)
+import db
+import scanner
+import protondb as protondb_mod
+import console_games
+import save_backup
+import wishlist_store
+from ui.style import COLORS
+from ui.detail_media import ImageLoader
+from ui.detail_widgets import _InfoRow
+from ui.detail_widgets import _VersionRow
+from ui.detail_media import _WishlistArtLoader
+from ui.detail_widgets import _format_version_dict
+from ui.detail_widgets import _hex_rgba
+from ui.detail_widgets import _install_tag_label
+from ui.detail_media import _youtube_thumbnail_url
+
+# Matches db.VALID_COMPLETION_STATUSES — (value, display label) in display order.
+COMPLETION_STATUS_OPTIONS = [
+    ("unplayed",    "Unplayed"),
+    ("in_progress", "In Progress"),
+    ("completed",   "Completed"),
+    ("abandoned",   "Abandoned"),
+]
+
+
+class GameDetailLoadMixin:
+    """Methods of GameDetailView; mixed into it."""
+
+    # ── Load game ─────────────────────────────────────────────────────────────
+
+    def load_game(self, game_id: int):
+        # Reset art only when switching to a different game/mode; a reload of
+        # the same game (favorite toggle etc.) keeps its art without flicker.
+        _switching = (self._mode != "game" or self._game_id != game_id)
+        self._mode = "game"
+        self._wishlist_item_id = None
+        self._wishlist_art_token = None
+        if _switching:
+            self._reset_art()
+            self._hero_url_expected = ""
+            self._cover_url_expected = ""
+        self._apply_mode_visibility()
+        _keep_focus = None if _switching else self._ctrl_name_of(self._ctrl_focused_widget)
+        self._ctrl_focused_widget = None
+
+        self._game_id = game_id
+        game = db.get_game(game_id)
+        if not game:
+            return
+
+        title = game["title"] or game["display_name"] or game["folder_name"]
+        self.title_label.setText(title)
+
+        # Developer line
+        dev_parts = []
+        if game["developer"]:
+            dev_parts.append(f"Developed by {game['developer']}")
+        if game["publisher"] and game["publisher"] != game["developer"]:
+            dev_parts.append(f"Published by {game['publisher']}")
+        self.dev_label.setText(" · ".join(dev_parts) if dev_parts else "")
+
+        # Tags
+        while self.tags_layout.count():
+            item = self.tags_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        if game["genres"]:
+            try:
+                genres = json.loads(game["genres"]) if isinstance(game["genres"], str) else game["genres"]
+                for g in genres[:3]:
+                    t = self._tag(g, COLORS["accent2"],
+                                  "rgba(91,141,238,0.08)")
+                    self.tags_layout.addWidget(t)
+            except Exception:
+                pass
+
+        if game["release_date"]:
+            self.tags_layout.addWidget(self._tag(str(game["release_date"])[:4]))
+
+        # Install tag badge (installer / portable / iso)
+        try:
+            raw_tag = game["install_tag"]
+        except (IndexError, KeyError):
+            raw_tag = None
+        if raw_tag:
+            tag_lbl, tag_color, tag_bg = _install_tag_label(raw_tag)
+            t = QLabel(tag_lbl)
+            t.setFont(QFont("DM Mono", 9))
+            t.setStyleSheet(
+                "QLabel { color: " + tag_color + "; background: " + tag_bg + "; "
+                "border: 1px solid " + _hex_rgba(tag_color, 0.35) + "; "
+                "border-radius: 4px; padding: 2px 8px; }"
+            )
+            self.tags_layout.addWidget(t)
+
+        if game["is_installed"]:
+            t = self._tag("● Installed", COLORS["installed"], "rgba(74,222,128,0.07)")
+            self.tags_layout.addWidget(t)
+
+        # ProtonDB badge
+        try:
+            tier = game["protondb_tier"] if game["protondb_tier"] else None
+        except (IndexError, KeyError):
+            tier = None
+        if tier:
+            label, color = protondb_mod.tier_display(tier)
+            # Build background from color with low opacity
+            bg = f"rgba({int(color[1:3],16)},{int(color[3:5],16)},{int(color[5:7],16)},0.10)"
+            border = f"rgba({int(color[1:3],16)},{int(color[3:5],16)},{int(color[5:7],16)},0.35)"
+            t = self._tag(f"ProtonDB: {label}", color, bg)
+            t.setStyleSheet(f"""
+                QLabel {{
+                    color: {color};
+                    background: {bg};
+                    border: 1px solid {border};
+                    border-radius: 4px;
+                    padding: 2px 8px;
+                    font-family: 'DM Mono';
+                    font-size: 9px;
+                }}
+            """)
+            self.tags_layout.addWidget(t)
+
+        self.tags_layout.addStretch()
+
+        # Description
+        self.desc_label.setText(
+            game["description"] or "No description available."
+        )
+
+        # Info card rows
+        while self.info_card_layout.count() > 1:  # keep section title
+            item = self.info_card_layout.takeAt(1)
+            if item.widget():
+                item.widget().deleteLater()
+
+        # ProtonDB row
+        proton_row_val = None
+        try:
+            _ptier = game["protondb_tier"]
+            _prep  = game["protondb_reports"] or 0
+        except (IndexError, KeyError):
+            _ptier = None
+            _prep  = 0
+        if _ptier:
+            label, _ = protondb_mod.tier_display(_ptier)
+            proton_row_val = f"{label}  ({_prep} reports)"
+        try:
+            rec = game["recommended_proton"]
+        except (IndexError, KeyError):
+            rec = None
+        if rec:
+            proton_rec_val = protondb_mod.proton_version_label(rec)
+        else:
+            proton_rec_val = None
+
+        try:
+            raw_tag = game["install_tag"]
+        except (IndexError, KeyError):
+            raw_tag = None
+        tag_display = _install_tag_label(raw_tag)[0] if raw_tag else None
+
+        info_rows = [
+            ("Developer",    game["developer"]),
+            ("Publisher",    game["publisher"]),
+            ("IP Holder",    game["ip_holder"]),
+            ("Release Date", game["release_date"]),
+            ("Genre",        ", ".join(json.loads(game["genres"])) if game["genres"] else None),
+            ("Install Type", tag_display),
+            ("ProtonDB",     proton_row_val),
+            ("Best Proton",  proton_rec_val),
+            ("NAS Size",     scanner.format_size(game["size_bytes"] or 0)),
+        ]
+        if game["is_installed"]:
+            if game["wine_prefix"]:
+                prefix_name = Path(game["wine_prefix"]).name
+                info_rows.append(("Wine Prefix", prefix_name))
+            if game["exe_path"]:
+                info_rows.append(("Exe Path", game["exe_path"]))
+
+        for label, value in info_rows:
+            if value:
+                row = _InfoRow(label, value, mono=(label == "Wine Prefix"))
+                self.info_card_layout.addWidget(row)
+
+        # ── Playtime row ──────────────────────────────────────────────────────
+        try:
+            playtime_mins = int(_safe_get(game, "playtime_minutes", 0) or 0)
+        except (TypeError, ValueError):
+            playtime_mins = 0
+        last_played = _safe_get(game, "last_played")
+
+        from playtime import format_playtime
+        playtime_str = format_playtime(playtime_mins)
+        playtime_row = _InfoRow("Playtime", playtime_str)
+        self.info_card_layout.addWidget(playtime_row)
+
+        if last_played:
+            try:
+                import datetime as _dt
+                dt = _dt.datetime.fromisoformat(
+                    str(last_played).replace("T", " ")[:19])
+                delta = (_utcnow() - dt).days
+                if delta == 0:
+                    lp_str = "Today"
+                elif delta == 1:
+                    lp_str = "Yesterday"
+                else:
+                    lp_str = f"{delta} days ago"
+                lp_row = _InfoRow("Last Played", lp_str)
+                self.info_card_layout.addWidget(lp_row)
+            except (ValueError, TypeError):
+                pass
+
+        # ── Version tracking rows ─────────────────────────────────────────────
+        # Always show, even when Unknown — gives user a clear hook to add trackers.
+        try:
+            best = db.get_best_versions_for_game(game_id)
+        except Exception:
+            best = {"dotted": None, "plain": None,
+                    "dotted_url": None, "plain_url": None,
+                    "dotted_checked_at": None, "plain_checked_at": None}
+
+        for label, val_key, url_key, checked_key in [
+            ("Latest (v)",     "dotted", "dotted_url", "dotted_checked_at"),
+            ("Latest (build)", "plain",  "plain_url",  "plain_checked_at"),
+        ]:
+            val     = best.get(val_key)
+            src_url = best.get(url_key)
+            checked = best.get(checked_key)
+            display = val or "Unknown"
+            row = _VersionRow(label, display, src_url, checked)
+            self.info_card_layout.addWidget(row)
+
+        # ── NAS Version / Installed Version (Update & DLC Install Support) ─────
+        # Distinct from Latest(v)/Latest(build) above, which come from the
+        # web version tracker (a scraped page). These reflect what the
+        # scanner itself detected directly from the NAS archive/exe/folder
+        # name (NAS Version, refreshed on every scan), and what's actually
+        # installed right now (Installed Version, set at install time /
+        # after applying an update) — always shown, "Unknown" fallback,
+        # never a blank row.
+        try:
+            nas_version = db.get_nas_version(game_id)
+        except Exception:
+            nas_version = {"dotted": None, "plain": None, "date": None}
+        nas_ver_row = _InfoRow("NAS Version", _format_version_dict(nas_version))
+        self.info_card_layout.addWidget(nas_ver_row)
+
+        if game["is_installed"]:
+            try:
+                installed_version = db.get_installed_version(game_id)
+            except Exception:
+                installed_version = {"dotted": None, "plain": None, "date": None}
+            installed_ver_row = _InfoRow(
+                "Installed Ver.", _format_version_dict(installed_version))
+            self.info_card_layout.addWidget(installed_ver_row)
+
+        # ── Save Backup status ─────────────────────────────────────────────────
+        # Linking happens automatically after the first play session when
+        # the feature is enabled in Settings → Paths (Flow 1). On every
+        # later view of this page, the symlink is re-checked (Flow 2's
+        # cheap check, see save_backup.check_link_status) so a broken link
+        # is visible here even without launching the game.
+        if db.get_setting("save_backup_enabled", "false") == "true":
+            try:
+                save_paths = db.get_save_paths(game_id)
+            except Exception:
+                save_paths = {"save_path": None, "save_source_path": None}
+            link_status = save_backup.check_link_status(
+                save_paths.get("save_source_path"), save_paths.get("save_path"))
+            if link_status == "ok":
+                save_row = _InfoRow("Save Backup", save_paths["save_path"], mono=True)
+            elif link_status == "broken":
+                save_row = _InfoRow(
+                    "Save Backup",
+                    f"⚠ Link broken (was: {save_paths.get('save_path')})",
+                    warn=True)
+            else:
+                save_row = _InfoRow("Save Backup", "Not yet linked")
+            self.info_card_layout.addWidget(save_row)
+
+        # ── Completion Status ──────────────────────────────────────────────────
+        # Always last in the info card, per the Game Detail UI Layout spec.
+        # Rebuilt every load_game() call (info_card_layout is cleared above),
+        # same as every other row in this card.
+        completion_row = QWidget()
+        # Scoped: an unscoped sheet cascades into the combo's popup list and
+        # made the dropdown transparent.
+        completion_row.setObjectName("completionRow")
+        completion_row.setStyleSheet("#completionRow { background: transparent; }")
+        cr_layout = QHBoxLayout(completion_row)
+        cr_layout.setContentsMargins(0, 10, 0, 0)
+        cr_layout.setSpacing(8)
+
+        cr_label = QLabel("Completion Status")
+        cr_label.setFont(QFont("DM Sans", 11))
+        cr_label.setStyleSheet(f"color: {COLORS['text_muted']}; background: transparent;")
+        cr_layout.addWidget(cr_label)
+        cr_layout.addStretch()
+
+        self.completion_combo = NoScrollComboBox()
+        self.completion_combo.setFont(QFont("DM Sans", 10))
+        self.completion_combo.setFixedWidth(140)
+        for value, label in COMPLETION_STATUS_OPTIONS:
+            self.completion_combo.addItem(label, value)
+        current_status = _safe_get(game, "completion_status", "unplayed") or "unplayed"
+        idx = self.completion_combo.findData(current_status)
+        if idx >= 0:
+            self.completion_combo.setCurrentIndex(idx)
+        # Connected after setCurrentIndex so restoring the saved value above
+        # doesn't itself fire a redundant write back to the DB.
+        self.completion_combo.currentIndexChanged.connect(self._on_completion_status_changed)
+        cr_layout.addWidget(self.completion_combo)
+
+        self.info_card_layout.addWidget(completion_row)
+
+        # Install tag info
+        try:
+            raw_tag2 = game["install_tag"]
+        except (IndexError, KeyError):
+            raw_tag2 = None
+        if raw_tag2:
+            tag_lbl2, _, _ = _install_tag_label(raw_tag2)
+            self.tag_info_label.setText(f"Detected type: {tag_lbl2}")
+        else:
+            self.tag_info_label.setText("")
+
+        # Install / launch button state
+        self.exe_missing_label.hide()
+        self.open_folder_btn.hide()
+        self.uninstall_btn.hide()
+
+        if game["is_installed"]:
+            self.install_btn.hide()
+            self.locate_btn.hide()
+            self.cogwheel_btn.set_game(game_id)
+            if console_games.is_console_game(game):
+                self.cogwheel_btn.hide()   # its actions are Wine/Proton-only
+            else:
+                self.cogwheel_btn.show()
+            exe = (game["exe_path"] or "").strip()
+            if exe and Path(exe).exists():
+                self.launch_btn.show()
+                self._launch_btn_available = True
+                self.exe_missing_label.hide()
+                self.open_folder_btn.hide()
+            else:
+                self._launch_btn_available = False
+                # Installed but exe path missing or stale — cogwheel's
+                # "Set Executable / Prefix / Install Paths…" is the fix.
+                self.launch_btn.hide()
+                self.exe_missing_label.show()
+                install_path = (game["install_path"] or "").strip()
+                if install_path:
+                    self.open_folder_btn.show()
+            self.uninstall_btn.show()
+        else:
+            self.install_btn.show()
+            self.locate_btn.show()
+            self.launch_btn.hide()
+            self.cogwheel_btn.hide()
+            self._launch_btn_available = False
+
+        # Currently Playing Indicator — apply after the block above so it
+        # can override "▶ Launch Game" → "Playing..." if this game happens
+        # to already be running (e.g. navigating to it while it's playing,
+        # or reattachment on app restart already having set the state
+        # before this page was ever loaded).
+        self._update_launch_button_state()
+
+        # Update library action buttons (favorite / hide)
+        self._update_library_buttons(game)
+
+        # Media gallery — trailers + screenshots in one carousel. The title
+        # is hidden outright when there's nothing to show (a game with no
+        # trailer AND no screenshots), rather than leaving an empty section.
+        self.media_gallery.set_items(self._build_gallery_items(game))
+        self._screenshots_title.setVisible(self.media_gallery.has_items())
+
+        # Async load hero + cover
+        new_hero = game["hero_url"] or ""
+        new_cover = game["cover_url"] or ""
+        if new_hero != self._hero_url_expected:
+            # URL changed (e.g. edited metadata) — drop the old hero.
+            self.hero._bg_pix = None
+            self.hero.update()
+        if new_cover != self._cover_url_expected:
+            self._reset_art_cover_only()
+        self._hero_url_expected = new_hero
+        self._cover_url_expected = new_cover
+
+        if new_hero:
+            loader = ImageLoader(new_hero)
+            loader.signals.loaded.connect(self._on_hero_loaded)
+            self._pool.start(loader)
+
+        if new_cover:
+            loader = ImageLoader(new_cover)
+            loader.signals.loaded.connect(self._on_cover_loaded)
+            self._pool.start(loader)
+
+        # ── Trailer ───────────────────────────────────────────────────────────
+        # Real-game mode no longer uses the standalone Trailer section — the
+        # primary trailer is the first video in the media gallery above (see
+        # _build_gallery_items()). Explicitly hidden here, rather than just
+        # not shown, because this widget is reused across games AND modes: a
+        # wishlist item viewed just before this game would otherwise leave
+        # its Trailer section visible. Wishlist mode (load_wishlist_item)
+        # still calls _load_trailer() with the item's own URL.
+        self._load_trailer(None)
+
+        # ── Notes ─────────────────────────────────────────────────────────────
+        # Always reset to read-only view mode on load — a fresh page load
+        # should never land mid-edit, even if the user had it open for a
+        # different game last time this widget was reused.
+        try:
+            saved_notes = db.get_notes(game_id)
+        except Exception:
+            saved_notes = None
+        self.notes_edit.setPlainText(saved_notes or "")
+        self.notes_edit.setReadOnly(True)
+        self.notes_edit_btn.setText("✎  Edit")
+
+        # ── Tags ──────────────────────────────────────────────────────────────
+        self.tag_input.clear()
+        self._refresh_tags_display()
+        self._ctrl_restore_focus(_keep_focus)
+
+    # ── Load wishlist item ───────────────────────────────────────────────────
+
+    def load_wishlist_item(self, item_id: str):
+        """
+        Wishlist mode — populates the same page shell load_game() uses,
+        from wishlist_store.py instead of db.py, with every section that
+        has no wishlist-side equivalent hidden by _apply_mode_visibility()
+        (called first — see that method's docstring for the full list).
+        """
+        self._mode = "wishlist"
+        self._wishlist_item_id = item_id
+        self._hero_url_expected = ""
+        self._cover_url_expected = ""
+        self._wishlist_art_token = object()
+        self._apply_mode_visibility()
+        self._ctrl_focused_widget = None
+
+        self._game_id = None
+        item = wishlist_store.get_item(item_id)
+        if not item:
+            return
+
+        title = item.get("title") or "(untitled)"
+        self.title_label.setText(title)
+
+        dev_parts = []
+        developer = item.get("developer") or ""
+        publisher = item.get("publisher") or ""
+        if developer:
+            dev_parts.append(f"Developed by {developer}")
+        if publisher and publisher != developer:
+            dev_parts.append(f"Published by {publisher}")
+        self.dev_label.setText(" · ".join(dev_parts) if dev_parts else "")
+
+        # Tags row: genres + release date + a "Wishlist" badge, mirroring
+        # load_game()'s genre/release/status-badge row as closely as a
+        # wishlist item's smaller data set allows.
+        while self.tags_layout.count():
+            titem = self.tags_layout.takeAt(0)
+            if titem.widget():
+                titem.widget().deleteLater()
+
+        for g in (item.get("genres") or [])[:3]:
+            t = self._tag(g, COLORS["accent2"], "rgba(91,141,238,0.08)")
+            self.tags_layout.addWidget(t)
+
+        release_date = (item.get("release_date") or "").strip()
+        if release_date:
+            self.tags_layout.addWidget(self._tag(release_date))
+
+        self.tags_layout.addWidget(
+            self._tag("🌟 Wishlist", COLORS["accent"], "rgba(232,199,106,0.10)"))
+        self.tags_layout.addStretch()
+
+        # ── Info card — just release date + genres (the fields a wishlist
+        # item actually has); everything install/playtime/version/ProtonDB
+        # related has no wishlist-side source and is skipped entirely
+        # rather than shown as a row of "Unknown"s.
+        while self.info_card_layout.count() > 1:
+            citem = self.info_card_layout.takeAt(1)
+            if citem.widget():
+                citem.widget().deleteLater()
+
+        info_rows = [
+            ("Developer",    developer),
+            ("Publisher",    publisher),
+            ("Release Date", release_date),
+            ("Genre",        ", ".join(item.get("genres") or [])),
+        ]
+        for label, value in info_rows:
+            if value:
+                row = _InfoRow(label, value)
+                self.info_card_layout.addWidget(row)
+
+        # ── Cover / hero — a wishlist item only has one image, used for both.
+        self.cover_img.setPixmap(QPixmap())
+        self.cover_img.setStyleSheet(f"""
+            background: {COLORS['surface2']};
+            border: 2px solid rgba(255,255,255,0.12);
+            border-radius: 8px;
+        """)
+        self.hero._bg_pix = None
+        self.hero.update()
+        cover_url = item.get("cover_url") or ""
+        if cover_url:
+            _tok = self._wishlist_art_token
+            loader = _WishlistArtLoader(cover_url)
+            loader.signals.loaded.connect(
+                lambda path, _t=_tok: self._on_wishlist_art_loaded(path)
+                if _t is self._wishlist_art_token else None)
+            self._pool.start(loader)
+
+        # ── Trailer ───────────────────────────────────────────────────────────
+        self._load_trailer(item.get("trailer_url"))
+
+        # ── Notes ─────────────────────────────────────────────────────────────
+        self.notes_edit.setPlainText(item.get("notes") or "")
+        self.notes_edit.setReadOnly(True)
+        self.notes_edit_btn.setText("✎  Edit")
+
+    def _on_wishlist_art_loaded(self, local_path: str):
+        pix = QPixmap(local_path)
+        if pix.isNull():
+            return
+        scaled = pix.scaled(110, 165,
+                            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                            Qt.TransformationMode.SmoothTransformation)
+        self.cover_img.setPixmap(scaled)
+        self.cover_img.setStyleSheet("""
+            border: 2px solid rgba(255,255,255,0.15);
+            border-radius: 8px;
+        """)
+        self.hero.set_image(local_path)
+
+    # ── Trailer (shared between game mode and wishlist mode) ─────────────────
+
+    def _load_trailer(self, trailer_url):
+        trailer_url = (trailer_url or "").strip()
+        self.trailer_thumb.set_trailer(trailer_url)
+        self._trailer_title.setVisible(bool(trailer_url))
+        if not trailer_url:
+            return
+        thumb_url = _youtube_thumbnail_url(trailer_url)
+        self._trailer_thumb_expected = thumb_url or ""
+        if thumb_url:
+            loader = ImageLoader(thumb_url)
+            loader.signals.loaded.connect(self._on_trailer_thumb_loaded)
+            self._pool.start(loader)
+
+    def _on_trailer_thumb_loaded(self, url: str, local_path: str):
+        if url != self._trailer_thumb_expected:
+            return
+        pix = QPixmap(local_path)
+        if not pix.isNull():
+            self.trailer_thumb.set_thumbnail_pixmap(pix)
+
+    def _on_hero_loaded(self, url: str, local_path: str):
+        if self._mode != "game" or url != self._hero_url_expected:
+            return   # stale load for a previously viewed game
+        self.hero.set_image(local_path)
+
+    def _on_cover_loaded(self, url: str, local_path: str):
+        if self._mode != "game" or url != self._cover_url_expected:
+            return   # stale load for a previously viewed game
+        pix = QPixmap(local_path)
+        if not pix.isNull():
+            scaled = pix.scaled(110, 165,
+                                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                Qt.TransformationMode.SmoothTransformation)
+            self.cover_img.setPixmap(scaled)
+            self.cover_img.setStyleSheet("""
+                border: 2px solid rgba(255,255,255,0.15);
+                border-radius: 8px;
+            """)
+
+    def _build_gallery_items(self, game) -> list:
+        """
+        Resolve the media gallery list for a real game:
+          1. The stored media_gallery JSON (Steam movies + screenshots, or
+             whatever trailers.build_media_gallery() produced), if any.
+          2. The primary trailer_url is always forced to the FRONT as the
+             first video — covers a manual pin made after the gallery was
+             last built, and games that got a trailer from before a gallery
+             existed for them.
+          3. If there are no images at all, fall back to the game's IGDB
+             screenshots (the old Screenshots grid's data source), so every
+             game that used to show screenshots still does.
+        """
+        items: list = []
+        raw = _safe_get(game, "media_gallery")
+        if raw:
+            try:
+                parsed = json.loads(raw) if isinstance(raw, str) else raw
+                if isinstance(parsed, list):
+                    items = [dict(i) for i in parsed
+                             if isinstance(i, dict) and i.get("url")]
+            except (TypeError, ValueError):
+                items = []
+
+        trailer_url = (_safe_get(game, "trailer_url") or "").strip()
+        if trailer_url:
+            existing = next((i for i in items if i.get("url") == trailer_url), None)
+            if existing is not None:
+                items.remove(existing)
+                primary = existing
+            else:
+                primary = {
+                    "type": "video", "url": trailer_url, "thumbnail_url": None,
+                    "source": _safe_get(game, "trailer_source") or "manual",
+                    "label": "Trailer",
+                }
+            primary["type"] = "video"
+            items.insert(0, primary)
+
+        if not any(i.get("type") == "image" for i in items):
+            raw_shots = _safe_get(game, "screenshots")
+            try:
+                shots = (json.loads(raw_shots)
+                         if isinstance(raw_shots, str)
+                         else (raw_shots or []))
+                if not isinstance(shots, list):
+                    shots = []
+            except (TypeError, ValueError):
+                shots = []
+            for n, url in enumerate(shots[:12]):
+                if url:
+                    items.append({
+                        "type": "image", "url": url, "thumbnail_url": url,
+                        "source": "igdb", "label": f"Screenshot {n + 1}",
+                    })
+        return items

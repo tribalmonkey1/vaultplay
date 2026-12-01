@@ -24,18 +24,6 @@ Nothing in here talks to Qt — this is pure data/logic so both
 ui/cogwheel_menu.py and ui/install_dialog.py can share it.
 """
 
-# ── AppImage path fix ─────────────────────────────────────────────────────────
-import sys as _sys, os as _os
-_appdir = _os.environ.get("APPDIR", "")
-if _appdir:
-    _bin = _os.path.join(_appdir, "usr", "bin")
-    if _bin not in _sys.path:
-        _sys.path.insert(0, _bin)
-_here = _os.path.dirname(_os.path.abspath(__file__))
-if _here not in _sys.path:
-    _sys.path.insert(0, _here)
-# ─────────────────────────────────────────────────────────────────────────────
-
 import logging
 import re
 import shlex
@@ -219,7 +207,7 @@ def detect_audio_server() -> str:
                 if r.returncode == 0:
                     return label
         except Exception:
-            pass
+            log.debug("_scan: ignored error", exc_info=True)
         return "unknown"
     return _cached("audio_server", _scan)
 

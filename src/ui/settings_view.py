@@ -7,24 +7,9 @@ All settings save immediately on change.
 """
 
 
-# ── AppImage path fix ─────────────────────────────────────────────────────────
-import sys as _sys, os as _os
-_appdir = _os.environ.get("APPDIR", "")
-if _appdir:
-    _bin = _os.path.join(_appdir, "usr", "bin")
-    if _bin not in _sys.path:
-        _sys.path.insert(0, _bin)
-_here = _os.path.dirname(_os.path.abspath(__file__))
-if _here not in _sys.path:
-    _sys.path.insert(0, _here)
-# Also add parent (for ui/ subpackage files to find top-level modules)
-_parent = _os.path.dirname(_here)
-if _parent not in _sys.path:
-    _sys.path.insert(0, _parent)
-# ─────────────────────────────────────────────────────────────────────────────
-
 from ui.widgets import SettingsToggle
 import logging
+import os
 from pathlib import Path
 
 from PyQt6.QtWidgets import (
@@ -71,7 +56,7 @@ from ui.settings_p_controller import ControllerPageMixin
 
 def _load_app_version() -> str:
     candidates = []
-    appdir = _os.environ.get("APPDIR", "")
+    appdir = os.environ.get("APPDIR", "")
     if appdir:
         candidates.append(Path(appdir) / "usr" / "bin" / "VERSION")
     # Dev/source run: this file lives at src/ui/settings_view.py, so

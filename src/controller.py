@@ -31,18 +31,6 @@ Ownership: the first controller to send input claims navigation; a second,
 idle pad never steals it.
 """
 
-# ── AppImage path fix ─────────────────────────────────────────────────────────
-import sys as _sys, os as _os
-_appdir = _os.environ.get("APPDIR", "")
-if _appdir:
-    _bin = _os.path.join(_appdir, "usr", "bin")
-    if _bin not in _sys.path:
-        _sys.path.insert(0, _bin)
-_here = _os.path.dirname(_os.path.abspath(__file__))
-if _here not in _sys.path:
-    _sys.path.insert(0, _here)
-# ─────────────────────────────────────────────────────────────────────────────
-
 import ctypes
 import logging
 import time
@@ -156,7 +144,7 @@ class ControllerWatcher(QThread):
             try:
                 sdl2.SDL_QuitSubSystem(sdl2.SDL_INIT_GAMECONTROLLER)
             except Exception:
-                pass
+                log.debug("run: ignored error", exc_info=True)
 
     # ── Main loop ─────────────────────────────────────────────────────────
 
@@ -200,7 +188,7 @@ class ControllerWatcher(QThread):
                 if iid in self._controllers:
                     return   # SDL emits ADDED for pads already present at init
             except Exception:
-                pass
+                log.debug("_on_added: ignored error", exc_info=True)
             ctrl = sdl2.SDL_GameControllerOpen(device_index)
             if not ctrl:
                 log.warning("[CONTROLLER] Could not open device %d: %s", device_index,
@@ -227,7 +215,7 @@ class ControllerWatcher(QThread):
         try:
             sdl2.SDL_GameControllerClose(entry[0])
         except Exception:
-            pass
+            log.debug("_on_removed: ignored error", exc_info=True)
         log.info("[CONTROLLER] Removed '%s'", entry[1])
         if self._active_id == instance_id:
             self._active_id = None

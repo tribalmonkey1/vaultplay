@@ -120,7 +120,7 @@ class LetterBar(QWidget):
             try:
                 lv._focused_game_id = lv._filtered[i]["id"]
             except Exception:
-                pass
+                log.debug("_focus: ignored error", exc_info=True)
 
     def jump(self):
         i = self.first.get(self.avail[self.idx]) if self.avail else None
@@ -130,7 +130,7 @@ class LetterBar(QWidget):
         try:
             self.bar.setValue(int((i // max(1, self.lv._cols)) * self.lv._row_h))
         except Exception:
-            pass
+            log.debug("jump: ignored error", exc_info=True)
         self.update()
 
     def handle(self, action, arg=None):

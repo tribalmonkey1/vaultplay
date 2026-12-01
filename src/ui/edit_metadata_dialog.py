@@ -51,21 +51,6 @@ API key configured in Settings → API Keys; the button shows an inline
 message and does nothing further if one isn't set.
 """
 
-# ── AppImage path fix ─────────────────────────────────────────────────────────
-import sys as _sys, os as _os
-_appdir = _os.environ.get("APPDIR", "")
-if _appdir:
-    _bin = _os.path.join(_appdir, "usr", "bin")
-    if _bin not in _sys.path:
-        _sys.path.insert(0, _bin)
-_here = _os.path.dirname(_os.path.abspath(__file__))
-if _here not in _sys.path:
-    _sys.path.insert(0, _here)
-_parent = _os.path.dirname(_here)
-if _parent not in _sys.path:
-    _sys.path.insert(0, _parent)
-# ─────────────────────────────────────────────────────────────────────────────
-
 from ui.widgets import SectionBox, scope_transparent
 from ui.art_field import (ArtFieldBase, ThumbLoader as _ThumbLoader,
                           field_row as _field_row, is_local_file)

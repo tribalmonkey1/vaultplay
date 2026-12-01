@@ -107,23 +107,9 @@ from another machine shows up without restarting the app — this module
 itself does no polling or caching of its own; every read hits disk fresh.
 """
 
-# ── AppImage path fix ─────────────────────────────────────────────────────────
-import sys as _sys, os as _os
-_appdir = _os.environ.get("APPDIR", "")
-if _appdir:
-    _bin = _os.path.join(_appdir, "usr", "bin")
-    if _bin not in _sys.path:
-        _sys.path.insert(0, _bin)
-_here = _os.path.dirname(_os.path.abspath(__file__))
-if _here not in _sys.path:
-    _sys.path.insert(0, _here)
-_parent = _os.path.dirname(_here)
-if _parent not in _sys.path:
-    _sys.path.insert(0, _parent)
-# ─────────────────────────────────────────────────────────────────────────────
-
 from utils import utcnow as _utcnow
 import json
+import os
 import logging
 import re
 import shutil
@@ -158,7 +144,7 @@ def _wishlist_root() -> Optional[Path]:
     raw = get_wishlist_path().strip()
     if not raw:
         return None
-    return Path(_os.path.expanduser(raw))
+    return Path(os.path.expanduser(raw))
 
 
 def _wishlist_file() -> Optional[Path]:
@@ -256,6 +242,31 @@ def _parse_data(data) -> dict:
     data["items"] = [_backfill_item_defaults(i) for i in data["items"]
                       if isinstance(i, dict)]
     return data
+
+
+def _load_for_write() -> Optional[dict]:
+    """Like load(), but an existing file that can't be read is an error, not
+    an empty wishlist: writing our one change on top of "empty" would wipe
+    every other item. Retries once (a share can hiccup, or we can catch
+    another machine mid-replace). Returns None if it still can't be read."""
+    path = _wishlist_file()
+    if not path or not path.exists():
+        return _empty_data()
+    last = None
+    for attempt in range(2):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return _parse_data(data)
+            last = "not a JSON object"
+        except Exception as e:
+            last = e
+        if attempt == 0:
+            time.sleep(0.5)
+    log.error("wishlist_store: %s exists but can't be read (%s) — refusing to "
+              "write, so the existing items aren't overwritten", path, last)
+    return None
 
 
 def load() -> dict:
@@ -441,11 +452,14 @@ def _save(data: dict) -> bool:
         return False
 
     path = root / WISHLIST_FILENAME
-    tmp  = path.with_suffix(".tmp")
+    # Unique temp name: two machines saving at once must not share one file.
+    tmp  = path.with_name(f".{WISHLIST_FILENAME}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     _snapshot_before_write(path)
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
         tmp.replace(path)   # atomic on POSIX — matches redists.py's save_redists()
         return True
     except Exception as e:
@@ -453,7 +467,7 @@ def _save(data: dict) -> bool:
         try:
             tmp.unlink()
         except Exception:
-            pass
+            log.debug("_save: ignored error", exc_info=True)
         return False
 
 
@@ -465,7 +479,9 @@ def _read_modify_write(fn: Callable[[dict], None]) -> Optional[dict]:
     wishlist_path unset/unreachable), in which case the caller's edit was
     NOT persisted.
     """
-    data = load()
+    data = _load_for_write()
+    if data is None:
+        return None
     fn(data)
     ok = _save(data)
     return data if ok else None

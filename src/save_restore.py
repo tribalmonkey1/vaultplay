@@ -211,7 +211,7 @@ def _stamp_manifest_steam_id(save_root, folder_name: str, man: dict) -> None:
                 manifest_path(save_root, folder_name).write_text(
                     json.dumps(man, indent=2))
     except Exception:
-        pass
+        log.debug("_stamp_manifest_steam_id: ignored error", exc_info=True)
 
 
 def write_manifest(save_root, folder_name: str, source_folder) -> bool:

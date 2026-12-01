@@ -30,25 +30,11 @@ Single-game vs. batch:
 """
 
 
-# ── AppImage path fix ─────────────────────────────────────────────────────────
-import sys as _sys, os as _os
-_appdir = _os.environ.get("APPDIR", "")
-if _appdir:
-    _bin = _os.path.join(_appdir, "usr", "bin")
-    if _bin not in _sys.path:
-        _sys.path.insert(0, _bin)
-_here = _os.path.dirname(_os.path.abspath(__file__))
-if _here not in _sys.path:
-    _sys.path.insert(0, _here)
-_parent = _os.path.dirname(_here)
-if _parent not in _sys.path:
-    _sys.path.insert(0, _parent)
-# ─────────────────────────────────────────────────────────────────────────────
-
 import json
 import logging
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Optional, Callable
 
@@ -104,6 +90,19 @@ def save_redists(data: dict):
     """Write redists.json atomically."""
     path = get_redists_path()
     path.parent.mkdir(parents=True, exist_ok=True)
+    # load_redists() treats an unreadable file as {}, so `data` may be missing
+    # everything that was in it. Keep the old file instead of overwriting it.
+    if path.exists():
+        try:
+            with open(path) as f:
+                json.load(f)
+        except Exception as e:
+            aside = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
+            log.error("redists: %s is unreadable (%s) — kept as %s", path, e, aside.name)
+            try:
+                path.replace(aside)
+            except OSError:
+                pass
     tmp = path.with_suffix(".tmp")
     try:
         with open(tmp, "w") as f:
@@ -115,7 +114,7 @@ def save_redists(data: dict):
         try:
             tmp.unlink()
         except Exception:
-            pass
+            log.debug("save_redists: ignored error", exc_info=True)
 
 
 # ── Lookup ────────────────────────────────────────────────────────────────────

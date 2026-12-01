@@ -260,7 +260,25 @@ def init_db():
         """)
     _migrate_db()
     _rekey_games_per_category()
+    _ensure_lookup_indexes()
     _init_default_settings()
+
+
+def _ensure_lookup_indexes():
+    """Indexes for lookups by a column that isn't the first in its table's
+    key (collections of a game, games with a tag, trackers/notifications of a
+    game). They also make ON DELETE CASCADE cleanup of a game cheap. Safe to
+    run every start: IF NOT EXISTS."""
+    with get_connection() as conn:
+        for name, table, col in (
+                ("idx_collection_games_game", "collection_games", "game_id"),
+                ("idx_game_tags_tag", "game_tags", "tag_id"),
+                ("idx_version_trackers_game", "version_trackers", "game_id"),
+                ("idx_notifications_game", "notifications", "game_id")):
+            try:
+                conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table}({col})")
+            except Exception:
+                log.warning("could not create index %s", name, exc_info=True)
 
 
 def _rekey_games_per_category():

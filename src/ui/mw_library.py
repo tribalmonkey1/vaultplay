@@ -1,0 +1,546 @@
+"""ui.mw_library — MainWindow: library loading, collections, scanning, bulk
+metadata refresh and wishlist auto-match (split from main_window.py, code unchanged)."""
+from utils import safe_get as _safe_get
+import logging
+from PyQt6.QtWidgets import (
+    QMessageBox
+)
+from PyQt6.QtCore import QTimer
+import db
+import dbsafety
+import wishlist_store
+from ui.style import COLORS
+from ui.mw_workers import BulkMetadataWorker
+from ui.mw_workers import MetadataWorker
+from ui.mw_workers import ProtonDBWorker
+from ui.mw_workers import ScanWorker
+log = logging.getLogger(__name__)
+
+
+class MainWindowLibraryMixin:
+    """Methods of MainWindow; mixed into it."""
+
+    # ── Library loading ───────────────────────────────────────────────────────
+
+    def _load_library(self, reset_scroll: bool = True):
+        """
+        Pull the minimal tile data from DB and hand it to the library view,
+        which will trickle tiles in one per event-loop tick.
+
+        reset_scroll=False preserves the current scroll position — used by
+        _on_game_state_changed() so a favorite/hide/bulk action from a
+        tile's context menu doesn't bounce the whole grid back to the top.
+        """
+        games = db.get_games_for_library()
+
+        # Counts for sidebar badges.
+        # all_count excludes hidden games (they only appear in the Hidden view).
+        hidden      = sum(1 for g in games if _safe_get(g, "is_hidden", 0))
+        visible     = [g for g in games if not _safe_get(g, "is_hidden", 0)]
+        all_count   = len(visible)
+        installed   = sum(1 for g in visible if g["is_installed"])
+        uninstalled = all_count - installed
+        favorites   = sum(1 for g in visible if _safe_get(g, "is_favorite", 0))
+
+        categories = db.get_categories()
+        cat_counts = {}
+        for cat in categories:
+            folder  = cat["folder_name"]
+            display = cat["display_name"]
+            count   = sum(1 for g in visible if _safe_get(g, "category") == folder)
+            if count > 0:
+                cat_counts[folder] = (display, count)
+
+        self.sidebar.update_counts(all_count, installed, uninstalled,
+                                   cat_counts, favorites=favorites, hidden=hidden,
+                                   active_category=self.library_view.get_filter_state().category)
+        self.sidebar.update_tags(db.get_all_tags())
+
+        # If the active category was just blacklisted its sidebar row is gone —
+        # drop the stale filter so the grid doesn't sit empty with no way back.
+        _active_cat = self.library_view.get_filter_state().category
+        if _active_cat and _active_cat not in {c["folder_name"] for c in categories}:
+            self.library_view.set_filter_state(
+                self.library_view.get_filter_state().with_category(None))
+            self.library_view.set_page_title("All Games")
+
+        self.library_view.load_games(games, reset_scroll=reset_scroll)
+
+    def _on_filter_changed(self, key: str):
+        self.stack.setCurrentIndex(0)
+        self.library_view.apply_filter(key)
+        if key.startswith("cat:"):
+            folder = key[4:]
+            if not folder:
+                # Category was deselected (Sidebar._on_item_clicked's toggle-off) —
+                # apply_filter() already set an appropriate Library-based title.
+                return
+            # Set the page title to the category's display name (not the raw folder name)
+            cats = db.get_categories()
+            for c in cats:
+                if c["folder_name"] == folder:
+                    self.library_view.set_page_title(c["display_name"])
+                    return
+            # Fallback to folder name if display name not found
+            self.library_view.set_page_title(folder)
+
+    def _on_tag_filter_changed(self, tag_ids):
+        self.stack.setCurrentIndex(0)
+        self.library_view.set_filter_state(
+            self.library_view.get_filter_state().with_tags(tag_ids))
+
+    def _on_completion_filter_changed(self, value):
+        self.stack.setCurrentIndex(0)
+        self.library_view.set_filter_state(
+            self.library_view.get_filter_state().with_completion(value))
+
+    # ── Collections / Playlists ────────────────────────────────────────────────
+
+    def _refresh_collections_sidebar(self):
+        active = self.library_view.get_filter_state().collection
+        self.sidebar.update_collections(db.get_collections(), active_collection_id=active)
+
+    def _on_collection_selected(self, collection_id: int, name: str):
+        self.stack.setCurrentIndex(0)
+        self.library_view.apply_filter(f"coll:{collection_id}")
+        self.library_view.set_page_title(name)
+        self._refresh_collections_sidebar()
+
+    def _on_new_collection_requested(self):
+        from PyQt6.QtWidgets import QInputDialog
+        name, ok = QInputDialog.getText(self, "New Collection", "Collection name:")
+        name = name.strip()
+        if ok and name:
+            db.create_collection(name)
+            self._refresh_collections_sidebar()
+
+    def _on_collection_rename_requested(self, collection_id: int, name: str):
+        db.rename_collection(collection_id, name)
+        self._refresh_collections_sidebar()
+        fs = self.library_view.get_filter_state()
+        if fs.collection == collection_id:
+            self.library_view.set_page_title(name)
+
+    def _on_collection_delete_requested(self, collection_id: int, name: str):
+        reply = QMessageBox.question(
+            self, "Delete Collection",
+            f"Delete '{name}'? Games will not be removed from your library.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        db.delete_collection(collection_id)
+        fs = self.library_view.get_filter_state()
+        if fs.collection == collection_id:
+            self.sidebar._on_item_clicked("all")
+        self._refresh_collections_sidebar()
+
+    def _on_collection_lock_toggle_requested(self, collection_id: int):
+        coll = db.get_collection(collection_id)
+        if not coll:
+            return
+        db.set_collection_game_order_locked(
+            collection_id, not coll["game_order_locked"])
+        self._refresh_collections_sidebar()
+        # If the library header's Lock B button is showing this same
+        # collection right now, refresh it too so a lock toggled from the
+        # sidebar's right-click menu is immediately reflected there as well.
+        fs = self.library_view.get_filter_state()
+        if fs.collection == collection_id:
+            self.library_view._refresh_collection_header()
+
+    def _on_collection_move_requested(self, collection_id: int, direction: int):
+        colls = list(db.get_collections())
+        ids = [c["id"] for c in colls]
+        idx = ids.index(collection_id) if collection_id in ids else -1
+        new_idx = idx + direction
+        if idx < 0 or not (0 <= new_idx < len(ids)):
+            return
+        ids[idx], ids[new_idx] = ids[new_idx], ids[idx]
+        db.reorder_collections(ids)
+        self._refresh_collections_sidebar()
+
+    # ── Scanning ──────────────────────────────────────────────────────────────
+
+    def _start_scan(self, nas_path: str = "", clear_first: bool = False):
+        if not nas_path:
+            nas_path = db.get_setting("nas_path", "")
+        if not nas_path or nas_path.strip() in ("", "/"):
+            self.library_view.show_status(
+                "NAS path not configured. Go to Settings → NAS Connection.")
+            return
+
+        if self._scan_worker and self._scan_worker.isRunning():
+            return  # already running
+
+        if clear_first:
+            # No built-in caller requests this any more (a path change now
+            # reconciles instead), but if one does, snapshot the DB first so
+            # it is always recoverable from <config>/backups.
+            dbsafety.backup_now("before_clear")
+            self.library_view.show_status("Clearing library…")
+            db.clear_all_games()
+            self._load_library()
+
+        # Tell the library view a scan is running → keeps refresh btn locked
+        self.library_view.set_scan_running(True)
+        self.library_view.show_status("Scanning NAS…")
+
+        self._scan_worker = ScanWorker(nas_path)
+        self._scan_worker.progress.connect(self._on_scan_progress)
+        self._scan_worker.finished.connect(self._on_scan_done)
+        self._scan_worker.start()
+
+    def _on_scan_progress(self, current: int, total: int, name: str):
+        self.library_view.show_status(f"Scanning… {current}/{total} — {name}")
+
+    def _on_scan_done(self, result: dict):
+        new    = result.get("new", 0)
+        total  = result.get("total", 0)
+        errors = result.get("errors", [])
+        recon  = result.get("reconcile") or {}
+        flagged = recon.get("flagged", 0)
+
+        msg = f"Scan complete — {total} games found"
+        if new:
+            msg += f", {new} new"
+        if flagged:
+            msg += f", {flagged} missing from NAS"
+        if errors:
+            msg += f", {len(errors)} error(s)"
+
+        self._load_library()
+        self.library_view.show_status(msg, timeout=4000)
+        self.sidebar.set_nas_connected(True, db.get_setting("nas_path", ""))
+        self.library_view.set_scan_running(False)
+        self.library_view.stop_spin()
+
+        # Notifications — scan_summary: always a fresh row, only when the
+        # scan actually found new games (an all-updated/no-op scan doesn't
+        # warrant a notification). corrupted_archive: one per game whose
+        # archive couldn't be read this pass (deduped against any unread
+        # one already showing for that game — see db.add_notification()).
+        if new:
+            db.add_notification(
+                "scan_summary", "Scan Complete",
+                f"Scan found {new} new game{'s' if new != 1 else ''}.",
+                game_id=None, dedup=False)
+        for corrupted in result.get("corrupted_games", []):
+            db.add_notification(
+                "corrupted_archive", "Corrupted Archive",
+                f"Archive could not be read — may be corrupted. "
+                f"Check: {corrupted['nas_path']}",
+                game_id=corrupted["game_id"], dedup=True)
+        if new or result.get("corrupted_games"):
+            self.library_view.refresh_notification_badge()
+
+        # Update last scan label in settings if visible
+        try:
+            if hasattr(self.settings_view, "_last_scan_desc_lbl"):
+                self.settings_view._last_scan_desc_lbl.setText(
+                    db.get_setting("last_scan_result", "Never scanned")
+                )
+        except Exception:
+            log.debug("_on_scan_done: ignored error", exc_info=True)
+
+        # Orphaned installs whose game row only just got (re)created by this
+        # scan can be adopted now.
+        QTimer.singleShot(500, self._heal_orphan_installs)
+
+        # Fetch metadata when the scan found new games OR any game is still
+        # missing metadata (otherwise a library re-created after a DB
+        # problem would never get its art back, since "new" would be 0).
+        needs_meta = bool(new)
+        if not needs_meta:
+            try:
+                needs_meta = bool(db.get_games_missing_metadata())
+            except Exception:
+                needs_meta = False
+        if needs_meta and not (self._meta_worker and self._meta_worker.isRunning()):
+            QTimer.singleShot(2000, self._start_metadata_fetch)
+
+        # Fire auto-track pass for new games, independent of the metadata chain.
+        # Stored here so the pass can be deferred if a version worker is already
+        # running — it will be consumed by _on_version_worker_done().
+        new_game_ids = result.get("new_game_ids", [])
+        if new_game_ids:
+            self._pending_new_game_ids = new_game_ids
+            QTimer.singleShot(1000, self._start_auto_track)
+            # Wishlist — Acquired-Game Auto-Match: independent of the
+            # version-tracking auto-track pass above (both are separate
+            # consumers of the same new_game_ids list), staggered slightly
+            # later just so the two don't pop dialogs/status text at
+            # exactly the same moment.
+            QTimer.singleShot(
+                1500, lambda ids=list(new_game_ids): self._check_wishlist_matches(ids))
+
+    def _start_metadata_fetch(self):
+        if self._meta_worker and self._meta_worker.isRunning():
+            return
+        self._meta_worker = MetadataWorker()
+        self._meta_worker.progress.connect(self._on_meta_progress)
+        self._meta_worker.game_updated.connect(self._on_game_metadata_updated)
+        self._meta_worker.finished.connect(self._on_meta_done)
+        self._meta_worker.start()
+
+    def _on_game_metadata_updated(self, game_id: int):
+        """Called after each individual game's metadata is saved.
+        Updates the tile's cover art immediately without a full library reload."""
+        self.library_view.refresh_tile(game_id)
+
+    def _on_meta_progress(self, current: int, total: int, name: str):
+        self.library_view.show_status(f"Fetching metadata… {current}/{total} — {name}")
+
+    def _on_meta_done(self, count: int):
+        log.info("Metadata fetch complete: %d games updated", count)
+        self._load_library()
+        if count:
+            self.library_view.show_status(
+                f"✓ Metadata updated for {count} game(s)", timeout=5000)
+        else:
+            self.library_view.show_status(
+                "Metadata fetch complete — no new data found", timeout=4000)
+        try:
+            if hasattr(self.settings_view, "fetch_meta_btn"):
+                self.settings_view.fetch_meta_btn.setEnabled(True)
+                self.settings_view.fetch_meta_btn.setText("Fetch Now")
+                self.settings_view.meta_status_lbl.setText(
+                    f"✓ Done — {count} game(s) updated")
+                self.settings_view.meta_status_lbl.setStyleSheet("color: #4ade80;")
+        except Exception:
+            log.debug("_on_meta_done: ignored error", exc_info=True)
+
+        # Chain ProtonDB fetch after metadata completes
+        if db.get_setting("protondb_auto_fetch", "true") == "true":
+            from PyQt6.QtCore import QTimer
+            QTimer.singleShot(1000, self._start_protondb_fetch)
+
+    # ── Multi-Select & Bulk Tile Actions — Refresh Metadata ──────────────────
+
+    def _start_bulk_metadata_refresh(self, game_ids: list):
+        if not game_ids:
+            return
+        if not db.get_setting("sgdb_api_key", ""):
+            self.library_view.show_status(
+                "⚠ No SteamGridDB API key configured — go to Settings → API Keys.",
+                timeout=5000)
+            return
+        if self._bulk_meta_worker and self._bulk_meta_worker.isRunning():
+            self.library_view.show_status(
+                "A metadata refresh is already running…", timeout=3000)
+            return
+
+        self.library_view.show_status(f"Refreshing metadata for {len(game_ids)} game(s)…")
+        self._bulk_meta_worker = BulkMetadataWorker(game_ids)
+        self._bulk_meta_worker.progress.connect(self._on_bulk_meta_progress)
+        self._bulk_meta_worker.game_updated.connect(self.library_view.refresh_tile)
+        self._bulk_meta_worker.finished.connect(self._on_bulk_meta_done)
+        self._bulk_meta_worker.start()
+        log.info("BulkMetadataWorker started for %d game(s)", len(game_ids))
+
+    def _on_bulk_meta_progress(self, current: int, total: int, name: str):
+        self.library_view.show_status(f"Refreshing metadata… {current}/{total} — {name}")
+
+    def _on_bulk_meta_done(self, count: int):
+        self._load_library()
+        if count:
+            self.library_view.show_status(
+                f"✓ Metadata refreshed for {count} game(s)", timeout=4000)
+        else:
+            self.library_view.show_status(
+                "Metadata refresh complete — no data found", timeout=4000)
+
+    def _start_protondb_fetch(self):
+        if self._proton_worker and self._proton_worker.isRunning():
+            return
+        self.library_view.show_status("Fetching ProtonDB compatibility data…")
+        self._proton_worker = ProtonDBWorker()
+        self._proton_worker.progress.connect(self._on_proton_progress)
+        self._proton_worker.tier_changed.connect(self._on_protondb_tier_changed)
+        self._proton_worker.finished.connect(self._on_proton_done)
+        self._proton_worker.start()
+
+    def _on_proton_progress(self, message: str):
+        self.library_view.show_status(message)
+
+    def _on_protondb_tier_changed(self, game_id: int, old_tier: str, new_tier: str):
+        """Notifications — protondb_change. Message must say FROM and TO
+        per spec ("Changed from Silver to Gold"), never just "tier changed"."""
+        db.add_notification(
+            "protondb_change", "ProtonDB Tier Changed",
+            f"Changed from {old_tier.title()} to {new_tier.title()}",
+            game_id=game_id, dedup=True)
+        self.library_view.refresh_notification_badge()
+
+    def _on_proton_done(self, count: int):
+        if count:
+            self._load_library()
+            self.library_view.show_status(
+                f"✓ ProtonDB compatibility fetched for {count} game(s)", timeout=3000
+            )
+        else:
+            self.library_view.show_status(
+                "ProtonDB fetch complete — no new data", timeout=3000
+            )
+
+    def _on_install_finished(self, game_id: int):
+        self._load_library()
+
+    def _on_game_state_changed(self, game_id: int):
+        """
+        Called when a tile context menu changes favorite or hidden state
+        (or a bulk action runs across a multi-selection). Reloads library
+        data and sidebar counts in place, WITHOUT resetting scroll — a
+        hidden/unfavorited game just vanishes from the grid and the games
+        after it shift up to fill the gap, instead of bouncing the whole
+        view back to the top.
+        """
+        self._load_library(reset_scroll=False)
+
+    def _on_notification_navigate(self, type_: str, game_id):
+        """
+        Notifications dropdown panel — a row was clicked. Dispatch per type,
+        per spec:
+          version_update      → Installed filter for now. MUST be updated to
+                                 navigate to the future "Update Available"
+                                 Group A filter instead, if that ever gets
+                                 built — the spec calls this connection out
+                                 explicitly, don't forget it.
+          scan_summary         → Recently Added filter (spec allows this
+                                 since the filter already exists in this app).
+          app_update            → Settings → About (AppImage Self-Update Check).
+          protondb_change / save_backup_failed / corrupted_archive
+                                → game detail page for game_id.
+        Routes through Sidebar._on_item_clicked() rather than calling
+        library_view.apply_filter() directly, so the sidebar's own active-item
+        highlighting stays in sync with wherever this navigation lands.
+        """
+        if type_ == "version_update":
+            self.stack.setCurrentIndex(0)
+            self.sidebar._on_item_clicked("installed")
+        elif type_ == "scan_summary":
+            self.stack.setCurrentIndex(0)
+            self.sidebar._on_item_clicked("recent")
+        elif type_ == "app_update":
+            self._show_settings()
+            self.settings_view.show_about()
+        elif type_ in ("protondb_change", "save_backup_failed", "corrupted_archive") and game_id is not None:
+            self._show_game_detail(game_id)
+
+    def _open_version_tracker_dialog(self, game_id: int):
+        """Open the VersionTrackerDialog for a specific game."""
+        from ui.version_tracker_dialog import VersionTrackerDialog
+        dlg = VersionTrackerDialog(game_id, parent=self)
+        dlg.versions_updated.connect(self._on_versions_updated)
+        dlg.exec()
+
+    def _on_versions_updated(self, game_id: int):
+        """
+        Called when VersionTrackerDialog writes new version data.
+        If the game detail view is currently showing this game, reload it
+        so the version rows in the info card update immediately.
+        """
+        if (self.stack.currentIndex() == 1 and
+                self.detail_view._game_id == game_id):
+            self.detail_view.load_game(game_id)
+
+    def _open_edit_metadata_dialog(self, game_id: int):
+        """Open the EditMetadataDialog for a specific game (tile context menu entry point)."""
+        from ui.edit_metadata_dialog import EditMetadataDialog
+        dlg = EditMetadataDialog(game_id, parent=self)
+        dlg.saved.connect(self._on_metadata_saved)
+        dlg.exec()
+
+    def _on_metadata_saved(self, game_id: int):
+        """
+        Called when EditMetadataDialog writes new metadata. Reloads the
+        library (tiles show title/cover art/sort order) and, if the game
+        detail view is currently showing this game, reloads it too — same
+        pattern _on_versions_updated() above uses.
+        """
+        self._load_library()
+        if (self.stack.currentIndex() == 1 and
+                self.detail_view._game_id == game_id):
+            self.detail_view.load_game(game_id)
+
+    # ── Wishlist — Acquired-Game Auto-Match ──────────────────────────────────
+
+    def _check_wishlist_matches(self, new_game_ids: list):
+        """
+        Fires after every scan that found new games — matches each
+        newly-scanned game's title against the wishlist (see
+        wishlist_store.find_acquired_matches(), which is word-based and
+        deliberately strict) and asks about each un-ignored match in turn.
+        No-ops immediately if the wishlist isn't configured, since there's
+        nothing to match against.
+        """
+        if not wishlist_store.is_configured() or not new_game_ids:
+            return
+        try:
+            wanted = set(new_game_ids)
+            games = [g for g in db.get_all_games() if g["id"] in wanted]
+        except Exception as e:
+            log.warning("Wishlist: could not load new games for matching: %s", e)
+            return
+
+        scanned_titles = {
+            g["folder_name"]: (g["title"] or g["display_name"] or g["folder_name"])
+            for g in games
+        }
+        if not scanned_titles:
+            return
+
+        try:
+            matches = wishlist_store.find_acquired_matches(scanned_titles)
+        except Exception as e:
+            log.warning("Wishlist: acquired-match check failed: %s", e)
+            return
+
+        for match in matches:
+            self._confirm_wishlist_match(match)
+
+    def _confirm_wishlist_match(self, match: dict):
+        """
+        One-at-a-time confirmation for a single wishlist match.
+        Three outcomes:
+          Remove from Wishlist        — the game was acquired; delete the
+                                         wishlist item (a backup of the
+                                         wishlist is taken automatically,
+                                         so it can be restored later).
+          Not This Time               — no change; this exact pair will be
+                                         offered again on a future scan
+                                         (e.g. if it was a false positive
+                                         the user wants to reconsider, or
+                                         they just weren't ready to decide).
+          Keep — Don't Ask Again      — the wishlist item stays, and this
+                                         specific (item, folder) pairing is
+                                         recorded in ignored_matches so it's
+                                         never re-prompted — see
+                                         wishlist_store.add_ignored_match().
+        """
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Wishlist Match Found")
+        kind = match.get("confidence", "exact")
+        verb = "looks like" if kind == "exact" else "might be"
+        msg.setText(
+            f"'{match['scanned_title']}' {verb} "
+            f"'{match['wishlist_title']}' from your wishlist.")
+        msg.setInformativeText("Remove it from your wishlist?")
+        remove_btn = msg.addButton("Remove from Wishlist", QMessageBox.ButtonRole.AcceptRole)
+        msg.addButton("Not This Time", QMessageBox.ButtonRole.RejectRole)
+        ignore_btn = msg.addButton("Keep — Don't Ask Again", QMessageBox.ButtonRole.DestructiveRole)
+        # "close" matches are plausible-but-uncertain (e.g. "Metro Exodus"
+        # vs "Exodus"): default to the safe choice, not removal.
+        msg.setDefaultButton(remove_btn if kind == "exact" else ignore_btn)
+        msg.setStyleSheet(
+            f"QMessageBox {{ background: {COLORS['surface']}; color: {COLORS['text']}; }}")
+        msg.exec()
+
+        clicked = msg.clickedButton()
+        if clicked == remove_btn:
+            wishlist_store.remove_item(match["wishlist_id"])
+            self._refresh_wishlist_sidebar()
+            if self.stack.currentIndex() == 3:
+                self.wishlist_view.refresh()
+        elif clicked == ignore_btn:
+            wishlist_store.add_ignored_match(match["wishlist_id"], match["folder_name"])

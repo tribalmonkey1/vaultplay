@@ -6,22 +6,6 @@ exhaustion. HTTP connections are limited via pool adapter.
 """
 
 
-# ── AppImage path fix ─────────────────────────────────────────────────────────
-import sys as _sys, os as _os
-_appdir = _os.environ.get("APPDIR", "")
-if _appdir:
-    _bin = _os.path.join(_appdir, "usr", "bin")
-    if _bin not in _sys.path:
-        _sys.path.insert(0, _bin)
-_here = _os.path.dirname(_os.path.abspath(__file__))
-if _here not in _sys.path:
-    _sys.path.insert(0, _here)
-# Also add parent (for ui/ subpackage files to find top-level modules)
-_parent = _os.path.dirname(_here)
-if _parent not in _sys.path:
-    _sys.path.insert(0, _parent)
-# ─────────────────────────────────────────────────────────────────────────────
-
 import os
 import logging
 import datetime
@@ -121,7 +105,7 @@ def _cache_dir() -> Path:
             p.mkdir(parents=True, exist_ok=True)
             return p
     except Exception:
-        pass
+        log.debug("_cache_dir: ignored error", exc_info=True)
     p = Path.home() / ".config" / "vaultplay" / "cache"
     p.mkdir(parents=True, exist_ok=True)
     return p

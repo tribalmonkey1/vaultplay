@@ -11,22 +11,6 @@ Wine prefix path: ~/.local/share/wineprefixes/<name>
 """
 
 
-# ── AppImage path fix ─────────────────────────────────────────────────────────
-import sys as _sys, os as _os
-_appdir = _os.environ.get("APPDIR", "")
-if _appdir:
-    _bin = _os.path.join(_appdir, "usr", "bin")
-    if _bin not in _sys.path:
-        _sys.path.insert(0, _bin)
-_here = _os.path.dirname(_os.path.abspath(__file__))
-if _here not in _sys.path:
-    _sys.path.insert(0, _here)
-# Also add parent (for ui/ subpackage files to find top-level modules)
-_parent = _os.path.dirname(_here)
-if _parent not in _sys.path:
-    _sys.path.insert(0, _parent)
-# ─────────────────────────────────────────────────────────────────────────────
-
 from utils import clean_subprocess_env as _clean_subprocess_env
 import os
 import re
@@ -126,7 +110,7 @@ def _wine_prefix_root() -> Path:
             p.mkdir(parents=True, exist_ok=True)
             return p
     except Exception:
-        pass
+        log.debug("_wine_prefix_root: ignored error", exc_info=True)
     _WINE_PREFIX_ROOT_DEFAULT.mkdir(parents=True, exist_ok=True)
     return _WINE_PREFIX_ROOT_DEFAULT
 
@@ -240,7 +224,7 @@ def _extract_7z_binary(archive_path: Path, dest: Path,
                 uncompressed_bytes = int(m.group(1))
                 break
     except Exception:
-        pass
+        log.debug("_extract_7z_binary: ignored error", exc_info=True)
 
     # Start extraction in subprocess
     proc = subprocess.Popen(
@@ -468,7 +452,7 @@ def _unmount_loop_udisks(loop_dev: str):
         subprocess.run(["udisksctl", "loop-delete", "-b", loop_dev,
                         "--no-user-interaction"], capture_output=True, timeout=15)
     except Exception:
-        pass
+        log.debug("_unmount_loop_udisks: ignored error", exc_info=True)
 
 
 def mount_iso_fuse(iso_path: Path) -> Optional[Path]:
@@ -514,7 +498,7 @@ def unmount_iso(mount_point: Path, method: str, loop_dev: str = ""):
             try:
                 mount_point.rmdir()
             except Exception:
-                pass
+                log.debug("unmount_iso: ignored error", exc_info=True)
         else:
             # Best-effort generic unmount
             subprocess.run(["umount", str(mount_point)],
@@ -600,7 +584,7 @@ def _discover_mount_points() -> list[Path]:
                 if len(parts) >= 3:
                     fs_by_path[parts[1]] = parts[2]
     except Exception:
-        pass
+        log.debug("_discover_mount_points: ignored error", exc_info=True)
 
     # Build set of NAS roots to exclude
     nas_roots: set[str] = set()
@@ -618,7 +602,7 @@ def _discover_mount_points() -> list[Path]:
                     nas_roots.add(str(parent))
                     break
         except Exception:
-            pass
+            log.debug("_discover_mount_points: ignored error", exc_info=True)
 
     seen: set[str] = set()
     result: list[Path] = []
@@ -833,7 +817,7 @@ def get_installed_redists(prefix_path: Path) -> set:
             found = {line.strip() for line in log_path.read_text(errors="replace").splitlines()
                      if line.strip()}
     except Exception:
-        pass
+        log.debug("get_installed_redists: ignored error", exc_info=True)
     if "vcrun2022" in found:
         found.add("vcrun2019")
     return found
@@ -1276,7 +1260,7 @@ def _snapshot_dir(path: Path) -> set:
                 except (OSError, ValueError):
                     pass
     except Exception:
-        pass
+        log.debug("_snapshot_dir: ignored error", exc_info=True)
     return result
 
 
@@ -1295,7 +1279,7 @@ def _find_new_exe(install_path: Path, before: set) -> Optional[Path]:
             if key not in before:
                 candidates.append(f)
     except Exception:
-        pass
+        log.debug("_find_new_exe: ignored error", exc_info=True)
     if not candidates:
         return None
     candidates.sort(key=lambda p: (len(p.parts), p.name.lower()))
@@ -1447,7 +1431,8 @@ def _wait_for_prefix_idle(prefix_path: Path, wine_bin: str,
         return
     try:
         env = {**os.environ, "WINEPREFIX": str(prefix_path)}
-        subprocess.run(["wineserver", "--wait"], env=env, timeout=timeout)
+        from utils import wineserver_for
+        subprocess.run([wineserver_for(wine_bin), "--wait"], env=env, timeout=timeout)
     except subprocess.TimeoutExpired:
         log.warning("wineserver --wait timed out after %ds", timeout)
     except Exception as e:

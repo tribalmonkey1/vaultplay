@@ -38,6 +38,18 @@ def utcnow() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
 
+def wineserver_for(wine_bin: str) -> str:
+    """The wineserver that belongs to `wine_bin`. A wineserver only talks to
+    the Wine build it came from (others exit with a version mismatch), so a
+    game on Wine-GE/Lutris Wine must use the one in that build's bin/ — the
+    bare "wineserver" on PATH is the system Wine's. Falls back to PATH."""
+    if wine_bin and os.sep in wine_bin:
+        cand = Path(wine_bin).with_name("wineserver")
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return "wineserver"
+
+
 def clean_subprocess_env() -> dict:
     """os.environ without the AppImage's bundled Python/libs (PYTHONHOME,
     LD_LIBRARY_PATH, ...) leaking into the user's own wine/winetricks/yt-dlp."""

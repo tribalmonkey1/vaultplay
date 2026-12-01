@@ -7,21 +7,6 @@ the library's install record from it. Anything left blank is rebuilt from the
 recommended settings a normal install would use. See adopt_install.py.
 """
 
-# ── AppImage path fix ─────────────────────────────────────────────────────────
-import sys as _sys, os as _os
-_appdir = _os.environ.get("APPDIR", "")
-if _appdir:
-    _bin = _os.path.join(_appdir, "usr", "bin")
-    if _bin not in _sys.path:
-        _sys.path.insert(0, _bin)
-_here = _os.path.dirname(_os.path.abspath(__file__))
-if _here not in _sys.path:
-    _sys.path.insert(0, _here)
-_parent = _os.path.dirname(_here)
-if _parent not in _sys.path:
-    _sys.path.insert(0, _parent)
-# ─────────────────────────────────────────────────────────────────────────────
-
 import logging
 from pathlib import Path
 
@@ -352,7 +337,7 @@ class LocateGameDialog(QDialog):
             if adopt_install.prefix_initialized(guess) and not self.row_desktop.text():
                 self.row_prefix.setText(guess)
         except Exception:
-            pass
+            log.debug("_prefill: ignored error", exc_info=True)
 
     # ── Re-inspect whenever a path changes ───────────────────────────────────
 

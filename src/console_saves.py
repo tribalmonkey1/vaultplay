@@ -695,7 +695,7 @@ def _install_roots(platform: str) -> List[str]:
             if r and r not in roots and os.path.isdir(r):
                 roots.append(r)
     except Exception:
-        pass
+        log.debug("_install_roots: ignored error", exc_info=True)
     return roots
 
 

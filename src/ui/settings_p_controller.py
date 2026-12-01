@@ -84,7 +84,7 @@ class ControllerPageMixin:
                 if hasattr(main_win, "_apply_controller_setting"):
                     main_win._apply_controller_setting()
             except Exception:
-                pass
+                log.debug("_on_toggle: ignored error", exc_info=True)
             self._refresh_controller_status()
 
         ctrl_toggle.changed.connect(_on_toggle)
@@ -104,7 +104,7 @@ class ControllerPageMixin:
                 if hasattr(main_win, "_apply_controller_setting"):
                     main_win._apply_controller_setting()
             except Exception:
-                pass
+                log.debug("_on_bg_toggle: ignored error", exc_info=True)
 
         bg_toggle.changed.connect(_on_bg_toggle)
         self._make_setting_row(layout, "controller_background_input",
@@ -152,7 +152,7 @@ class ControllerPageMixin:
             if hasattr(main_win, "controller_name"):
                 name = main_win.controller_name()
         except Exception:
-            pass
+            log.debug("_refresh_controller_status: ignored error", exc_info=True)
         if name:
             self.controller_status_lbl.setText(f"● {name}")
             self.controller_status_lbl.setStyleSheet("color: #4ade80;")
@@ -332,7 +332,7 @@ class ControllerPageMixin:
             try:
                 page.ensureWidgetVisible(widget, 20, 60)
             except Exception:
-                pass
+                log.debug("_ctrl_scroll_into_view: ignored error", exc_info=True)
 
     def controller_has_targets(self) -> bool:
         return bool(self._nav_items)

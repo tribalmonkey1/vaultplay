@@ -30,22 +30,7 @@ actually stopped.
 Sessions under MIN_SESSION_MINUTES are discarded. 24h safety cap on every wait.
 """
 
-# ── AppImage path fix ─────────────────────────────────────────────────────────
-import sys as _sys, os as _os
-_appdir = _os.environ.get("APPDIR", "")
-if _appdir:
-    _bin = _os.path.join(_appdir, "usr", "bin")
-    if _bin not in _sys.path:
-        _sys.path.insert(0, _bin)
-_here = _os.path.dirname(_os.path.abspath(__file__))
-if _here not in _sys.path:
-    _sys.path.insert(0, _here)
-_parent = _os.path.dirname(_here)
-if _parent not in _sys.path:
-    _sys.path.insert(0, _parent)
-# ─────────────────────────────────────────────────────────────────────────────
-
-from utils import utcnow as _utcnow
+from utils import utcnow as _utcnow, wineserver_for
 import datetime
 import logging
 import os
@@ -231,7 +216,7 @@ class PlaytimeWatcher(QThread):
             try:
                 ws.terminate()      # only the `wineserver --wait` helper, not the game
             except Exception:
-                pass
+                log.debug("request_abort: ignored error", exc_info=True)
 
     def request_kill(self):
         """Force Quit: terminate the tracked process AND everything else in
@@ -255,7 +240,7 @@ class PlaytimeWatcher(QThread):
             else:
                 env = {**os.environ, "WINEPREFIX": self._wine_prefix}
                 try:
-                    subprocess.run(["wineserver", "-k"], env=env, timeout=10)
+                    subprocess.run([wineserver_for(self._wine_bin), "-k"], env=env, timeout=10)
                 except Exception as e:
                     log.debug("[PLAYTIME] wineserver -k failed: %s", e)
             self._proc.kill()
@@ -329,7 +314,7 @@ class PlaytimeWatcher(QThread):
                 log.warning("[PLAYTIME] wineserver --wait hit 24h safety cap — ending session")
                 return
             try:
-                ws = subprocess.Popen(["wineserver", "--wait"], env=env)
+                ws = subprocess.Popen([wineserver_for(self._wine_bin), "--wait"], env=env)
             except FileNotFoundError:
                 log.warning("[PLAYTIME] wineserver not found — falling back to proc.wait()")
                 self._wait_proc()
