@@ -29,6 +29,7 @@ _BASE = "background: transparent; border: none;"
 class UninstallDialog(QDialog):
     def __init__(self, title: str, install_path: str, wine_prefix: str,
                  has_shortcuts: bool = True, show_prefix: bool = True,
+                 files_block: str = None, prefix_block: str = None,
                  parent=None):
         super().__init__(parent)
         self.setWindowTitle("Uninstall Game")
@@ -67,18 +68,26 @@ class UninstallDialog(QDialog):
             "The game stays in your library as not installed.", checked=True)
 
         files_ok = bool(install_path) and Path(install_path).exists()
+        files_detail = install_path if files_ok else "No install folder found"
+        if files_ok and files_block:
+            files_detail += f"\nCan't delete: {files_block}"
         self.files_cb = self._option(
-            bl, "Delete game files",
-            install_path if files_ok else "No install folder found",
-            checked=False, enabled=files_ok, danger=True, mono_detail=True)
+            bl, "Delete game files", files_detail,
+            checked=False, enabled=files_ok and not files_block,
+            danger=True, mono_detail=True)
 
         if show_prefix:
             prefix_ok = bool(wine_prefix) and Path(wine_prefix).exists()
+            if not prefix_ok:
+                prefix_detail = "No Wine prefix found"
+            elif prefix_block:
+                prefix_detail = f"{wine_prefix}\nCan't delete: {prefix_block}"
+            else:
+                prefix_detail = wine_prefix
             self.prefix_cb = self._option(
-                bl, "Delete Wine prefix",
-                (wine_prefix + "\nOnly do this if no other game shares this prefix.")
-                if prefix_ok else "No Wine prefix found",
-                checked=False, enabled=prefix_ok, danger=True, mono_detail=True)
+                bl, "Delete Wine prefix", prefix_detail,
+                checked=False, enabled=prefix_ok and not prefix_block,
+                danger=True, mono_detail=True)
         else:
             # Emulated games have no Wine prefix: keep an inert, unchecked box
             # so the rest of the dialog logic is unchanged, but never show it.
@@ -112,6 +121,11 @@ class UninstallDialog(QDialog):
         for cb in (self.record_cb, self.files_cb, self.prefix_cb):
             cb.toggled.connect(self._sync)
         self._sync()
+        # Word-wrapped labels report their height only for a known width, so
+        # grow the dialog to the wrapped height at its real width (the
+        # resize(560, 10) above otherwise left descriptions clipped).
+        root.activate()
+        self.resize(560, max(self.height(), root.totalHeightForWidth(560)))
 
     def _option(self, layout, text, detail, checked, enabled=True,
                 danger=False, mono_detail=False):

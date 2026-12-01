@@ -646,13 +646,6 @@ def reorder_items(ordered_ids: list) -> bool:
 
 # ── Ignored matches ──────────────────────────────────────────────────────────
 
-def is_match_ignored(wishlist_id: str, folder_name: str) -> bool:
-    data = load()
-    return any(
-        e.get("wishlist_id") == wishlist_id and e.get("folder_name") == folder_name
-        for e in data.get("ignored_matches", [])
-    )
-
 
 def add_ignored_match(wishlist_id: str, folder_name: str) -> bool:
     """'Keep — don't ask again' — the wishlist item stays, but this
@@ -777,11 +770,6 @@ def _title_words(text: str) -> list:
 
 def _is_numeral(word: str) -> bool:
     return word.isdigit() or word in _ROMAN
-
-
-def _normalize_title_key(text: str) -> str:
-    """Kept for any other callers: words joined, no separators."""
-    return "".join(_title_words(text))
 
 
 def match_confidence(wishlist_title: str, scanned_title: str) -> Optional[str]:

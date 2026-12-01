@@ -604,7 +604,8 @@ class ApiWinePageMixin:
                 self.redist_stats_lbl.setStyleSheet(
                     "color: #4ade80;" if stats["missing"] == 0
                     else f"color: {COLORS['text_muted']};")
-        except Exception as e:
+        except Exception:
+            log.debug("redist stats failed", exc_info=True)
             self.redist_stats_lbl.setText("Error reading stats")
             self.redist_stats_lbl.setStyleSheet(
                 f"color: {COLORS['danger']};")

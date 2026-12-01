@@ -148,7 +148,6 @@ def register_manual_install(game_id: int, exe_path: str = "",
     )
 
 
-# ── installed-version helpers (on `installs`, distinct from metadata's ────────
 # ── current_version_* which represents "best version seen on the NAS") ────────
 
 def set_installed_version(game_id: int, dotted: Optional[str] = None,
@@ -200,19 +199,3 @@ def get_installed_version(game_id: int) -> dict:
         "plain":  row["installed_version_plain"],
         "date":   row["installed_version_date"],
     }
-
-
-def set_update_patch_mode(game_id: int, mode: str):
-    """
-    mode: 'incremental' (default — apply every pending update in version
-    order, safe when unsure) or 'cumulative' (apply only the single highest
-    pending update — an explicit opt-in optimization for games confirmed to
-    ship full-replacement patches).
-    """
-    if mode not in ("incremental", "cumulative"):
-        raise ValueError(f"Invalid update_patch_mode: {mode!r}")
-    with get_connection() as conn:
-        conn.execute(
-            "UPDATE games SET update_patch_mode=? WHERE id=?",
-            (mode, game_id)
-        )

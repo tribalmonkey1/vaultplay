@@ -12,12 +12,8 @@ log = logging.getLogger(__name__)
 # This guarantees the same absolute path in every thread and every module,
 # regardless of cwd, AppImage mount, or Python's idea of home directory.
 def _resolve_config_dir() -> Path:
-    env = os.environ.get("VAULTPLAY_CONFIG_DIR")
-    if env:
-        return Path(env)
-    p = Path.home() / ".config" / "vaultplay"
-    p.mkdir(parents=True, exist_ok=True)
-    return p
+    from utils import config_dir
+    return config_dir()
 
 def _resolve_db_path() -> Path:
     env = os.environ.get("VAULTPLAY_DB_PATH")

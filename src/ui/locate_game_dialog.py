@@ -444,7 +444,6 @@ class LocateGameDialog(QDialog):
         if not hasattr(self, "_counts"):
             self._load_counts()
         self._installed_versions = list(versions)
-        installed_values = {v for _, v in versions}
         cur = self.proton_combo.currentData() or ""
         if getattr(self, "_proton_user_set", False) and cur:
             select = cur            # never override an explicit user choice

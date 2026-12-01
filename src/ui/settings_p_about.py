@@ -13,6 +13,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont
 
 import db
+import desktop_integration
 import update_check
 from ui.style import COLORS, accent_button_style
 
@@ -29,25 +30,50 @@ class AboutPageMixin:
         version = self.APP_VERSION
 
         ver_box = QWidget()
+        ver_box.setObjectName("aboutVerBox")
+        ver_box.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         ver_box.setStyleSheet(
-            f"background: {COLORS['surface2']}; border: 1px solid {COLORS['border']};"
-            f" border-radius: 10px;")
+            f"#aboutVerBox {{ background: {COLORS['surface2']};"
+            f" border: 1px solid {COLORS['border']}; border-radius: 10px; }}")
         ver_l = QVBoxLayout(ver_box)
         ver_l.setContentsMargins(20, 16, 20, 16)
         ver_l.setSpacing(6)
 
         ver_title = QLabel(f"VaultPlay  v{version}")
         ver_title.setFont(QFont("Rajdhani", 18, QFont.Weight.Bold))
-        ver_title.setStyleSheet(f"color: {COLORS['accent']};")
+        ver_title.setStyleSheet(f"color: {COLORS['accent']}; background: transparent;")
         ver_l.addWidget(ver_title)
 
         status_lbl = QLabel("Pre-release — In active development")
         status_lbl.setFont(QFont("DM Mono", 10))
-        status_lbl.setStyleSheet(f"color: {COLORS['text_muted']};")
+        status_lbl.setStyleSheet(f"color: {COLORS['text_muted']}; background: transparent;")
         ver_l.addWidget(status_lbl)
 
         layout.addWidget(ver_box)
         layout.addSpacing(20)
+
+        # ── Desktop integration (AppImage only) ──────────────────────────────
+        if update_check.is_running_as_appimage():
+            layout.addWidget(SectionHeader("Desktop Integration"))
+            self._menu_row = SettingsRow(
+                "Application Menu",
+                "Adds VaultPlay to your launcher / app menu with its icon, "
+                "pointing at this AppImage. Updates keep the entry working; "
+                "if you move the AppImage, come back here to repair it.")
+            self.menu_add_btn = ActionButton("Add to Application Menu")
+            self.menu_add_btn.clicked.connect(self._on_menu_add_clicked)
+            self.menu_remove_btn = ActionButton("Remove", danger=True)
+            self.menu_remove_btn.clicked.connect(self._on_menu_remove_clicked)
+            self._menu_row.add_control(self.menu_add_btn)
+            self._menu_row.add_control(self.menu_remove_btn)
+            layout.addWidget(self._menu_row)
+
+            self.menu_status_lbl = QLabel("")
+            self.menu_status_lbl.setFont(QFont("DM Mono", 9))
+            self.menu_status_lbl.setWordWrap(True)
+            layout.addWidget(self.menu_status_lbl)
+            self._refresh_menu_integration()
+            layout.addSpacing(12)
 
         # ── AppImage Self-Update Check ───────────────────────────────────────
         layout.addWidget(SectionHeader("Updates"))
@@ -134,6 +160,43 @@ class AboutPageMixin:
 
         layout.addStretch()
         return scroll
+
+    # ── Desktop integration ──────────────────────────────────────────────────
+
+    def _refresh_menu_integration(self, message: str = "", ok: bool = True):
+        """Sync the Application Menu buttons + status line with what's on disk."""
+        st = desktop_integration.status()
+        path = desktop_integration.desktop_file_path()
+        if st == desktop_integration.INSTALLED:
+            self.menu_add_btn.hide()
+            self.menu_remove_btn.show()
+            text, color = f"✓ In your application menu ({path})", "#4ade80"
+        elif st == desktop_integration.STALE:
+            self.menu_add_btn.setText("Repair Menu Entry")
+            self.menu_add_btn.show()
+            self.menu_remove_btn.show()
+            target = desktop_integration.installed_exec_target() or "an unknown location"
+            text = (f"The existing menu entry launches {target}, not this AppImage. "
+                    "Repair it to point here.")
+            color = COLORS["accent"]
+        else:
+            self.menu_add_btn.setText("Add to Application Menu")
+            self.menu_add_btn.show()
+            self.menu_remove_btn.hide()
+            text, color = "Not in your application menu.", COLORS["text_muted"]
+        if message:   # result of a button press wins over the plain status
+            text, color = ((f"✓ {message}", "#4ade80") if ok
+                           else (f"✗ {message}", COLORS["danger"]))
+        self.menu_status_lbl.setText(text)
+        self.menu_status_lbl.setStyleSheet(f"color: {color};")
+
+    def _on_menu_add_clicked(self):
+        ok, msg = desktop_integration.install()
+        self._refresh_menu_integration(msg, ok)
+
+    def _on_menu_remove_clicked(self):
+        ok, msg = desktop_integration.uninstall()
+        self._refresh_menu_integration(msg, ok)
 
     def _start_changelog_fetch(self, force_refresh: bool = False):
         """
@@ -378,7 +441,7 @@ class AboutPageMixin:
             "Retry (resumes from where it stopped), or cancel and discard "
             "the partial download?")
         retry_btn  = msg.addButton("Retry", QMessageBox.ButtonRole.AcceptRole)
-        cancel_btn = msg.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        msg.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
         msg.setDefaultButton(retry_btn)
         msg.setStyleSheet(
             f"QMessageBox {{ background: {COLORS['surface']}; color: {COLORS['text']}; }}")

@@ -260,7 +260,6 @@ def adopt(game_id: int, plan: dict, progress_cb: Optional[Callable] = None) -> d
 
     version_path = protondb.get_version_path(proton_value) if proton_value else None
     wine_bin = installer._resolve_wine_bin(version_path) if version_path else "wine"
-    is_proton = Path(wine_bin).name == "proton"
 
     # ── Prefix ────────────────────────────────────────────────────────────
     prefix_root = normalize_prefix_root(plan.get("wine_prefix")) or default_prefix_path(game)

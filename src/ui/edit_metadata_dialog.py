@@ -67,6 +67,8 @@ if _parent not in _sys.path:
 # ─────────────────────────────────────────────────────────────────────────────
 
 from ui.widgets import SectionBox, scope_transparent
+from ui.art_field import (ArtFieldBase, ThumbLoader as _ThumbLoader,
+                          field_row as _field_row, is_local_file)
 import json
 import logging
 import shutil
@@ -81,9 +83,7 @@ from PyQt6.QtWidgets import (
     QButtonGroup, QRadioButton, QListWidget, QListWidgetItem,
     QAbstractItemView, QInputDialog
 )
-from PyQt6.QtCore import (
-    Qt, pyqtSignal, QThread, QSize, QRunnable, QThreadPool, pyqtSlot, QObject
-)
+from PyQt6.QtCore import Qt, pyqtSignal, QThread, QSize, QThreadPool
 from PyQt6.QtGui import QFont, QPixmap, QIcon
 
 import db
@@ -96,17 +96,7 @@ log = logging.getLogger(__name__)
 _LABEL_BASE = "background: transparent; border: none;"
 
 
-def _looks_local(path_or_url: str) -> bool:
-    """True if this string is an existing local absolute file path rather
-    than a remote URL — used throughout to decide sync-local-load vs.
-    async-network-load, and to default an art field's mode toggle."""
-    if not path_or_url:
-        return False
-    try:
-        p = Path(path_or_url)
-        return p.is_absolute() and p.is_file()
-    except OSError:
-        return False
+_looks_local = is_local_file
 
 
 def _copy_into_cache(src_path: str, prefix: str) -> str:
@@ -121,211 +111,17 @@ def _copy_into_cache(src_path: str, prefix: str) -> str:
     return str(dest)
 
 
-# ── Shared async thumbnail loader ─────────────────────────────────────────────
-
-class _ThumbSignals(QObject):
-    loaded = pyqtSignal(str)   # local_path
-
-
-class _ThumbLoader(QRunnable):
-    """Background download+cache of a remote thumbnail URL, mirroring the
-    ImageLoader pattern already used in library_view.py/game_detail.py."""
-
-    def __init__(self, url: str):
-        super().__init__()
-        self.url = url
-        self.signals = _ThumbSignals()
-
-    @pyqtSlot()
-    def run(self):
-        try:
-            path = meta_mod.download_art(self.url)
-            if path:
-                self.signals.loaded.emit(path)
-        except Exception as e:
-            log.debug("_ThumbLoader failed for %s: %s", self.url, e)
-
-
-# ── Section box (mirrors cogwheel_menu.py / install_dialog.py's SectionBox) ──
-
-
-def _field_row(label: str, widget: QWidget) -> QWidget:
-    """Labeled row: fixed-width muted label + the field, used for every
-    plain text field in the Basic Info section."""
-    row = QWidget()
-    scope_transparent(row)
-    l = QHBoxLayout(row)
-    l.setContentsMargins(0, 0, 0, 0)
-    l.setSpacing(10)
-    lbl = QLabel(label)
-    lbl.setFont(QFont("DM Sans", 10))
-    lbl.setFixedWidth(100)
-    lbl.setStyleSheet(f"color: {COLORS['text_muted']}; {_LABEL_BASE}")
-    l.addWidget(lbl)
-    l.addWidget(widget, 1)
-    return row
-
-
 # ── Art field (Cover / Hero / Logo) ───────────────────────────────────────────
 
-class _ArtField(QWidget):
-    """One art slot: thumbnail preview + URL/Upload mode toggle + a
-    disabled 'Browse SteamGridDB…' placeholder for the not-yet-built
-    Manual Cover Art Picker feature."""
+class _ArtField(ArtFieldBase):
+    """Cover / Hero / Logo slot. An upload is copied into the local
+    VaultPlay cache folder and stored as that absolute path."""
 
     def __init__(self, kind: str, label: str, initial_url: str,
                  context_provider=None, sgdb_key: str = "", parent=None):
-        super().__init__(parent)
-        self._kind = kind
-        self._initial_url = initial_url or ""
-        self._new_upload_path: Optional[str] = None
-        # Zero-arg callable returning {"sgdb_id", "steam_app_id", "title"} —
-        # read lazily at browse-time (not captured once at construction) so
-        # the picker sees whatever the Steam App ID / Title fields currently
-        # hold, including edits the user hasn't saved yet.
-        self._context_provider = context_provider
-        self._sgdb_key = sgdb_key
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 6, 0, 6)
-        outer.setSpacing(6)
-
-        header = QLabel(label.upper())
-        header.setFont(QFont("DM Mono", 8))
-        header.setStyleSheet(
-            f"color: {COLORS['text_muted']}; letter-spacing: 1.5px; {_LABEL_BASE}")
-        outer.addWidget(header)
-
-        row = QHBoxLayout()
-        row.setSpacing(10)
-
-        self.thumb = QLabel()
-        self.thumb.setFixedSize(120, 68)
-        self.thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.thumb.setStyleSheet(
-            f"background: {COLORS['surface3']}; border: 1px solid {COLORS['border']};"
-            " border-radius: 6px;")
-        row.addWidget(self.thumb)
-
-        controls = QVBoxLayout()
-        controls.setSpacing(4)
-
-        mode_row = QHBoxLayout()
-        mode_row.setContentsMargins(0, 0, 0, 0)
-        mode_row.setSpacing(12)
-        self._group = QButtonGroup(self)
-        self.url_radio = QRadioButton("URL")
-        self.upload_radio = QRadioButton("Upload")
-        self._group.addButton(self.url_radio, 0)
-        self._group.addButton(self.upload_radio, 1)
-        self.url_radio.toggled.connect(self._on_mode_toggled)
-        mode_row.addWidget(self.url_radio)
-        mode_row.addWidget(self.upload_radio)
-        mode_row.addStretch()
-        controls.addLayout(mode_row)
-
-        self.url_edit = QLineEdit()
-        self.url_edit.setFont(QFont("DM Mono", 9))
-        self.url_edit.setPlaceholderText("https://…")
-        self.url_edit.setStyleSheet(f"color: {COLORS['accent2']};")
-        self.url_edit.editingFinished.connect(self._on_url_edited)
-        controls.addWidget(self.url_edit)
-
-        upload_row = QHBoxLayout()
-        upload_row.setContentsMargins(0, 0, 0, 0)
-        upload_row.setSpacing(8)
-        self.upload_btn = QPushButton("Browse…")
-        self.upload_btn.clicked.connect(self._on_browse)
-        upload_row.addWidget(self.upload_btn)
-        self.upload_status = QLabel("")
-        self.upload_status.setFont(QFont("DM Sans", 9))
-        self.upload_status.setStyleSheet(f"color: {COLORS['text_muted']}; {_LABEL_BASE}")
-        upload_row.addWidget(self.upload_status, 1)
-        controls.addLayout(upload_row)
-
-        self.sgdb_btn = QPushButton("Browse SteamGridDB…")
-        self.sgdb_btn.clicked.connect(self._on_browse_sgdb)
-        controls.addWidget(self.sgdb_btn)
-
-        row.addLayout(controls, 1)
-        outer.addLayout(row)
-
-        # ── Initial state ────────────────────────────────────────────────────
-        if _looks_local(self._initial_url):
-            self.upload_radio.setChecked(True)
-            self.upload_status.setText(Path(self._initial_url).name)
-        else:
-            self.url_radio.setChecked(True)
-            self.url_edit.setText(self._initial_url)
-        self._on_mode_toggled()
-
-        if self._initial_url:
-            self._load_thumb(self._initial_url)
-
-    def _on_mode_toggled(self):
-        is_url = self.url_radio.isChecked()
-        self.url_edit.setVisible(is_url)
-        self.upload_btn.setVisible(not is_url)
-        self.upload_status.setVisible(not is_url)
-
-    def _on_url_edited(self):
-        text = self.url_edit.text().strip()
-        if text:
-            self._load_thumb(text)
-
-    def _on_browse(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, f"Select {self._kind.title()} Image", str(Path.home()),
-            "Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp)")
-        if not path:
-            return
-        self._new_upload_path = path
-        self.upload_status.setText(Path(path).name)
-        self._load_thumb(path)
-
-    def _on_browse_sgdb(self):
-        if not self._sgdb_key:
-            QMessageBox.information(
-                self, "SteamGridDB",
-                "No SteamGridDB API key configured.\n"
-                "Add one in Settings → API Keys, then try again.")
-            return
-        from ui.cover_art_picker_dialog import CoverArtPickerDialog
-        dlg = CoverArtPickerDialog(
-            kind=self._kind,
-            context_provider=self._context_provider or (lambda: {}),
-            sgdb_key=self._sgdb_key,
-            parent=self,
-        )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            url = dlg.selected_url()
-            if url:
-                self.url_radio.setChecked(True)
-                self.url_edit.setText(url)
-                self._load_thumb(url)
-
-    def _load_thumb(self, path_or_url: str):
-        if _looks_local(path_or_url):
-            pix = QPixmap(path_or_url)
-            if not pix.isNull():
-                self._set_thumb_pixmap(pix)
-            return
-        loader = _ThumbLoader(path_or_url)
-        loader.signals.loaded.connect(self._on_thumb_loaded)
-        QThreadPool.globalInstance().start(loader)
-
-    def _on_thumb_loaded(self, local_path: str):
-        pix = QPixmap(local_path)
-        if not pix.isNull():
-            self._set_thumb_pixmap(pix)
-
-    def _set_thumb_pixmap(self, pix: QPixmap):
-        scaled = pix.scaled(120, 68,
-                            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                            Qt.TransformationMode.SmoothTransformation)
-        x = max(0, (scaled.width() - 120) // 2)
-        y = max(0, (scaled.height() - 68) // 2)
-        self.thumb.setPixmap(scaled.copy(x, y, 120, 68))
+        super().__init__(kind, initial_url, context_provider=context_provider,
+                         sgdb_key=sgdb_key, header=label, margins=(0, 6, 0, 6),
+                         parent=parent)
 
     def resolve_value(self) -> Optional[str]:
         """
@@ -340,7 +136,7 @@ class _ArtField(QWidget):
             return text or None
         if self._new_upload_path:
             return _copy_into_cache(self._new_upload_path, f"manual_{self._kind}")
-        return self._initial_url or None
+        return self._initial_value or None
 
 
 # ── Screenshots section ────────────────────────────────────────────────────────

@@ -112,11 +112,6 @@ def get_game_platform(game_id: int) -> str:
     return p if platforms.is_valid_platform(p) else platforms.PC
 
 
-def is_game_pc(game_id: int) -> bool:
-    """The one check later steps use to decide PC flow vs. emulation flow."""
-    return platforms.is_pc(get_game_platform(game_id))
-
-
 def count_blacklisted_games(folder_name: Optional[str] = None) -> dict:
     """
     Count games in blacklisted categories (or in one specific blacklisted

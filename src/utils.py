@@ -5,6 +5,18 @@ Each of these used to be copy-pasted into several files; keep ONE copy here.
 """
 import datetime
 import os
+from pathlib import Path
+
+
+def config_dir() -> Path:
+    """VaultPlay's config folder: $VAULTPLAY_CONFIG_DIR (set by main.py) or
+    ~/.config/vaultplay, created if missing."""
+    env = os.environ.get("VAULTPLAY_CONFIG_DIR")
+    if env:
+        return Path(env)
+    p = Path.home() / ".config" / "vaultplay"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
 
 
 def safe_get(row, key, default=None):

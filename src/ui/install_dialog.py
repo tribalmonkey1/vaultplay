@@ -136,13 +136,6 @@ class ToggleGroup(QWidget):
     def value(self):
         return self._selected
 
-    def set_value(self, val):
-        self._selected = val
-        self._update_styles()
-
-
-# ── Section box ───────────────────────────────────────────────────────────────
-
 
 # ── GE-Proton download worker ─────────────────────────────────────────────────
 
@@ -186,19 +179,6 @@ class InstallWorker(QThread):
 
 def _is_ge_proton_key(canonical_key: str) -> bool:
     return bool(canonical_key) and "ge-proton" in canonical_key.lower()
-
-
-def _is_official_proton_key(canonical_key: str) -> bool:
-    if not canonical_key:
-        return False
-    k = canonical_key.lower()
-    return (
-        "ge" not in k and (
-            k == "experimental"
-            or bool(__import__("re").match(r"\d+\.\d+", k))
-            or bool(__import__("re").match(r"\d+$", k))
-        )
-    )
 
 
 def _canonical_to_value_key(canonical: str) -> str:
@@ -562,7 +542,6 @@ class InstallDialog(QDialog):
         self.proton_combo.clear()
 
         self._installed_versions = protondb_mod.get_versions_for_ui()
-        installed_values = {v for _, v in self._installed_versions}
 
         # Load stored version counts from DB
         try:
@@ -721,7 +700,6 @@ class InstallDialog(QDialog):
             self._selected_canonical = value
 
         count = self._version_counts.get(self._selected_canonical, 0)
-        total = self.game.get("protondb_reports", 0) or 0
         sample = getattr(self, "_sample_size", 0)
 
         if not self._selected_is_installed:
@@ -938,7 +916,6 @@ class InstallDialog(QDialog):
         """Rescan installed versions and update UI after Steam download."""
         protondb_mod.invalidate_installed_cache()
         self._installed_versions = protondb_mod.get_versions_for_ui()
-        installed_values = {v for _, v in self._installed_versions}
 
         # Check if the previously-selected canonical is now installed
         matched = protondb_mod.match_to_installed(

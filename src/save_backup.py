@@ -53,7 +53,6 @@ if _parent not in _sys.path:
 from utils import utcnow as _utcnow
 import json
 import logging
-import os
 import re
 import shutil
 from pathlib import Path
@@ -71,13 +70,7 @@ log = logging.getLogger(__name__)
 # can then simply be re-shown next session using the same persisted
 # snapshot, rather than losing the baseline entirely.
 
-def _config_dir() -> Path:
-    env = os.environ.get("VAULTPLAY_CONFIG_DIR")
-    if env:
-        return Path(env)
-    p = Path.home() / ".config" / "vaultplay"
-    p.mkdir(parents=True, exist_ok=True)
-    return p
+from utils import config_dir as _config_dir
 
 
 def _pending_saves_dir() -> Path:
@@ -925,17 +918,6 @@ def move_and_link(source_folder: Path, save_root: Path, game_folder_name: str,
     except Exception as e:
         log.warning("[SAVE BACKUP] Could not write restore manifest: %s", e)
     return canonical
-
-
-def symlink_points_to(source_path: Path, canonical_path: Path) -> bool:
-    """
-    True if source_path is a symlink resolving to canonical_path.
-    """
-    try:
-        return (Path(source_path).is_symlink()
-                and Path(source_path).resolve() == Path(canonical_path).resolve())
-    except OSError:
-        return False
 
 
 def diagnose_source_path(save_source_path: Optional[str],

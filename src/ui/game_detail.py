@@ -372,9 +372,6 @@ class _GalleryPreview(QWidget):
         self._scaled_key = None
         self._ring = False   # Controller Support focus ring
 
-    def set_ring(self, on: bool):
-        self._ring = on
-        self.update()
 
     def set_content(self, pix, is_video: bool):
         self._pix = pix
@@ -2970,8 +2967,14 @@ class GameDetailView(QWidget):
 
         from PyQt6.QtWidgets import QDialog
         from ui.uninstall_dialog import UninstallDialog
-        dlg = UninstallDialog(title, install_path, wine_prefix, parent=self,
-                              show_prefix=not console_games.is_console_game(game))
+        import uninstall_guard
+        dlg = UninstallDialog(
+            title, install_path, wine_prefix, parent=self,
+            show_prefix=not console_games.is_console_game(game),
+            files_block=uninstall_guard.block_reason(install_path, self._game_id)
+            if install_path else None,
+            prefix_block=uninstall_guard.block_reason(wine_prefix, self._game_id)
+            if wine_prefix else None)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
@@ -2994,7 +2997,10 @@ class GameDetailView(QWidget):
                 errors.append(f"Could not remove the install record:\n{e}")
 
         if dlg.delete_files() and install_path and Path(install_path).exists():
+            why = uninstall_guard.block_reason(install_path, self._game_id)
             try:
+                if why:
+                    raise OSError(why)
                 if Path(install_path).is_file():
                     Path(install_path).unlink()   # a single-file console game
                 else:
@@ -3004,7 +3010,10 @@ class GameDetailView(QWidget):
                 errors.append(f"Could not delete game files:\n{e}")
 
         if dlg.delete_prefix() and wine_prefix and Path(wine_prefix).exists():
+            why = uninstall_guard.block_reason(wine_prefix, self._game_id)
             try:
+                if why:
+                    raise OSError(why)
                 shutil.rmtree(wine_prefix)
                 log.info("Deleted Wine prefix: %s", wine_prefix)
             except Exception as e:

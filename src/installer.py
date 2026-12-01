@@ -1095,45 +1095,6 @@ X-VaultPlay=true
     return str(desktop)
 
 
-def create_script_launcher(title: str, exe_path: str,
-                            prefix_path: Path, icon_path: str = "") -> tuple[str, str]:
-    """
-    Create a shell script wrapper AND a .desktop that points to it.
-    Returns (script_path, desktop_path).
-    """
-    scripts_dir = Path.home() / ".local" / "share" / "vaultplay" / "launchers"
-    scripts_dir.mkdir(parents=True, exist_ok=True)
-    APPS_DIR.mkdir(parents=True, exist_ok=True)
-
-    slug   = _safe_name(title)
-    script = scripts_dir / f"{slug}.sh"
-    desktop = APPS_DIR / f"vaultplay_{slug}.desktop"
-
-    script_content = f"""#!/bin/bash
-# VaultPlay launcher for {title}
-export WINEPREFIX={shlex.quote(str(prefix_path))}
-# Add any additional environment variables below:
-# export WINEDLLOVERRIDES="..."
-
-exec wine {shlex.quote(str(exe_path))} "$@"
-"""
-    script.write_text(script_content)
-    script.chmod(0o755)
-
-    desktop_content = f"""[Desktop Entry]
-Name={title}
-Exec="{script}"
-Type=Application
-Categories=Game;
-"""
-    if icon_path and Path(icon_path).exists():
-        desktop_content += f"Icon={icon_path}\n"
-    desktop.write_text(desktop_content)
-
-    log.info("Created script launcher: %s + %s", script, desktop)
-    return str(script), str(desktop)
-
-
 def _build_launch_cmd(prefix_path, wine_bin: str, exe_path: str,
                       is_proton: bool, steam_root: str = "") -> str:
     """The shell command that starts a Windows game. Every path goes through
@@ -1541,8 +1502,6 @@ def apply_detected_exe(game_id: int, exe_path: str) -> dict:
     version = (game["proton_version"] or "") or db.get_setting("default_proton_version", "")
     return regenerate_launch(game_id, version, ignore_shortcuts=True)
 
-
-# ── Main install pipeline ─────────────────────────────────────────────────────
 
 # ── Update & DLC Install Support — addon application ────────────────────────
 

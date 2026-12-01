@@ -44,21 +44,19 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
-from ui.widgets import SectionBox, scope_transparent
+from ui.widgets import SectionBox
+from ui.art_field import ArtFieldBase, field_row as _field_row
 import logging
-from pathlib import Path
 from typing import Optional
 
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit,
-    QTextEdit, QWidget, QFrame, QScrollArea, QFileDialog, QMessageBox,
-    QButtonGroup, QRadioButton
+    QTextEdit, QWidget, QFrame, QScrollArea,
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QThreadPool, QRunnable, pyqtSlot, QObject
-from PyQt6.QtGui import QFont, QPixmap
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QFont
 
 import db
-import metadata as meta_mod
 import wishlist_store
 from ui.style import COLORS, accent_button_style
 
@@ -67,226 +65,35 @@ log = logging.getLogger(__name__)
 _LABEL_BASE = "background: transparent; border: none;"
 
 
-# ── Section box (mirrors edit_metadata_dialog.py's SectionBox) ───────────────
-
-
-def _field_row(label: str, widget: QWidget) -> QWidget:
-    row = QWidget()
-    scope_transparent(row)
-    l = QHBoxLayout(row)
-    l.setContentsMargins(0, 0, 0, 0)
-    l.setSpacing(10)
-    lbl = QLabel(label)
-    lbl.setFont(QFont("DM Sans", 10))
-    lbl.setFixedWidth(100)
-    lbl.setStyleSheet(f"color: {COLORS['text_muted']}; {_LABEL_BASE}")
-    l.addWidget(lbl)
-    l.addWidget(widget, 1)
-    return row
-
-
-# ── Async thumbnail loader (URL only — local wishlist_art/ paths resolve
-# synchronously off local/mounted disk, no thread needed) ────────────────────
-
-class _ThumbSignals(QObject):
-    loaded = pyqtSignal(str)   # local_path
-
-
-class _ThumbLoader(QRunnable):
-    def __init__(self, url: str):
-        super().__init__()
-        self.url = url
-        self.signals = _ThumbSignals()
-
-    @pyqtSlot()
-    def run(self):
-        try:
-            path = meta_mod.download_art(self.url)
-            if path:
-                self.signals.loaded.emit(path)
-        except Exception as e:
-            log.debug("_ThumbLoader failed for %s: %s", self.url, e)
-
-
 # ── Cover art field ────────────────────────────────────────────────────────
 
-class _WishlistArtField(QWidget):
+class _WishlistArtField(ArtFieldBase):
     """
-    Dual URL/Upload cover art picker, mirroring edit_metadata_dialog.py's
-    _ArtField — but an "Upload" pick is copied into the SHARED
-    <wishlist_path>/wishlist_art/ folder (see wishlist_store.py) instead
-    of the local cache, and resolve_value() returns a path relative to
-    wishlist_path for uploads rather than an absolute one.
+    Cover art picker like Edit Metadata's _ArtField, but an "Upload" pick is
+    copied into the SHARED <wishlist_path>/wishlist_art/ folder (see
+    wishlist_store.py) instead of the local cache, and resolve_value()
+    returns a path relative to wishlist_path for uploads.
 
     initial_cover_url is whatever's stored in the item's cover_url field
     already — either a URL or a "wishlist_art/<uuid>.ext" relative path.
+    Wishlist entries carry no sgdb_id/steam_app_id, so SteamGridDB is
+    searched by the current title only.
     """
 
     def __init__(self, initial_cover_url: str, title_provider,
                  sgdb_key: str, parent=None):
-        super().__init__(parent)
-        self._initial_cover_url = initial_cover_url or ""
-        self._new_upload_path: Optional[str] = None   # local src path picked this session
-        self._title_provider = title_provider          # zero-arg -> current title text
-        self._sgdb_key = sgdb_key
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(6)
-
-        row = QHBoxLayout()
-        row.setSpacing(10)
-
-        self.thumb = QLabel()
-        self.thumb.setFixedSize(120, 68)
-        self.thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.thumb.setStyleSheet(
-            f"background: {COLORS['surface3']}; border: 1px solid {COLORS['border']};"
-            " border-radius: 6px;")
-        row.addWidget(self.thumb)
-
-        controls = QVBoxLayout()
-        controls.setSpacing(4)
-
-        mode_row = QHBoxLayout()
-        mode_row.setContentsMargins(0, 0, 0, 0)
-        mode_row.setSpacing(12)
-        self._group = QButtonGroup(self)
-        self.url_radio = QRadioButton("URL")
-        self.upload_radio = QRadioButton("Upload")
-        self._group.addButton(self.url_radio, 0)
-        self._group.addButton(self.upload_radio, 1)
-        self.url_radio.toggled.connect(self._on_mode_toggled)
-        mode_row.addWidget(self.url_radio)
-        mode_row.addWidget(self.upload_radio)
-        mode_row.addStretch()
-        controls.addLayout(mode_row)
-
-        self.url_edit = QLineEdit()
-        self.url_edit.setFont(QFont("DM Mono", 9))
-        self.url_edit.setPlaceholderText("https://…")
-        self.url_edit.setStyleSheet(f"color: {COLORS['accent2']};")
-        self.url_edit.editingFinished.connect(self._on_url_edited)
-        controls.addWidget(self.url_edit)
-
-        upload_row = QHBoxLayout()
-        upload_row.setContentsMargins(0, 0, 0, 0)
-        upload_row.setSpacing(8)
-        self.upload_btn = QPushButton("Browse…")
-        self.upload_btn.clicked.connect(self._on_browse)
-        upload_row.addWidget(self.upload_btn)
-        self.upload_status = QLabel("")
-        self.upload_status.setFont(QFont("DM Sans", 9))
-        self.upload_status.setStyleSheet(f"color: {COLORS['text_muted']}; {_LABEL_BASE}")
-        upload_row.addWidget(self.upload_status, 1)
-        controls.addLayout(upload_row)
-
-        self.sgdb_btn = QPushButton("Browse SteamGridDB…")
-        self.sgdb_btn.clicked.connect(self._on_browse_sgdb)
-        controls.addWidget(self.sgdb_btn)
-
-        row.addLayout(controls, 1)
-        outer.addLayout(row)
-
-        # ── Initial state ────────────────────────────────────────────────────
-        if wishlist_store.is_local_art_path(self._initial_cover_url):
-            self.upload_radio.setChecked(True)
-            self.upload_status.setText(Path(self._initial_cover_url).name)
-        else:
-            self.url_radio.setChecked(True)
-            self.url_edit.setText(self._initial_cover_url)
-        self._on_mode_toggled()
-
-        if self._initial_cover_url:
-            self._load_thumb(self._initial_cover_url)
-
-    def _on_mode_toggled(self):
-        is_url = self.url_radio.isChecked()
-        self.url_edit.setVisible(is_url)
-        self.upload_btn.setVisible(not is_url)
-        self.upload_status.setVisible(not is_url)
-
-    def _on_url_edited(self):
-        text = self.url_edit.text().strip()
-        if text:
-            self._load_thumb(text)
-
-    def _on_browse(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Select Cover Image", str(Path.home()),
-            "Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp)")
-        if not path:
-            return
-        self._new_upload_path = path
-        self.upload_status.setText(Path(path).name)
-        # A freshly-picked local file is still a normal absolute path on
-        # THIS machine until Save actually copies it into wishlist_art/ —
-        # safe to preview directly from there.
-        pix = QPixmap(path)
-        if not pix.isNull():
-            self._set_thumb_pixmap(pix)
-
-    def _on_browse_sgdb(self):
-        if not self._sgdb_key:
-            QMessageBox.information(
-                self, "SteamGridDB",
-                "No SteamGridDB API key configured.\n"
-                "Add one in Settings → API Keys, then try again.")
-            return
-        from ui.cover_art_picker_dialog import CoverArtPickerDialog
-        # Wishlist entries carry no sgdb_id/steam_app_id — search-name-only
-        # mode, same fallback path Edit Metadata's picker already supports.
-        dlg = CoverArtPickerDialog(
-            kind="cover",
+        super().__init__(
+            "cover", initial_cover_url,
             context_provider=lambda: {
                 "sgdb_id": None, "steam_app_id": None,
-                "title": (self._title_provider() or "").strip(),
+                "title": (title_provider() or "").strip(),
             },
-            sgdb_key=self._sgdb_key,
-            parent=self,
-        )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            url = dlg.selected_url()
-            if url:
-                self.url_radio.setChecked(True)
-                self.url_edit.setText(url)
-                self._load_thumb(url)
+            sgdb_key=sgdb_key, parent=parent)
 
-    def _load_thumb(self, cover_value: str):
-        """cover_value may be a URL, a wishlist_art/... relative path, or
-        a plain local absolute path (fresh upload not yet saved)."""
-        if wishlist_store.is_local_art_path(cover_value):
-            resolved = wishlist_store.resolve_cover_path(cover_value)
-            if resolved:
-                pix = QPixmap(resolved)
-                if not pix.isNull():
-                    self._set_thumb_pixmap(pix)
-            return
-        try:
-            p = Path(cover_value)
-            if p.is_absolute() and p.is_file():
-                pix = QPixmap(str(p))
-                if not pix.isNull():
-                    self._set_thumb_pixmap(pix)
-                return
-        except OSError:
-            pass
-        loader = _ThumbLoader(cover_value)
-        loader.signals.loaded.connect(self._on_thumb_loaded)
-        QThreadPool.globalInstance().start(loader)
-
-    def _on_thumb_loaded(self, local_path: str):
-        pix = QPixmap(local_path)
-        if not pix.isNull():
-            self._set_thumb_pixmap(pix)
-
-    def _set_thumb_pixmap(self, pix: QPixmap):
-        scaled = pix.scaled(120, 68,
-                            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                            Qt.TransformationMode.SmoothTransformation)
-        x = max(0, (scaled.width() - 120) // 2)
-        y = max(0, (scaled.height() - 68) // 2)
-        self.thumb.setPixmap(scaled.copy(x, y, 120, 68))
+    def _resolve_local(self, value: str) -> Optional[str]:
+        if wishlist_store.is_local_art_path(value):
+            return wishlist_store.resolve_cover_path(value) or ""
+        return None
 
     def resolve_value(self) -> tuple[str, Optional[str]]:
         """
@@ -309,7 +116,7 @@ class _WishlistArtField(QWidget):
                            "check that the Wishlist location in Settings → Paths "
                            "is reachable.")
             return rel, None
-        return self._initial_cover_url or "", None
+        return self._initial_value or "", None
 
 
 # ── Main dialog ───────────────────────────────────────────────────────────────

@@ -66,11 +66,6 @@ _MISSING = object()
 stats = {"requests": 0, "cache_hits": 0, "rate_limited": 0, "errors": 0}
 
 
-def clear_cache():
-    with _cache_lock:
-        _cache.clear()
-
-
 def get_app_details(steam_app_id: int) -> Optional[dict]:
     """
     Steam appdetails 'data' dict for an app id, or None (no such app / not

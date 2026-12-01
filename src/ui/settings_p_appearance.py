@@ -44,7 +44,6 @@ class AppearancePageMixin:
         for color in ["#e8c76a", "#5b8dee", "#e85b8d", "#5be89c", "#e8795b", "#b55be8"]:
             swatch = QPushButton()
             swatch.setFixedSize(24, 24)
-            selected_style = "border: 2px solid white; transform: scale(1.1);" if color == current_accent else ""
             swatch.setStyleSheet(f"""
                 QPushButton {{
                     background: {color};

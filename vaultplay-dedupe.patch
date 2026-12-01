@@ -1,0 +1,1437 @@
+diff --git a/src/ui/art_field.py b/src/ui/art_field.py
+new file mode 100644
+index 0000000..d59d67e
+--- /dev/null
++++ b/src/ui/art_field.py
+@@ -0,0 +1,274 @@
++"""
++ui/art_field.py — pieces shared by the art-picking dialogs.
++
++  * ThumbLoader   — background download+cache of a remote image via
++                    metadata.download_art() (used by Edit Metadata, the
++                    Wishlist dialog, and the cover-art / trailer pickers).
++  * field_row()   — fixed-width muted label + field, for form rows.
++  * ArtFieldBase  — thumbnail + URL/Upload toggle + "Browse SteamGridDB…".
++                    Edit Metadata's _ArtField and the Wishlist dialog's
++                    _WishlistArtField subclass it and only supply where an
++                    upload is stored (resolve_value) and how a stored local
++                    value maps to a file on disk (_resolve_local).
++
++Each of these used to be copied into every dialog that needed it.
++"""
++import logging
++from pathlib import Path
++from typing import Optional
++
++from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, pyqtSignal, pyqtSlot
++from PyQt6.QtGui import QFont, QPixmap
++from PyQt6.QtWidgets import (
++    QButtonGroup, QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
++    QMessageBox, QPushButton, QRadioButton, QVBoxLayout, QWidget,
++)
++
++import metadata as meta_mod
++from ui.style import COLORS
++from ui.widgets import scope_transparent
++
++log = logging.getLogger(__name__)
++
++LABEL_BASE = "background: transparent; border: none;"
++IMAGE_FILTER = "Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp)"
++THUMB_W, THUMB_H = 120, 68
++
++
++# ── Async thumbnail loader ───────────────────────────────────────────────────
++
++class ThumbSignals(QObject):
++    loaded = pyqtSignal(str)            # local_path
++    loaded_for = pyqtSignal(str, str)   # url, local_path
++
++
++class ThumbLoader(QRunnable):
++    """Download (or fetch from cache) one remote image off the UI thread.
++    Connect to signals.loaded(local_path), or signals.loaded_for(url,
++    local_path) when one receiver handles several images."""
++
++    def __init__(self, url: str):
++        super().__init__()
++        self.url = url
++        self.signals = ThumbSignals()
++        self.setAutoDelete(True)
++
++    @pyqtSlot()
++    def run(self):
++        try:
++            path = meta_mod.download_art(self.url)
++            if path:
++                self.signals.loaded.emit(path)
++                self.signals.loaded_for.emit(self.url, path)
++        except Exception as e:
++            log.debug("ThumbLoader failed for %s: %s", self.url, e)
++
++
++def crop_to(pix: QPixmap, w: int, h: int) -> QPixmap:
++    """Scale to cover w×h, then centre-crop to exactly w×h."""
++    scaled = pix.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
++                        Qt.TransformationMode.SmoothTransformation)
++    x = max(0, (scaled.width() - w) // 2)
++    y = max(0, (scaled.height() - h) // 2)
++    return scaled.copy(x, y, w, h)
++
++
++def is_local_file(path_or_url: str) -> bool:
++    """True if this is an existing absolute file path rather than a URL."""
++    if not path_or_url:
++        return False
++    try:
++        p = Path(path_or_url)
++        return p.is_absolute() and p.is_file()
++    except OSError:
++        return False
++
++
++# ── Form row ─────────────────────────────────────────────────────────────────
++
++def field_row(label: str, widget: QWidget) -> QWidget:
++    """Labeled row: fixed-width muted label + the field."""
++    row = QWidget()
++    scope_transparent(row)
++    lay = QHBoxLayout(row)
++    lay.setContentsMargins(0, 0, 0, 0)
++    lay.setSpacing(10)
++    lbl = QLabel(label)
++    lbl.setFont(QFont("DM Sans", 10))
++    lbl.setFixedWidth(100)
++    lbl.setStyleSheet(f"color: {COLORS['text_muted']}; {LABEL_BASE}")
++    lay.addWidget(lbl)
++    lay.addWidget(widget, 1)
++    return row
++
++
++# ── Art field ────────────────────────────────────────────────────────────────
++
++class ArtFieldBase(QWidget):
++    """
++    One art slot: thumbnail preview + URL/Upload mode toggle + a
++    "Browse SteamGridDB…" button that opens CoverArtPickerDialog.
++
++    Subclasses implement:
++      _resolve_local(value) -> str | None
++          A stored/initial value that refers to a local file: return its
++          absolute path ('' if it should be local but can't be found right
++          now). Return None for a remote URL (loaded in the background).
++      resolve_value()
++          What to store on Save.
++    """
++
++    def __init__(self, kind: str, initial_value: str, context_provider=None,
++                 sgdb_key: str = "", header: str = "", margins=(0, 0, 0, 0),
++                 parent=None):
++        super().__init__(parent)
++        self._kind = kind
++        self._initial_value = initial_value or ""
++        self._new_upload_path: Optional[str] = None
++        # Zero-arg callable -> {"sgdb_id", "steam_app_id", "title"}, read at
++        # browse time so the picker sees unsaved edits to those fields.
++        self._context_provider = context_provider or (lambda: {})
++        self._sgdb_key = sgdb_key
++
++        outer = QVBoxLayout(self)
++        outer.setContentsMargins(*margins)
++        outer.setSpacing(6)
++
++        if header:
++            hdr = QLabel(header.upper())
++            hdr.setFont(QFont("DM Mono", 8))
++            hdr.setStyleSheet(
++                f"color: {COLORS['text_muted']}; letter-spacing: 1.5px; {LABEL_BASE}")
++            outer.addWidget(hdr)
++
++        row = QHBoxLayout()
++        row.setSpacing(10)
++
++        self.thumb = QLabel()
++        self.thumb.setFixedSize(THUMB_W, THUMB_H)
++        self.thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
++        self.thumb.setStyleSheet(
++            f"background: {COLORS['surface3']}; border: 1px solid {COLORS['border']};"
++            " border-radius: 6px;")
++        row.addWidget(self.thumb)
++
++        controls = QVBoxLayout()
++        controls.setSpacing(4)
++
++        mode_row = QHBoxLayout()
++        mode_row.setContentsMargins(0, 0, 0, 0)
++        mode_row.setSpacing(12)
++        self._group = QButtonGroup(self)
++        self.url_radio = QRadioButton("URL")
++        self.upload_radio = QRadioButton("Upload")
++        self._group.addButton(self.url_radio, 0)
++        self._group.addButton(self.upload_radio, 1)
++        self.url_radio.toggled.connect(self._on_mode_toggled)
++        mode_row.addWidget(self.url_radio)
++        mode_row.addWidget(self.upload_radio)
++        mode_row.addStretch()
++        controls.addLayout(mode_row)
++
++        self.url_edit = QLineEdit()
++        self.url_edit.setFont(QFont("DM Mono", 9))
++        self.url_edit.setPlaceholderText("https://…")
++        self.url_edit.setStyleSheet(f"color: {COLORS['accent2']};")
++        self.url_edit.editingFinished.connect(self._on_url_edited)
++        controls.addWidget(self.url_edit)
++
++        upload_row = QHBoxLayout()
++        upload_row.setContentsMargins(0, 0, 0, 0)
++        upload_row.setSpacing(8)
++        self.upload_btn = QPushButton("Browse…")
++        self.upload_btn.clicked.connect(self._on_browse)
++        upload_row.addWidget(self.upload_btn)
++        self.upload_status = QLabel("")
++        self.upload_status.setFont(QFont("DM Sans", 9))
++        self.upload_status.setStyleSheet(f"color: {COLORS['text_muted']}; {LABEL_BASE}")
++        upload_row.addWidget(self.upload_status, 1)
++        controls.addLayout(upload_row)
++
++        self.sgdb_btn = QPushButton("Browse SteamGridDB…")
++        self.sgdb_btn.clicked.connect(self._on_browse_sgdb)
++        controls.addWidget(self.sgdb_btn)
++
++        row.addLayout(controls, 1)
++        outer.addLayout(row)
++
++        # ── Initial state ────────────────────────────────────────────────────
++        if self._resolve_local(self._initial_value) is not None:
++            self.upload_radio.setChecked(True)
++            self.upload_status.setText(Path(self._initial_value).name)
++        else:
++            self.url_radio.setChecked(True)
++            self.url_edit.setText(self._initial_value)
++        self._on_mode_toggled()
++
++        if self._initial_value:
++            self._load_thumb(self._initial_value)
++
++    # ── hooks ────────────────────────────────────────────────────────────────
++    def _resolve_local(self, value: str) -> Optional[str]:
++        return value if is_local_file(value) else None
++
++    def resolve_value(self):
++        raise NotImplementedError
++
++    # ── behaviour ────────────────────────────────────────────────────────────
++    def _on_mode_toggled(self):
++        is_url = self.url_radio.isChecked()
++        self.url_edit.setVisible(is_url)
++        self.upload_btn.setVisible(not is_url)
++        self.upload_status.setVisible(not is_url)
++
++    def _on_url_edited(self):
++        text = self.url_edit.text().strip()
++        if text:
++            self._load_thumb(text)
++
++    def _on_browse(self):
++        path, _ = QFileDialog.getOpenFileName(
++            self, f"Select {self._kind.title()} Image", str(Path.home()), IMAGE_FILTER)
++        if not path:
++            return
++        self._new_upload_path = path
++        self.upload_status.setText(Path(path).name)
++        self._load_thumb(path)
++
++    def _on_browse_sgdb(self):
++        if not self._sgdb_key:
++            QMessageBox.information(
++                self, "SteamGridDB",
++                "No SteamGridDB API key configured.\n"
++                "Add one in Settings → API Keys, then try again.")
++            return
++        from ui.cover_art_picker_dialog import CoverArtPickerDialog
++        dlg = CoverArtPickerDialog(
++            kind=self._kind, context_provider=self._context_provider,
++            sgdb_key=self._sgdb_key, parent=self)
++        if dlg.exec() == QDialog.DialogCode.Accepted:
++            url = dlg.selected_url()
++            if url:
++                self.url_radio.setChecked(True)
++                self.url_edit.setText(url)
++                self._load_thumb(url)
++
++    def _load_thumb(self, value: str):
++        """value may be a URL, a stored local value, or a freshly picked
++        absolute path (an upload not yet saved)."""
++        local = value if is_local_file(value) else self._resolve_local(value)
++        if local is not None:
++            if local:
++                self._on_thumb_loaded(local)
++            return
++        loader = ThumbLoader(value)
++        loader.signals.loaded.connect(self._on_thumb_loaded)
++        QThreadPool.globalInstance().start(loader)
++
++    def _on_thumb_loaded(self, local_path: str):
++        pix = QPixmap(local_path)
++        if not pix.isNull():
++            self._set_thumb_pixmap(pix)
++
++    def _set_thumb_pixmap(self, pix: QPixmap):
++        self.thumb.setPixmap(crop_to(pix, THUMB_W, THUMB_H))
+diff --git a/src/ui/cover_art_picker_dialog.py b/src/ui/cover_art_picker_dialog.py
+index bf563a0..2e8aa8a 100644
+--- a/src/ui/cover_art_picker_dialog.py
++++ b/src/ui/cover_art_picker_dialog.py
+@@ -43,7 +43,7 @@ from PyQt6.QtWidgets import (
+     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit,
+     QWidget, QFrame, QScrollArea, QGridLayout
+ )
+-from PyQt6.QtCore import Qt, pyqtSignal, QThread, QRunnable, QThreadPool, pyqtSlot, QObject
++from PyQt6.QtCore import Qt, pyqtSignal, QThread, QThreadPool
+ from PyQt6.QtGui import QFont, QPixmap
+ 
+ import metadata as meta_mod
+@@ -88,30 +88,7 @@ class _SearchWorker(QThread):
+         self.done.emit(result)
+ 
+ 
+-class _ThumbSignals(QObject):
+-    loaded = pyqtSignal(str, str)   # url, local_path
+-
+-
+-class _ThumbLoader(QRunnable):
+-    """Background download+cache of one grid thumbnail or the preview image.
+-    Mirrors the ImageLoader pattern used throughout the app (library_view.py,
+-    edit_metadata_dialog.py) — reuses metadata.download_art()'s local cache
+-    so re-opening the picker for the same game doesn't re-download."""
+-
+-    def __init__(self, url: str):
+-        super().__init__()
+-        self.url = url
+-        self.signals = _ThumbSignals()
+-        self.setAutoDelete(True)
+-
+-    @pyqtSlot()
+-    def run(self):
+-        try:
+-            path = meta_mod.download_art(self.url)
+-            if path:
+-                self.signals.loaded.emit(self.url, path)
+-        except Exception as e:
+-            log.debug("_ThumbLoader failed for %s: %s", self.url, e)
++from ui.art_field import ThumbLoader as _ThumbLoader   # noqa: E402
+ 
+ 
+ # ── Grid thumbnail widget ──────────────────────────────────────────────────────
+@@ -395,7 +372,7 @@ class CoverArtPickerDialog(QDialog):
+             self.grid_layout.addWidget(thumb, idx // cols, idx % cols)
+ 
+             loader = _ThumbLoader(image.get("thumb") or image.get("url"))
+-            loader.signals.loaded.connect(
++            loader.signals.loaded_for.connect(
+                 lambda url, path, t=thumb: self._on_thumb_loaded(t, path))
+             self._pool.start(loader)
+ 
+@@ -418,7 +395,7 @@ class CoverArtPickerDialog(QDialog):
+ 
+         self.preview_label.setText("Loading…")
+         loader = _ThumbLoader(image.get("url"))
+-        loader.signals.loaded.connect(self._on_preview_loaded)
++        loader.signals.loaded_for.connect(self._on_preview_loaded)
+         self._pool.start(loader)
+ 
+     def _on_preview_loaded(self, url: str, local_path: str):
+diff --git a/src/ui/edit_metadata_dialog.py b/src/ui/edit_metadata_dialog.py
+index 2be44c1..99fb2f3 100644
+--- a/src/ui/edit_metadata_dialog.py
++++ b/src/ui/edit_metadata_dialog.py
+@@ -67,6 +67,8 @@ if _parent not in _sys.path:
+ # ─────────────────────────────────────────────────────────────────────────────
+ 
+ from ui.widgets import SectionBox, scope_transparent
++from ui.art_field import (ArtFieldBase, ThumbLoader as _ThumbLoader,
++                          field_row as _field_row, is_local_file)
+ import json
+ import logging
+ import shutil
+@@ -81,9 +83,7 @@ from PyQt6.QtWidgets import (
+     QButtonGroup, QRadioButton, QListWidget, QListWidgetItem,
+     QAbstractItemView, QInputDialog
+ )
+-from PyQt6.QtCore import (
+-    Qt, pyqtSignal, QThread, QSize, QRunnable, QThreadPool, pyqtSlot, QObject
+-)
++from PyQt6.QtCore import Qt, pyqtSignal, QThread, QSize, QThreadPool
+ from PyQt6.QtGui import QFont, QPixmap, QIcon
+ 
+ import db
+@@ -96,17 +96,7 @@ log = logging.getLogger(__name__)
+ _LABEL_BASE = "background: transparent; border: none;"
+ 
+ 
+-def _looks_local(path_or_url: str) -> bool:
+-    """True if this string is an existing local absolute file path rather
+-    than a remote URL — used throughout to decide sync-local-load vs.
+-    async-network-load, and to default an art field's mode toggle."""
+-    if not path_or_url:
+-        return False
+-    try:
+-        p = Path(path_or_url)
+-        return p.is_absolute() and p.is_file()
+-    except OSError:
+-        return False
++_looks_local = is_local_file
+ 
+ 
+ def _copy_into_cache(src_path: str, prefix: str) -> str:
+@@ -121,211 +111,17 @@ def _copy_into_cache(src_path: str, prefix: str) -> str:
+     return str(dest)
+ 
+ 
+-# ── Shared async thumbnail loader ─────────────────────────────────────────────
+-
+-class _ThumbSignals(QObject):
+-    loaded = pyqtSignal(str)   # local_path
+-
+-
+-class _ThumbLoader(QRunnable):
+-    """Background download+cache of a remote thumbnail URL, mirroring the
+-    ImageLoader pattern already used in library_view.py/game_detail.py."""
+-
+-    def __init__(self, url: str):
+-        super().__init__()
+-        self.url = url
+-        self.signals = _ThumbSignals()
+-
+-    @pyqtSlot()
+-    def run(self):
+-        try:
+-            path = meta_mod.download_art(self.url)
+-            if path:
+-                self.signals.loaded.emit(path)
+-        except Exception as e:
+-            log.debug("_ThumbLoader failed for %s: %s", self.url, e)
+-
+-
+-# ── Section box (mirrors cogwheel_menu.py / install_dialog.py's SectionBox) ──
+-
+-
+-def _field_row(label: str, widget: QWidget) -> QWidget:
+-    """Labeled row: fixed-width muted label + the field, used for every
+-    plain text field in the Basic Info section."""
+-    row = QWidget()
+-    scope_transparent(row)
+-    l = QHBoxLayout(row)
+-    l.setContentsMargins(0, 0, 0, 0)
+-    l.setSpacing(10)
+-    lbl = QLabel(label)
+-    lbl.setFont(QFont("DM Sans", 10))
+-    lbl.setFixedWidth(100)
+-    lbl.setStyleSheet(f"color: {COLORS['text_muted']}; {_LABEL_BASE}")
+-    l.addWidget(lbl)
+-    l.addWidget(widget, 1)
+-    return row
+-
+-
+ # ── Art field (Cover / Hero / Logo) ───────────────────────────────────────────
+ 
+-class _ArtField(QWidget):
+-    """One art slot: thumbnail preview + URL/Upload mode toggle + a
+-    disabled 'Browse SteamGridDB…' placeholder for the not-yet-built
+-    Manual Cover Art Picker feature."""
++class _ArtField(ArtFieldBase):
++    """Cover / Hero / Logo slot. An upload is copied into the local
++    VaultPlay cache folder and stored as that absolute path."""
+ 
+     def __init__(self, kind: str, label: str, initial_url: str,
+                  context_provider=None, sgdb_key: str = "", parent=None):
+-        super().__init__(parent)
+-        self._kind = kind
+-        self._initial_url = initial_url or ""
+-        self._new_upload_path: Optional[str] = None
+-        # Zero-arg callable returning {"sgdb_id", "steam_app_id", "title"} —
+-        # read lazily at browse-time (not captured once at construction) so
+-        # the picker sees whatever the Steam App ID / Title fields currently
+-        # hold, including edits the user hasn't saved yet.
+-        self._context_provider = context_provider
+-        self._sgdb_key = sgdb_key
+-
+-        outer = QVBoxLayout(self)
+-        outer.setContentsMargins(0, 6, 0, 6)
+-        outer.setSpacing(6)
+-
+-        header = QLabel(label.upper())
+-        header.setFont(QFont("DM Mono", 8))
+-        header.setStyleSheet(
+-            f"color: {COLORS['text_muted']}; letter-spacing: 1.5px; {_LABEL_BASE}")
+-        outer.addWidget(header)
+-
+-        row = QHBoxLayout()
+-        row.setSpacing(10)
+-
+-        self.thumb = QLabel()
+-        self.thumb.setFixedSize(120, 68)
+-        self.thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+-        self.thumb.setStyleSheet(
+-            f"background: {COLORS['surface3']}; border: 1px solid {COLORS['border']};"
+-            " border-radius: 6px;")
+-        row.addWidget(self.thumb)
+-
+-        controls = QVBoxLayout()
+-        controls.setSpacing(4)
+-
+-        mode_row = QHBoxLayout()
+-        mode_row.setContentsMargins(0, 0, 0, 0)
+-        mode_row.setSpacing(12)
+-        self._group = QButtonGroup(self)
+-        self.url_radio = QRadioButton("URL")
+-        self.upload_radio = QRadioButton("Upload")
+-        self._group.addButton(self.url_radio, 0)
+-        self._group.addButton(self.upload_radio, 1)
+-        self.url_radio.toggled.connect(self._on_mode_toggled)
+-        mode_row.addWidget(self.url_radio)
+-        mode_row.addWidget(self.upload_radio)
+-        mode_row.addStretch()
+-        controls.addLayout(mode_row)
+-
+-        self.url_edit = QLineEdit()
+-        self.url_edit.setFont(QFont("DM Mono", 9))
+-        self.url_edit.setPlaceholderText("https://…")
+-        self.url_edit.setStyleSheet(f"color: {COLORS['accent2']};")
+-        self.url_edit.editingFinished.connect(self._on_url_edited)
+-        controls.addWidget(self.url_edit)
+-
+-        upload_row = QHBoxLayout()
+-        upload_row.setContentsMargins(0, 0, 0, 0)
+-        upload_row.setSpacing(8)
+-        self.upload_btn = QPushButton("Browse…")
+-        self.upload_btn.clicked.connect(self._on_browse)
+-        upload_row.addWidget(self.upload_btn)
+-        self.upload_status = QLabel("")
+-        self.upload_status.setFont(QFont("DM Sans", 9))
+-        self.upload_status.setStyleSheet(f"color: {COLORS['text_muted']}; {_LABEL_BASE}")
+-        upload_row.addWidget(self.upload_status, 1)
+-        controls.addLayout(upload_row)
+-
+-        self.sgdb_btn = QPushButton("Browse SteamGridDB…")
+-        self.sgdb_btn.clicked.connect(self._on_browse_sgdb)
+-        controls.addWidget(self.sgdb_btn)
+-
+-        row.addLayout(controls, 1)
+-        outer.addLayout(row)
+-
+-        # ── Initial state ────────────────────────────────────────────────────
+-        if _looks_local(self._initial_url):
+-            self.upload_radio.setChecked(True)
+-            self.upload_status.setText(Path(self._initial_url).name)
+-        else:
+-            self.url_radio.setChecked(True)
+-            self.url_edit.setText(self._initial_url)
+-        self._on_mode_toggled()
+-
+-        if self._initial_url:
+-            self._load_thumb(self._initial_url)
+-
+-    def _on_mode_toggled(self):
+-        is_url = self.url_radio.isChecked()
+-        self.url_edit.setVisible(is_url)
+-        self.upload_btn.setVisible(not is_url)
+-        self.upload_status.setVisible(not is_url)
+-
+-    def _on_url_edited(self):
+-        text = self.url_edit.text().strip()
+-        if text:
+-            self._load_thumb(text)
+-
+-    def _on_browse(self):
+-        path, _ = QFileDialog.getOpenFileName(
+-            self, f"Select {self._kind.title()} Image", str(Path.home()),
+-            "Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp)")
+-        if not path:
+-            return
+-        self._new_upload_path = path
+-        self.upload_status.setText(Path(path).name)
+-        self._load_thumb(path)
+-
+-    def _on_browse_sgdb(self):
+-        if not self._sgdb_key:
+-            QMessageBox.information(
+-                self, "SteamGridDB",
+-                "No SteamGridDB API key configured.\n"
+-                "Add one in Settings → API Keys, then try again.")
+-            return
+-        from ui.cover_art_picker_dialog import CoverArtPickerDialog
+-        dlg = CoverArtPickerDialog(
+-            kind=self._kind,
+-            context_provider=self._context_provider or (lambda: {}),
+-            sgdb_key=self._sgdb_key,
+-            parent=self,
+-        )
+-        if dlg.exec() == QDialog.DialogCode.Accepted:
+-            url = dlg.selected_url()
+-            if url:
+-                self.url_radio.setChecked(True)
+-                self.url_edit.setText(url)
+-                self._load_thumb(url)
+-
+-    def _load_thumb(self, path_or_url: str):
+-        if _looks_local(path_or_url):
+-            pix = QPixmap(path_or_url)
+-            if not pix.isNull():
+-                self._set_thumb_pixmap(pix)
+-            return
+-        loader = _ThumbLoader(path_or_url)
+-        loader.signals.loaded.connect(self._on_thumb_loaded)
+-        QThreadPool.globalInstance().start(loader)
+-
+-    def _on_thumb_loaded(self, local_path: str):
+-        pix = QPixmap(local_path)
+-        if not pix.isNull():
+-            self._set_thumb_pixmap(pix)
+-
+-    def _set_thumb_pixmap(self, pix: QPixmap):
+-        scaled = pix.scaled(120, 68,
+-                            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+-                            Qt.TransformationMode.SmoothTransformation)
+-        x = max(0, (scaled.width() - 120) // 2)
+-        y = max(0, (scaled.height() - 68) // 2)
+-        self.thumb.setPixmap(scaled.copy(x, y, 120, 68))
++        super().__init__(kind, initial_url, context_provider=context_provider,
++                         sgdb_key=sgdb_key, header=label, margins=(0, 6, 0, 6),
++                         parent=parent)
+ 
+     def resolve_value(self) -> Optional[str]:
+         """
+@@ -340,7 +136,7 @@ class _ArtField(QWidget):
+             return text or None
+         if self._new_upload_path:
+             return _copy_into_cache(self._new_upload_path, f"manual_{self._kind}")
+-        return self._initial_url or None
++        return self._initial_value or None
+ 
+ 
+ # ── Screenshots section ────────────────────────────────────────────────────────
+diff --git a/src/ui/grid_reorder.py b/src/ui/grid_reorder.py
+new file mode 100644
+index 0000000..58f2278
+--- /dev/null
++++ b/src/ui/grid_reorder.py
+@@ -0,0 +1,118 @@
++"""
++ui/grid_reorder.py — drag-to-reorder for tile grids laid out by hand
++(tiles positioned with setGeometry(), no QLayout).
++
++Shared by the Library's in-collection reorder (library_view.py) and the
++Wishlist page (wishlist_view.py), which used to carry identical copies of
++the canvas, the drop-index math, the insertion-line painter and the drag
++ghost. Grid geometry is passed in, so each view stays the single source of
++truth for its own column count, tile size and margins.
++"""
++from PyQt6.QtCore import QMimeData, QPoint, Qt
++from PyQt6.QtGui import QColor, QDrag, QPainter, QPen, QPixmap
++from PyQt6.QtWidgets import QWidget
++
++from ui.style import COLORS
++
++
++class ReorderCanvas(QWidget):
++    """Positioning surface that accepts drops. Forwards drag/drop events to
++    its owner (_on_canvas_drag_enter / _move / _leave / _drop) and paints
++    whatever insertion index the owner computed (_paint_drag_indicator)."""
++
++    def __init__(self, owner, parent=None):
++        super().__init__(parent)
++        self._owner = owner
++        self.setAcceptDrops(True)
++
++    def dragEnterEvent(self, event):
++        self._owner._on_canvas_drag_enter(event)
++
++    def dragMoveEvent(self, event):
++        self._owner._on_canvas_drag_move(event)
++
++    def dragLeaveEvent(self, event):
++        self._owner._on_canvas_drag_leave(event)
++
++    def dropEvent(self, event):
++        self._owner._on_canvas_drop(event)
++
++    def paintEvent(self, event):
++        super().paintEvent(event)
++        self._owner._paint_drag_indicator(self)
++
++
++def drop_index_at(pos, count: int, cols: int, row_h: int, tile_w: int,
++                  margin_left: int, margin_top: int, col_spacing: int) -> int:
++    """
++    Map a canvas-local position to a row-major grid index meaning 'insert
++    before this index'. Dropping on the left half of a tile lands before
++    it, the right half after it.
++    """
++    if cols <= 0 or row_h <= 0 or count <= 0:
++        return 0
++    total_rows = -(-count // cols)
++    row = int((pos.y() - margin_top) // row_h)
++    row = max(0, min(row, max(0, total_rows - 1)))
++
++    col_w = tile_w + col_spacing
++    col_f = ((pos.x() - margin_left) / col_w) if col_w else 0.0
++    col = int(col_f)
++    insert_col = col + (1 if col_f - col > 0.5 else 0)
++    insert_col = max(0, min(insert_col, cols))
++
++    return max(0, min(row * cols + insert_col, count))
++
++
++def paint_insert_line(widget, index, cols: int, tile_w: int, tile_h: int,
++                      row_h: int, margin_left: int, margin_top: int,
++                      col_spacing: int) -> None:
++    """Thin accent line where a dropped tile would land. No-op if index is None."""
++    if index is None or cols <= 0:
++        return
++    row, col = divmod(index, cols)
++    x = margin_left + col * (tile_w + col_spacing) - col_spacing // 2 - 1
++    y = margin_top + row * row_h
++    painter = QPainter(widget)
++    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
++    pen = QPen(QColor(COLORS["accent"]))
++    pen.setWidth(3)
++    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
++    painter.setPen(pen)
++    painter.drawLine(x, y, x, y + tile_h)
++    painter.end()
++
++
++def start_tile_drag(tile: QWidget, mime_type: str, payload: bytes) -> None:
++    """Start a Qt drag carrying `payload`, with a semi-transparent grab of
++    the tile as the cursor image. Blocks until the drop or Escape."""
++    drag = QDrag(tile)
++    mime = QMimeData()
++    mime.setData(mime_type, payload)
++    drag.setMimeData(mime)
++
++    pixmap = tile.grab()
++    ghost = QPixmap(pixmap.size())
++    ghost.fill(Qt.GlobalColor.transparent)
++    painter = QPainter(ghost)
++    painter.setOpacity(0.72)
++    painter.drawPixmap(0, 0, pixmap)
++    painter.end()
++    drag.setPixmap(ghost)
++    drag.setHotSpot(QPoint(pixmap.width() // 2, pixmap.height() // 2))
++    drag.exec(Qt.DropAction.MoveAction)
++
++
++def move_item(order: list, item, target_index: int) -> list:
++    """Return `order` with `item` moved to `target_index`, where
++    target_index was computed against the list WITH the item still in it
++    (drop_index_at's numbering). Removing the item first shifts later
++    indices down by one, so a forward move is adjusted to land where the
++    insertion line was drawn."""
++    order = list(order)
++    source = order.index(item)
++    order.remove(item)
++    if target_index > source:
++        target_index -= 1
++    order.insert(max(0, min(target_index, len(order))), item)
++    return order
+diff --git a/src/ui/library_view.py b/src/ui/library_view.py
+index 3c02e60..ee42a3a 100644
+--- a/src/ui/library_view.py
++++ b/src/ui/library_view.py
+@@ -41,6 +41,8 @@ if _parent not in _sys.path:
+ 
+ from utils import utcnow as _utcnow
+ from ui.widgets import NoScrollComboBox, scope_transparent
++from ui.grid_reorder import (ReorderCanvas, drop_index_at, move_item,
++                             paint_insert_line, start_tile_drag)
+ from utils import safe_get as _safe_get
+ import datetime
+ import logging
+@@ -57,10 +59,10 @@ from PyQt6.QtWidgets import (
+ )
+ from PyQt6.QtCore import (
+     Qt, pyqtSignal, QTimer, QRunnable, QThreadPool, pyqtSlot, QObject,
+-    QPointF, QRectF, QPoint, QMimeData
++    QPointF, QRectF, QPoint
+ )
+ from PyQt6.QtGui import (QCursor,
+-    QPixmap, QFont, QColor, QPainter, QPen, QBrush, QPolygonF, QDrag,
++    QPixmap, QFont, QColor, QPainter, QPen, QBrush, QPolygonF,
+     QShortcut, QKeySequence
+ )
+ 
+@@ -1163,29 +1165,9 @@ class GameTile(QFrame):
+         self.long_press_triggered.emit(self.game_id)
+ 
+     def _start_drag(self):
+-        """
+-        Collections / Playlists — kick off a Qt drag carrying this tile's
+-        game_id, with a semi-transparent grab of the tile itself as the
+-        cursor's drag visual. Blocks (Qt pumps the event loop internally)
+-        until the drag ends via a drop or Escape; the actual reorder work
+-        happens on the drop side — see LibraryView._on_canvas_drop().
+-        """
+-        drag = QDrag(self)
+-        mime = QMimeData()
+-        mime.setData(_GAME_DRAG_MIME, str(self.game_id).encode("utf-8"))
+-        drag.setMimeData(mime)
+-
+-        pixmap = self.grab()
+-        ghost = QPixmap(pixmap.size())
+-        ghost.fill(Qt.GlobalColor.transparent)
+-        painter = QPainter(ghost)
+-        painter.setOpacity(0.72)
+-        painter.drawPixmap(0, 0, pixmap)
+-        painter.end()
+-        drag.setPixmap(ghost)
+-        drag.setHotSpot(QPoint(pixmap.width() // 2, pixmap.height() // 2))
+-
+-        drag.exec(Qt.DropAction.MoveAction)
++        """Collections / Playlists — drag this tile's game_id; the reorder
++        itself happens on the drop side (LibraryView._on_canvas_drop())."""
++        start_tile_drag(self, _GAME_DRAG_MIME, str(self.game_id).encode("utf-8"))
+ 
+     def contextMenuEvent(self, event):
+         if self._multi_select_active_fn and self._multi_select_active_fn():
+@@ -1477,41 +1459,10 @@ class _HeaderRing(QWidget):
+         p.end()
+ 
+ 
+-class _LibraryCanvas(QWidget):
+-    """
+-    The virtualized grid's positioning surface (see LibraryView's class
+-    docstring) — a plain QWidget with tiles positioned via setGeometry(),
+-    no QLayout. Subclassed only so it can accept drops for in-collection
+-    drag-and-drop reordering (Collections / Playlists' Lock B) and paint a
+-    thin insertion-line indicator while a drag is over it.
+-
+-    All the actual reorder logic and grid geometry math stays on
+-    LibraryView (the owner) — this class only forwards Qt drag/drop events
+-    to it and renders whatever insertion index LibraryView computed, so
+-    there's a single source of truth for column count, tile size, and
+-    margins instead of duplicating that bookkeeping here.
+-    """
+-
+-    def __init__(self, owner: "LibraryView", parent=None):
+-        super().__init__(parent)
+-        self._owner = owner
+-        self.setAcceptDrops(True)
+-
+-    def dragEnterEvent(self, event):
+-        self._owner._on_canvas_drag_enter(event)
+-
+-    def dragMoveEvent(self, event):
+-        self._owner._on_canvas_drag_move(event)
+-
+-    def dragLeaveEvent(self, event):
+-        self._owner._on_canvas_drag_leave(event)
+-
+-    def dropEvent(self, event):
+-        self._owner._on_canvas_drop(event)
+-
+-    def paintEvent(self, event):
+-        super().paintEvent(event)
+-        self._owner._paint_drag_indicator(self)
++# The virtualized grid's positioning surface (see LibraryView's docstring):
++# tiles are placed with setGeometry(), and drops are forwarded to LibraryView
++# for in-collection reordering.
++_LibraryCanvas = ReorderCanvas
+ 
+ 
+ class LibraryView(QWidget):
+@@ -2201,31 +2152,10 @@ class LibraryView(QWidget):
+             tile.set_drag_enabled(enabled)
+ 
+     def _drop_index_at(self, pos) -> int:
+-        """
+-        Map a canvas-local drop position to a grid index (row-major, same
+-        numbering as self._filtered) representing 'insert before this
+-        index'. Uses the horizontal midpoint of the nearest column to
+-        decide insert-before vs. insert-after, so dropping on the left
+-        half of a tile lands before it and the right half lands after —
+-        the usual convention for this kind of reordering.
+-        """
+-        if self._cols <= 0 or self._row_h <= 0 or not self._filtered:
+-            return 0
+-        x, y = pos.x(), pos.y()
+-
+-        row = int((y - self.MARGIN_TOP) // self._row_h)
+-        row = max(0, min(row, max(0, self._total_rows - 1)))
+-
+-        col_w = self._tile_w + self.COL_SPACING
+-        rel_x = x - self.MARGIN_LEFT
+-        col_f = (rel_x / col_w) if col_w else 0.0
+-        col = int(col_f)
+-        frac = col_f - col
+-        insert_col = col + (1 if frac > 0.5 else 0)
+-        insert_col = max(0, min(insert_col, self._cols))
+-
+-        index = row * self._cols + insert_col
+-        return max(0, min(index, len(self._filtered)))
++        """Canvas position -> 'insert before this index' in self._filtered."""
++        return drop_index_at(
++            pos, len(self._filtered), self._cols, self._row_h, self._tile_w,
++            self.MARGIN_LEFT, self.MARGIN_TOP, self.COL_SPACING)
+ 
+     def _on_canvas_drag_enter(self, event):
+         if not self._collection_reorder_enabled() or not event.mimeData().hasFormat(_GAME_DRAG_MIME):
+@@ -2278,18 +2208,8 @@ class LibraryView(QWidget):
+             self.canvas.update()
+             return
+ 
+-        target_index = self._drop_index_at(event.position().toPoint())
+-        source_index = current_order.index(dragged_game_id)
+-        current_order.remove(dragged_game_id)
+-        # target_index was computed against the list WITH the dragged item
+-        # still in it (self._filtered's own numbering). Removing it shifts
+-        # every later index down by one, so a target that was after the
+-        # dragged item's original slot needs the same shift applied here —
+-        # otherwise a drag-forward always lands one slot too far right.
+-        if target_index > source_index:
+-            target_index -= 1
+-        target_index = max(0, min(target_index, len(current_order)))
+-        current_order.insert(target_index, dragged_game_id)
++        current_order = move_item(
++            current_order, dragged_game_id, self._drop_index_at(event.position().toPoint()))
+ 
+         self._persist_collection_reorder(collection_id, current_order)
+ 
+@@ -2315,26 +2235,11 @@ class LibraryView(QWidget):
+         db.reorder_games_in_collection(collection_id, result)
+ 
+     def _paint_drag_indicator(self, canvas_widget):
+-        """Thin accent-colored insertion line at self._drag_insert_index,
+-        drawn by _LibraryCanvas.paintEvent(). No-op unless a drag is
+-        currently over the canvas."""
+-        if self._drag_insert_index is None or self._cols <= 0:
+-            return
+-        idx = self._drag_insert_index
+-        row = idx // self._cols
+-        col = idx % self._cols
+-        x = (self.MARGIN_LEFT + col * (self._tile_w + self.COL_SPACING)
+-             - self.COL_SPACING // 2 - 1)
+-        y = self.MARGIN_TOP + row * self._row_h
+-
+-        painter = QPainter(canvas_widget)
+-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+-        pen = QPen(QColor(COLORS["accent"]))
+-        pen.setWidth(3)
+-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+-        painter.setPen(pen)
+-        painter.drawLine(x, y, x, y + self._tile_h)
+-        painter.end()
++        """Insertion line while a drag is over the canvas (see ReorderCanvas)."""
++        paint_insert_line(
++            canvas_widget, self._drag_insert_index, self._cols, self._tile_w,
++            self._tile_h, self._row_h, self.MARGIN_LEFT, self.MARGIN_TOP,
++            self.COL_SPACING)
+ 
+     def _update_autoscroll(self, pos_in_canvas):
+         """Start/stop/redirect the autoscroll timer based on how close the
+diff --git a/src/ui/trailer_picker_dialog.py b/src/ui/trailer_picker_dialog.py
+index 972e986..7fe04f5 100644
+--- a/src/ui/trailer_picker_dialog.py
++++ b/src/ui/trailer_picker_dialog.py
+@@ -49,10 +49,9 @@ from PyQt6.QtWidgets import (
+     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit,
+     QWidget, QFrame, QScrollArea
+ )
+-from PyQt6.QtCore import Qt, pyqtSignal, QThread, QRunnable, QThreadPool, pyqtSlot, QObject
++from PyQt6.QtCore import Qt, pyqtSignal, QThread, QThreadPool
+ from PyQt6.QtGui import QFont, QPixmap
+ 
+-import metadata as meta_mod
+ from ui.style import COLORS
+ 
+ log = logging.getLogger(__name__)
+@@ -62,27 +61,7 @@ _LABEL_BASE = "background: transparent; border: none;"
+ _SOURCE_LABELS = {"steam": "Steam", "gog": "GOG", "youtube": "YouTube", "manual": "Manual"}
+ 
+ 
+-# ── Async thumbnail loader — mirrors cover_art_picker_dialog.py's _ThumbLoader ──
+-
+-class _ThumbSignals(QObject):
+-    loaded = pyqtSignal(str)   # local_path
+-
+-
+-class _ThumbLoader(QRunnable):
+-    def __init__(self, url: str):
+-        super().__init__()
+-        self.url = url
+-        self.signals = _ThumbSignals()
+-        self.setAutoDelete(True)
+-
+-    @pyqtSlot()
+-    def run(self):
+-        try:
+-            path = meta_mod.download_art(self.url)
+-            if path:
+-                self.signals.loaded.emit(path)
+-        except Exception as e:
+-            log.debug("_ThumbLoader failed for %s: %s", self.url, e)
++from ui.art_field import ThumbLoader as _ThumbLoader   # noqa: E402
+ 
+ 
+ # ── Background search worker ──────────────────────────────────────────────────
+diff --git a/src/ui/wishlist_dialog.py b/src/ui/wishlist_dialog.py
+index 185fa21..39ffe24 100644
+--- a/src/ui/wishlist_dialog.py
++++ b/src/ui/wishlist_dialog.py
+@@ -44,21 +44,19 @@ if _parent not in _sys.path:
+     _sys.path.insert(0, _parent)
+ # ─────────────────────────────────────────────────────────────────────────────
+ 
+-from ui.widgets import SectionBox, scope_transparent
++from ui.widgets import SectionBox
++from ui.art_field import ArtFieldBase, field_row as _field_row
+ import logging
+-from pathlib import Path
+ from typing import Optional
+ 
+ from PyQt6.QtWidgets import (
+     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit,
+-    QTextEdit, QWidget, QFrame, QScrollArea, QFileDialog, QMessageBox,
+-    QButtonGroup, QRadioButton
++    QTextEdit, QWidget, QFrame, QScrollArea,
+ )
+-from PyQt6.QtCore import Qt, pyqtSignal, QThreadPool, QRunnable, pyqtSlot, QObject
+-from PyQt6.QtGui import QFont, QPixmap
++from PyQt6.QtCore import Qt, pyqtSignal
++from PyQt6.QtGui import QFont
+ 
+ import db
+-import metadata as meta_mod
+ import wishlist_store
+ from ui.style import COLORS, accent_button_style
+ 
+@@ -67,226 +65,35 @@ log = logging.getLogger(__name__)
+ _LABEL_BASE = "background: transparent; border: none;"
+ 
+ 
+-# ── Section box (mirrors edit_metadata_dialog.py's SectionBox) ───────────────
+-
+-
+-def _field_row(label: str, widget: QWidget) -> QWidget:
+-    row = QWidget()
+-    scope_transparent(row)
+-    l = QHBoxLayout(row)
+-    l.setContentsMargins(0, 0, 0, 0)
+-    l.setSpacing(10)
+-    lbl = QLabel(label)
+-    lbl.setFont(QFont("DM Sans", 10))
+-    lbl.setFixedWidth(100)
+-    lbl.setStyleSheet(f"color: {COLORS['text_muted']}; {_LABEL_BASE}")
+-    l.addWidget(lbl)
+-    l.addWidget(widget, 1)
+-    return row
+-
+-
+-# ── Async thumbnail loader (URL only — local wishlist_art/ paths resolve
+-# synchronously off local/mounted disk, no thread needed) ────────────────────
+-
+-class _ThumbSignals(QObject):
+-    loaded = pyqtSignal(str)   # local_path
+-
+-
+-class _ThumbLoader(QRunnable):
+-    def __init__(self, url: str):
+-        super().__init__()
+-        self.url = url
+-        self.signals = _ThumbSignals()
+-
+-    @pyqtSlot()
+-    def run(self):
+-        try:
+-            path = meta_mod.download_art(self.url)
+-            if path:
+-                self.signals.loaded.emit(path)
+-        except Exception as e:
+-            log.debug("_ThumbLoader failed for %s: %s", self.url, e)
+-
+-
+ # ── Cover art field ────────────────────────────────────────────────────────
+ 
+-class _WishlistArtField(QWidget):
++class _WishlistArtField(ArtFieldBase):
+     """
+-    Dual URL/Upload cover art picker, mirroring edit_metadata_dialog.py's
+-    _ArtField — but an "Upload" pick is copied into the SHARED
+-    <wishlist_path>/wishlist_art/ folder (see wishlist_store.py) instead
+-    of the local cache, and resolve_value() returns a path relative to
+-    wishlist_path for uploads rather than an absolute one.
++    Cover art picker like Edit Metadata's _ArtField, but an "Upload" pick is
++    copied into the SHARED <wishlist_path>/wishlist_art/ folder (see
++    wishlist_store.py) instead of the local cache, and resolve_value()
++    returns a path relative to wishlist_path for uploads.
+ 
+     initial_cover_url is whatever's stored in the item's cover_url field
+     already — either a URL or a "wishlist_art/<uuid>.ext" relative path.
++    Wishlist entries carry no sgdb_id/steam_app_id, so SteamGridDB is
++    searched by the current title only.
+     """
+ 
+     def __init__(self, initial_cover_url: str, title_provider,
+                  sgdb_key: str, parent=None):
+-        super().__init__(parent)
+-        self._initial_cover_url = initial_cover_url or ""
+-        self._new_upload_path: Optional[str] = None   # local src path picked this session
+-        self._title_provider = title_provider          # zero-arg -> current title text
+-        self._sgdb_key = sgdb_key
+-
+-        outer = QVBoxLayout(self)
+-        outer.setContentsMargins(0, 0, 0, 0)
+-        outer.setSpacing(6)
+-
+-        row = QHBoxLayout()
+-        row.setSpacing(10)
+-
+-        self.thumb = QLabel()
+-        self.thumb.setFixedSize(120, 68)
+-        self.thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+-        self.thumb.setStyleSheet(
+-            f"background: {COLORS['surface3']}; border: 1px solid {COLORS['border']};"
+-            " border-radius: 6px;")
+-        row.addWidget(self.thumb)
+-
+-        controls = QVBoxLayout()
+-        controls.setSpacing(4)
+-
+-        mode_row = QHBoxLayout()
+-        mode_row.setContentsMargins(0, 0, 0, 0)
+-        mode_row.setSpacing(12)
+-        self._group = QButtonGroup(self)
+-        self.url_radio = QRadioButton("URL")
+-        self.upload_radio = QRadioButton("Upload")
+-        self._group.addButton(self.url_radio, 0)
+-        self._group.addButton(self.upload_radio, 1)
+-        self.url_radio.toggled.connect(self._on_mode_toggled)
+-        mode_row.addWidget(self.url_radio)
+-        mode_row.addWidget(self.upload_radio)
+-        mode_row.addStretch()
+-        controls.addLayout(mode_row)
+-
+-        self.url_edit = QLineEdit()
+-        self.url_edit.setFont(QFont("DM Mono", 9))
+-        self.url_edit.setPlaceholderText("https://…")
+-        self.url_edit.setStyleSheet(f"color: {COLORS['accent2']};")
+-        self.url_edit.editingFinished.connect(self._on_url_edited)
+-        controls.addWidget(self.url_edit)
+-
+-        upload_row = QHBoxLayout()
+-        upload_row.setContentsMargins(0, 0, 0, 0)
+-        upload_row.setSpacing(8)
+-        self.upload_btn = QPushButton("Browse…")
+-        self.upload_btn.clicked.connect(self._on_browse)
+-        upload_row.addWidget(self.upload_btn)
+-        self.upload_status = QLabel("")
+-        self.upload_status.setFont(QFont("DM Sans", 9))
+-        self.upload_status.setStyleSheet(f"color: {COLORS['text_muted']}; {_LABEL_BASE}")
+-        upload_row.addWidget(self.upload_status, 1)
+-        controls.addLayout(upload_row)
+-
+-        self.sgdb_btn = QPushButton("Browse SteamGridDB…")
+-        self.sgdb_btn.clicked.connect(self._on_browse_sgdb)
+-        controls.addWidget(self.sgdb_btn)
+-
+-        row.addLayout(controls, 1)
+-        outer.addLayout(row)
+-
+-        # ── Initial state ────────────────────────────────────────────────────
+-        if wishlist_store.is_local_art_path(self._initial_cover_url):
+-            self.upload_radio.setChecked(True)
+-            self.upload_status.setText(Path(self._initial_cover_url).name)
+-        else:
+-            self.url_radio.setChecked(True)
+-            self.url_edit.setText(self._initial_cover_url)
+-        self._on_mode_toggled()
+-
+-        if self._initial_cover_url:
+-            self._load_thumb(self._initial_cover_url)
+-
+-    def _on_mode_toggled(self):
+-        is_url = self.url_radio.isChecked()
+-        self.url_edit.setVisible(is_url)
+-        self.upload_btn.setVisible(not is_url)
+-        self.upload_status.setVisible(not is_url)
+-
+-    def _on_url_edited(self):
+-        text = self.url_edit.text().strip()
+-        if text:
+-            self._load_thumb(text)
+-
+-    def _on_browse(self):
+-        path, _ = QFileDialog.getOpenFileName(
+-            self, "Select Cover Image", str(Path.home()),
+-            "Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp)")
+-        if not path:
+-            return
+-        self._new_upload_path = path
+-        self.upload_status.setText(Path(path).name)
+-        # A freshly-picked local file is still a normal absolute path on
+-        # THIS machine until Save actually copies it into wishlist_art/ —
+-        # safe to preview directly from there.
+-        pix = QPixmap(path)
+-        if not pix.isNull():
+-            self._set_thumb_pixmap(pix)
+-
+-    def _on_browse_sgdb(self):
+-        if not self._sgdb_key:
+-            QMessageBox.information(
+-                self, "SteamGridDB",
+-                "No SteamGridDB API key configured.\n"
+-                "Add one in Settings → API Keys, then try again.")
+-            return
+-        from ui.cover_art_picker_dialog import CoverArtPickerDialog
+-        # Wishlist entries carry no sgdb_id/steam_app_id — search-name-only
+-        # mode, same fallback path Edit Metadata's picker already supports.
+-        dlg = CoverArtPickerDialog(
+-            kind="cover",
++        super().__init__(
++            "cover", initial_cover_url,
+             context_provider=lambda: {
+                 "sgdb_id": None, "steam_app_id": None,
+-                "title": (self._title_provider() or "").strip(),
++                "title": (title_provider() or "").strip(),
+             },
+-            sgdb_key=self._sgdb_key,
+-            parent=self,
+-        )
+-        if dlg.exec() == QDialog.DialogCode.Accepted:
+-            url = dlg.selected_url()
+-            if url:
+-                self.url_radio.setChecked(True)
+-                self.url_edit.setText(url)
+-                self._load_thumb(url)
+-
+-    def _load_thumb(self, cover_value: str):
+-        """cover_value may be a URL, a wishlist_art/... relative path, or
+-        a plain local absolute path (fresh upload not yet saved)."""
+-        if wishlist_store.is_local_art_path(cover_value):
+-            resolved = wishlist_store.resolve_cover_path(cover_value)
+-            if resolved:
+-                pix = QPixmap(resolved)
+-                if not pix.isNull():
+-                    self._set_thumb_pixmap(pix)
+-            return
+-        try:
+-            p = Path(cover_value)
+-            if p.is_absolute() and p.is_file():
+-                pix = QPixmap(str(p))
+-                if not pix.isNull():
+-                    self._set_thumb_pixmap(pix)
+-                return
+-        except OSError:
+-            pass
+-        loader = _ThumbLoader(cover_value)
+-        loader.signals.loaded.connect(self._on_thumb_loaded)
+-        QThreadPool.globalInstance().start(loader)
+-
+-    def _on_thumb_loaded(self, local_path: str):
+-        pix = QPixmap(local_path)
+-        if not pix.isNull():
+-            self._set_thumb_pixmap(pix)
+-
+-    def _set_thumb_pixmap(self, pix: QPixmap):
+-        scaled = pix.scaled(120, 68,
+-                            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+-                            Qt.TransformationMode.SmoothTransformation)
+-        x = max(0, (scaled.width() - 120) // 2)
+-        y = max(0, (scaled.height() - 68) // 2)
+-        self.thumb.setPixmap(scaled.copy(x, y, 120, 68))
++            sgdb_key=sgdb_key, parent=parent)
++
++    def _resolve_local(self, value: str) -> Optional[str]:
++        if wishlist_store.is_local_art_path(value):
++            return wishlist_store.resolve_cover_path(value) or ""
++        return None
+ 
+     def resolve_value(self) -> tuple[str, Optional[str]]:
+         """
+@@ -309,7 +116,7 @@ class _WishlistArtField(QWidget):
+                            "check that the Wishlist location in Settings → Paths "
+                            "is reachable.")
+             return rel, None
+-        return self._initial_cover_url or "", None
++        return self._initial_value or "", None
+ 
+ 
+ # ── Main dialog ───────────────────────────────────────────────────────────────
+diff --git a/src/ui/wishlist_view.py b/src/ui/wishlist_view.py
+index bffff3d..0e10577 100644
+--- a/src/ui/wishlist_view.py
++++ b/src/ui/wishlist_view.py
+@@ -10,14 +10,11 @@ badge, no favorite star, no "Now Playing" overlay) and NOT virtualized
+ the way library_view.py's grid is, since wishlist lists are expected to
+ be small.
+ 
+-Drag-and-drop reorder reuses the exact QDrag/QMimeData +
+-insertion-line-indicator pattern already built for Collections' Lock B in
+-library_view.py (new MIME type, same interaction shape) — see
+-_WishlistCanvas / _drop_index_at / _paint_drag_indicator below, which
+-mirror LibraryView's _LibraryCanvas / _drop_index_at / _paint_drag_indicator
+-almost exactly, just without the "is this collection locked" gate (whole
+-Wishlist grid is always reorderable — priority order is the only order
+-this view has, per spec).
++Drag-and-drop reorder uses ui/grid_reorder.py, the same canvas, drop-index
++math and insertion-line indicator as the Library's in-collection reorder
++(own MIME type, and no "is this collection locked" gate: the whole Wishlist
++grid is always reorderable, since priority order is the only order this
++view has, per spec).
+ 
+ Since the backing store is a shared NAS file another machine may also be
+ editing (see wishlist_store.py), this view polls wishlist.json's mtime
+@@ -59,14 +56,15 @@ from PyQt6.QtWidgets import (
+     QFrame, QMenu, QMessageBox
+ )
+ from PyQt6.QtCore import (
+-    Qt, pyqtSignal, QTimer, QRunnable, QThreadPool, pyqtSlot, QObject, QPoint,
+-    QMimeData
++    Qt, pyqtSignal, QTimer, QRunnable, QThreadPool, pyqtSlot, QObject, QPoint
+ )
+-from PyQt6.QtGui import QPixmap, QFont, QColor, QPainter, QPen, QDrag
++from PyQt6.QtGui import QPixmap, QFont
+ 
+ import metadata as meta_mod
+ import wishlist_store
+ from ui.style import COLORS, accent_button_style
++from ui.grid_reorder import (ReorderCanvas, drop_index_at, move_item,
++                             paint_insert_line, start_tile_drag)
+ from ui.wishlist_dialog import WishlistItemDialog
+ from ui.wishlist_restore_dialog import WishlistRestoreDialog
+ 
+@@ -239,22 +237,7 @@ class WishlistTile(QFrame):
+         self._press_pos = None
+ 
+     def _start_drag(self):
+-        drag = QDrag(self)
+-        mime = QMimeData()
+-        mime.setData(_WISHLIST_DRAG_MIME, self.item_id.encode("utf-8"))
+-        drag.setMimeData(mime)
+-
+-        pixmap = self.grab()
+-        ghost = QPixmap(pixmap.size())
+-        ghost.fill(Qt.GlobalColor.transparent)
+-        painter = QPainter(ghost)
+-        painter.setOpacity(0.72)
+-        painter.drawPixmap(0, 0, pixmap)
+-        painter.end()
+-        drag.setPixmap(ghost)
+-        drag.setHotSpot(QPoint(pixmap.width() // 2, pixmap.height() // 2))
+-
+-        drag.exec(Qt.DropAction.MoveAction)
++        start_tile_drag(self, _WISHLIST_DRAG_MIME, self.item_id.encode("utf-8"))
+ 
+     def contextMenuEvent(self, event):
+         menu = QMenu(self)
+@@ -282,32 +265,8 @@ class WishlistTile(QFrame):
+ 
+ # ── Canvas (drag/drop target + insertion-line paint) ──────────────────────────
+ 
+-class _WishlistCanvas(QWidget):
+-    """Mirrors library_view.py's _LibraryCanvas: a plain positioning
+-    surface (tiles placed via setGeometry(), no QLayout) that forwards
+-    drag/drop events to its owner and paints whatever insertion index the
+-    owner computed. All actual reorder math lives on WishlistView."""
+-
+-    def __init__(self, owner: "WishlistView", parent=None):
+-        super().__init__(parent)
+-        self._owner = owner
+-        self.setAcceptDrops(True)
+-
+-    def dragEnterEvent(self, event):
+-        self._owner._on_canvas_drag_enter(event)
+-
+-    def dragMoveEvent(self, event):
+-        self._owner._on_canvas_drag_move(event)
+-
+-    def dragLeaveEvent(self, event):
+-        self._owner._on_canvas_drag_leave(event)
+-
+-    def dropEvent(self, event):
+-        self._owner._on_canvas_drop(event)
+-
+-    def paintEvent(self, event):
+-        super().paintEvent(event)
+-        self._owner._paint_drag_indicator(self)
++# Same drop-accepting positioning surface the Library grid uses.
++_WishlistCanvas = ReorderCanvas
+ 
+ 
+ # ── Main view ─────────────────────────────────────────────────────────────────
+@@ -636,24 +595,9 @@ class WishlistView(QWidget):
+     # library_view.py's collection-reorder drop math almost exactly.
+ 
+     def _drop_index_at(self, pos) -> int:
+-        if self._cols <= 0 or self._row_h <= 0 or not self._items:
+-            return 0
+-        x, y = pos.x(), pos.y()
+-
+-        total_rows = -(-len(self._items) // self._cols)
+-        row = int((y - self.MARGIN_TOP) // self._row_h)
+-        row = max(0, min(row, max(0, total_rows - 1)))
+-
+-        col_w = self.TILE_W + self.COL_SPACING
+-        rel_x = x - self.MARGIN_LEFT
+-        col_f = (rel_x / col_w) if col_w else 0.0
+-        col = int(col_f)
+-        frac = col_f - col
+-        insert_col = col + (1 if frac > 0.5 else 0)
+-        insert_col = max(0, min(insert_col, self._cols))
+-
+-        index = row * self._cols + insert_col
+-        return max(0, min(index, len(self._items)))
++        return drop_index_at(
++            pos, len(self._items), self._cols, self._row_h, self.TILE_W,
++            self.MARGIN_LEFT, self.MARGIN_TOP, self.COL_SPACING)
+ 
+     def _on_canvas_drag_enter(self, event):
+         if not event.mimeData().hasFormat(_WISHLIST_DRAG_MIME):
+@@ -696,17 +640,8 @@ class WishlistView(QWidget):
+             self.canvas.update()
+             return
+ 
+-        target_index = self._drop_index_at(event.position().toPoint())
+-        source_index = current_order.index(dragged_id)
+-        current_order.remove(dragged_id)
+-        # target_index was computed against the list WITH the dragged item
+-        # still in it — removing it shifts every later index down by one,
+-        # so a forward drag needs the same shift applied here (see
+-        # library_view.py's _on_canvas_drop() for the identical fix).
+-        if target_index > source_index:
+-            target_index -= 1
+-        target_index = max(0, min(target_index, len(current_order)))
+-        current_order.insert(target_index, dragged_id)
++        current_order = move_item(
++            current_order, dragged_id, self._drop_index_at(event.position().toPoint()))
+ 
+         wishlist_store.reorder_items(current_order)
+ 
+@@ -717,23 +652,10 @@ class WishlistView(QWidget):
+         self.changed.emit()
+ 
+     def _paint_drag_indicator(self, canvas_widget):
+-        if self._drag_insert_index is None or self._cols <= 0:
+-            return
+-        idx = self._drag_insert_index
+-        row = idx // self._cols
+-        col = idx % self._cols
+-        x = (self.MARGIN_LEFT + col * (self.TILE_W + self.COL_SPACING)
+-             - self.COL_SPACING // 2 - 1)
+-        y = self.MARGIN_TOP + row * self._row_h
+-
+-        painter = QPainter(canvas_widget)
+-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+-        pen = QPen(QColor(COLORS["accent"]))
+-        pen.setWidth(3)
+-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+-        painter.setPen(pen)
+-        painter.drawLine(x, y, x, y + self._tile_h)
+-        painter.end()
++        paint_insert_line(
++            canvas_widget, self._drag_insert_index, self._cols, self.TILE_W,
++            self._tile_h, self._row_h, self.MARGIN_LEFT, self.MARGIN_TOP,
++            self.COL_SPACING)
+ 
+     # ── Controller Support ────────────────────────────────────────────────
+ 

@@ -112,8 +112,3 @@ def prune_stale_addons(game_id: int, scan_started_at: str):
             DELETE FROM game_addons
             WHERE game_id = ? AND last_scanned < ?
         """, (game_id, scan_started_at))
-
-
-def delete_addon(addon_id: int):
-    with get_connection() as conn:
-        conn.execute("DELETE FROM game_addons WHERE id=?", (addon_id,))

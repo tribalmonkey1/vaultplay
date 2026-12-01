@@ -380,16 +380,6 @@ def get_next_check_delay_ms() -> Optional[int]:
     return max(0, remaining)
 
 
-def stamp_last_run_at():
-    """
-    Update version_check_last_run_at to now.
-    Called by VersionCheckWorker (already done inside its run()) but also
-    exposed here so MainWindow can stamp it before arming the next timer cycle.
-    """
-    db.set_setting("version_check_last_run_at",
-                   _utcnow().isoformat())
-
-
 def _count_all_trackers() -> int:
     """Return the total number of version_trackers rows (for first-run guard)."""
     try:

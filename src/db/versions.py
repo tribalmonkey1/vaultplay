@@ -501,39 +501,6 @@ def get_backfill_candidates_for_site(site_id: int) -> list:
         """, (site_id, site_id)).fetchall()
 
 
-# ── version_equivalences helpers (inert scaffolding for future current_version) ──
-
-def set_version_equivalence(game_id: int, plain_value: str, dotted_value: str):
-    """
-    Record that a specific plain build number corresponds to a specific
-    dotted version for this game. Upserts in place if the plain_value
-    already has a mapping (re-associating with a different dotted value).
-    Not used until the current_version feature is built.
-    """
-    with get_connection() as conn:
-        conn.execute("""
-            INSERT INTO version_equivalences (game_id, plain_value, dotted_value)
-            VALUES (?, ?, ?)
-            ON CONFLICT(game_id, plain_value) DO UPDATE SET
-                dotted_value = excluded.dotted_value
-        """, (game_id, plain_value, dotted_value))
-
-
-def get_dotted_equivalent_for_plain(game_id: int,
-                                     plain_value: str) -> Optional[str]:
-    """
-    Look up the confirmed dotted equivalent for a plain build number.
-    Returns the dotted_value string if found, or None.
-    Not used until the current_version feature is built.
-    """
-    with get_connection() as conn:
-        row = conn.execute("""
-            SELECT dotted_value FROM version_equivalences
-            WHERE game_id=? AND plain_value=?
-        """, (game_id, plain_value)).fetchone()
-        return row["dotted_value"] if row else None
-
-
 # ── NAS version helpers (metadata.current_version_*) ──────────────────────────
 # The base game's own detected version, refreshed on every scan — distinct
 # from installed_version_* on `installs` (what's actually installed right

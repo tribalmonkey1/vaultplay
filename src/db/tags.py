@@ -34,12 +34,6 @@ def resolve_tag_rename(name: str) -> str:
     return row["canonical"] if row else name
 
 
-def get_tag_by_name(name: str) -> Optional[sqlite3.Row]:
-    name = _normalize_tag_name(name)
-    with get_connection() as conn:
-        return conn.execute("SELECT * FROM tags WHERE name=?", (name,)).fetchone()
-
-
 def get_or_create_tag(name: str, *, auto_import: bool = False) -> Optional[sqlite3.Row]:
     """
     Resolve a tag by canonical name (via tag_renames), creating it if it

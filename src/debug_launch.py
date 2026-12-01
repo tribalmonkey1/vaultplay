@@ -48,7 +48,6 @@ if _parent not in _sys.path:
 
 import datetime
 import logging
-import os
 import re
 import subprocess
 import threading
@@ -63,15 +62,7 @@ _CHECK_EVERY_N_LINES = 50          # how often to check/enforce the cap while st
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
-def _config_dir() -> Path:
-    """Mirrors save_backup.py's _config_dir() — same env-var-first contract as
-    every other module that needs the VaultPlay config directory."""
-    env = os.environ.get("VAULTPLAY_CONFIG_DIR")
-    if env:
-        return Path(env)
-    p = Path.home() / ".config" / "vaultplay"
-    p.mkdir(parents=True, exist_ok=True)
-    return p
+from utils import config_dir as _config_dir
 
 
 def _logs_dir() -> Path:

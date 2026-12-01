@@ -41,24 +41,6 @@ def update_protondb(game_id: int, tier: str, recommended_proton: str,
               internal_id, counts_json))
 
 
-def reset_protondb_data():
-    """
-    Clear all stored ProtonDB data so the next refresh fetches everything fresh.
-    Called automatically by 'Refresh ProtonDB Data' before re-fetching.
-    Note: protondb_internal_id is intentionally preserved — old hashes remain
-    valid and save a counts.json fetch for games we've already resolved.
-    """
-    with get_connection() as conn:
-        conn.execute("""
-            UPDATE metadata
-            SET protondb_tier           = NULL,
-                recommended_proton      = NULL,
-                protondb_reports        = 0,
-                protondb_version_counts = NULL,
-                protondb_fetched_at     = NULL
-        """)
-
-
 def get_games_missing_protondb() -> list:
     """Return games that have a steam_app_id but no ProtonDB data yet."""
     with get_connection() as conn:

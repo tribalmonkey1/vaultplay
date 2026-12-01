@@ -229,15 +229,3 @@ def set_game_missing_from_nas(game_id: int, missing: bool):
             "UPDATE games SET missing_from_nas=? WHERE id=?",
             (1 if missing else 0, game_id)
         )
-
-
-def get_missing_games() -> list:
-    """Return games currently flagged missing_from_nas, for the Missing filter."""
-    with get_connection() as conn:
-        return conn.execute("""
-            SELECT g.*, COALESCE(m.title, g.display_name, g.folder_name) AS title
-            FROM games g
-            LEFT JOIN metadata m ON m.game_id = g.id
-            WHERE g.missing_from_nas = 1
-            ORDER BY title COLLATE NOCASE
-        """).fetchall()

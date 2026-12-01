@@ -49,10 +49,9 @@ from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit,
     QWidget, QFrame, QScrollArea
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QThread, QRunnable, QThreadPool, pyqtSlot, QObject
+from PyQt6.QtCore import Qt, pyqtSignal, QThread, QThreadPool
 from PyQt6.QtGui import QFont, QPixmap
 
-import metadata as meta_mod
 from ui.style import COLORS
 
 log = logging.getLogger(__name__)
@@ -62,27 +61,7 @@ _LABEL_BASE = "background: transparent; border: none;"
 _SOURCE_LABELS = {"steam": "Steam", "gog": "GOG", "youtube": "YouTube", "manual": "Manual"}
 
 
-# ── Async thumbnail loader — mirrors cover_art_picker_dialog.py's _ThumbLoader ──
-
-class _ThumbSignals(QObject):
-    loaded = pyqtSignal(str)   # local_path
-
-
-class _ThumbLoader(QRunnable):
-    def __init__(self, url: str):
-        super().__init__()
-        self.url = url
-        self.signals = _ThumbSignals()
-        self.setAutoDelete(True)
-
-    @pyqtSlot()
-    def run(self):
-        try:
-            path = meta_mod.download_art(self.url)
-            if path:
-                self.signals.loaded.emit(path)
-        except Exception as e:
-            log.debug("_ThumbLoader failed for %s: %s", self.url, e)
+from ui.art_field import ThumbLoader as _ThumbLoader   # noqa: E402
 
 
 # ── Background search worker ──────────────────────────────────────────────────

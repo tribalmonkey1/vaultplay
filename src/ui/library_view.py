@@ -41,6 +41,8 @@ if _parent not in _sys.path:
 
 from utils import utcnow as _utcnow
 from ui.widgets import NoScrollComboBox, scope_transparent
+from ui.grid_reorder import (ReorderCanvas, drop_index_at, move_item,
+                             paint_insert_line, start_tile_drag)
 from utils import safe_get as _safe_get
 import datetime
 import logging
@@ -57,10 +59,10 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import (
     Qt, pyqtSignal, QTimer, QRunnable, QThreadPool, pyqtSlot, QObject,
-    QPointF, QRectF, QPoint, QMimeData
+    QPointF, QRectF, QPoint
 )
 from PyQt6.QtGui import (QCursor,
-    QPixmap, QFont, QColor, QPainter, QPen, QBrush, QPolygonF, QDrag,
+    QPixmap, QFont, QColor, QPainter, QPen, QBrush, QPolygonF,
     QShortcut, QKeySequence
 )
 
@@ -1163,29 +1165,9 @@ class GameTile(QFrame):
         self.long_press_triggered.emit(self.game_id)
 
     def _start_drag(self):
-        """
-        Collections / Playlists — kick off a Qt drag carrying this tile's
-        game_id, with a semi-transparent grab of the tile itself as the
-        cursor's drag visual. Blocks (Qt pumps the event loop internally)
-        until the drag ends via a drop or Escape; the actual reorder work
-        happens on the drop side — see LibraryView._on_canvas_drop().
-        """
-        drag = QDrag(self)
-        mime = QMimeData()
-        mime.setData(_GAME_DRAG_MIME, str(self.game_id).encode("utf-8"))
-        drag.setMimeData(mime)
-
-        pixmap = self.grab()
-        ghost = QPixmap(pixmap.size())
-        ghost.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(ghost)
-        painter.setOpacity(0.72)
-        painter.drawPixmap(0, 0, pixmap)
-        painter.end()
-        drag.setPixmap(ghost)
-        drag.setHotSpot(QPoint(pixmap.width() // 2, pixmap.height() // 2))
-
-        drag.exec(Qt.DropAction.MoveAction)
+        """Collections / Playlists — drag this tile's game_id; the reorder
+        itself happens on the drop side (LibraryView._on_canvas_drop())."""
+        start_tile_drag(self, _GAME_DRAG_MIME, str(self.game_id).encode("utf-8"))
 
     def contextMenuEvent(self, event):
         if self._multi_select_active_fn and self._multi_select_active_fn():
@@ -1477,41 +1459,10 @@ class _HeaderRing(QWidget):
         p.end()
 
 
-class _LibraryCanvas(QWidget):
-    """
-    The virtualized grid's positioning surface (see LibraryView's class
-    docstring) — a plain QWidget with tiles positioned via setGeometry(),
-    no QLayout. Subclassed only so it can accept drops for in-collection
-    drag-and-drop reordering (Collections / Playlists' Lock B) and paint a
-    thin insertion-line indicator while a drag is over it.
-
-    All the actual reorder logic and grid geometry math stays on
-    LibraryView (the owner) — this class only forwards Qt drag/drop events
-    to it and renders whatever insertion index LibraryView computed, so
-    there's a single source of truth for column count, tile size, and
-    margins instead of duplicating that bookkeeping here.
-    """
-
-    def __init__(self, owner: "LibraryView", parent=None):
-        super().__init__(parent)
-        self._owner = owner
-        self.setAcceptDrops(True)
-
-    def dragEnterEvent(self, event):
-        self._owner._on_canvas_drag_enter(event)
-
-    def dragMoveEvent(self, event):
-        self._owner._on_canvas_drag_move(event)
-
-    def dragLeaveEvent(self, event):
-        self._owner._on_canvas_drag_leave(event)
-
-    def dropEvent(self, event):
-        self._owner._on_canvas_drop(event)
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        self._owner._paint_drag_indicator(self)
+# The virtualized grid's positioning surface (see LibraryView's docstring):
+# tiles are placed with setGeometry(), and drops are forwarded to LibraryView
+# for in-collection reordering.
+_LibraryCanvas = ReorderCanvas
 
 
 class LibraryView(QWidget):
@@ -2201,31 +2152,10 @@ class LibraryView(QWidget):
             tile.set_drag_enabled(enabled)
 
     def _drop_index_at(self, pos) -> int:
-        """
-        Map a canvas-local drop position to a grid index (row-major, same
-        numbering as self._filtered) representing 'insert before this
-        index'. Uses the horizontal midpoint of the nearest column to
-        decide insert-before vs. insert-after, so dropping on the left
-        half of a tile lands before it and the right half lands after —
-        the usual convention for this kind of reordering.
-        """
-        if self._cols <= 0 or self._row_h <= 0 or not self._filtered:
-            return 0
-        x, y = pos.x(), pos.y()
-
-        row = int((y - self.MARGIN_TOP) // self._row_h)
-        row = max(0, min(row, max(0, self._total_rows - 1)))
-
-        col_w = self._tile_w + self.COL_SPACING
-        rel_x = x - self.MARGIN_LEFT
-        col_f = (rel_x / col_w) if col_w else 0.0
-        col = int(col_f)
-        frac = col_f - col
-        insert_col = col + (1 if frac > 0.5 else 0)
-        insert_col = max(0, min(insert_col, self._cols))
-
-        index = row * self._cols + insert_col
-        return max(0, min(index, len(self._filtered)))
+        """Canvas position -> 'insert before this index' in self._filtered."""
+        return drop_index_at(
+            pos, len(self._filtered), self._cols, self._row_h, self._tile_w,
+            self.MARGIN_LEFT, self.MARGIN_TOP, self.COL_SPACING)
 
     def _on_canvas_drag_enter(self, event):
         if not self._collection_reorder_enabled() or not event.mimeData().hasFormat(_GAME_DRAG_MIME):
@@ -2278,18 +2208,8 @@ class LibraryView(QWidget):
             self.canvas.update()
             return
 
-        target_index = self._drop_index_at(event.position().toPoint())
-        source_index = current_order.index(dragged_game_id)
-        current_order.remove(dragged_game_id)
-        # target_index was computed against the list WITH the dragged item
-        # still in it (self._filtered's own numbering). Removing it shifts
-        # every later index down by one, so a target that was after the
-        # dragged item's original slot needs the same shift applied here —
-        # otherwise a drag-forward always lands one slot too far right.
-        if target_index > source_index:
-            target_index -= 1
-        target_index = max(0, min(target_index, len(current_order)))
-        current_order.insert(target_index, dragged_game_id)
+        current_order = move_item(
+            current_order, dragged_game_id, self._drop_index_at(event.position().toPoint()))
 
         self._persist_collection_reorder(collection_id, current_order)
 
@@ -2315,26 +2235,11 @@ class LibraryView(QWidget):
         db.reorder_games_in_collection(collection_id, result)
 
     def _paint_drag_indicator(self, canvas_widget):
-        """Thin accent-colored insertion line at self._drag_insert_index,
-        drawn by _LibraryCanvas.paintEvent(). No-op unless a drag is
-        currently over the canvas."""
-        if self._drag_insert_index is None or self._cols <= 0:
-            return
-        idx = self._drag_insert_index
-        row = idx // self._cols
-        col = idx % self._cols
-        x = (self.MARGIN_LEFT + col * (self._tile_w + self.COL_SPACING)
-             - self.COL_SPACING // 2 - 1)
-        y = self.MARGIN_TOP + row * self._row_h
-
-        painter = QPainter(canvas_widget)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pen = QPen(QColor(COLORS["accent"]))
-        pen.setWidth(3)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        painter.setPen(pen)
-        painter.drawLine(x, y, x, y + self._tile_h)
-        painter.end()
+        """Insertion line while a drag is over the canvas (see ReorderCanvas)."""
+        paint_insert_line(
+            canvas_widget, self._drag_insert_index, self._cols, self._tile_w,
+            self._tile_h, self._row_h, self.MARGIN_LEFT, self.MARGIN_TOP,
+            self.COL_SPACING)
 
     def _update_autoscroll(self, pos_in_canvas):
         """Start/stop/redirect the autoscroll timer based on how close the

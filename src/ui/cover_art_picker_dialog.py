@@ -43,7 +43,7 @@ from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit,
     QWidget, QFrame, QScrollArea, QGridLayout
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QThread, QRunnable, QThreadPool, pyqtSlot, QObject
+from PyQt6.QtCore import Qt, pyqtSignal, QThread, QThreadPool
 from PyQt6.QtGui import QFont, QPixmap
 
 import metadata as meta_mod
@@ -88,30 +88,7 @@ class _SearchWorker(QThread):
         self.done.emit(result)
 
 
-class _ThumbSignals(QObject):
-    loaded = pyqtSignal(str, str)   # url, local_path
-
-
-class _ThumbLoader(QRunnable):
-    """Background download+cache of one grid thumbnail or the preview image.
-    Mirrors the ImageLoader pattern used throughout the app (library_view.py,
-    edit_metadata_dialog.py) — reuses metadata.download_art()'s local cache
-    so re-opening the picker for the same game doesn't re-download."""
-
-    def __init__(self, url: str):
-        super().__init__()
-        self.url = url
-        self.signals = _ThumbSignals()
-        self.setAutoDelete(True)
-
-    @pyqtSlot()
-    def run(self):
-        try:
-            path = meta_mod.download_art(self.url)
-            if path:
-                self.signals.loaded.emit(self.url, path)
-        except Exception as e:
-            log.debug("_ThumbLoader failed for %s: %s", self.url, e)
+from ui.art_field import ThumbLoader as _ThumbLoader   # noqa: E402
 
 
 # ── Grid thumbnail widget ──────────────────────────────────────────────────────
@@ -395,7 +372,7 @@ class CoverArtPickerDialog(QDialog):
             self.grid_layout.addWidget(thumb, idx // cols, idx % cols)
 
             loader = _ThumbLoader(image.get("thumb") or image.get("url"))
-            loader.signals.loaded.connect(
+            loader.signals.loaded_for.connect(
                 lambda url, path, t=thumb: self._on_thumb_loaded(t, path))
             self._pool.start(loader)
 
@@ -418,7 +395,7 @@ class CoverArtPickerDialog(QDialog):
 
         self.preview_label.setText("Loading…")
         loader = _ThumbLoader(image.get("url"))
-        loader.signals.loaded.connect(self._on_preview_loaded)
+        loader.signals.loaded_for.connect(self._on_preview_loaded)
         self._pool.start(loader)
 
     def _on_preview_loaded(self, url: str, local_path: str):

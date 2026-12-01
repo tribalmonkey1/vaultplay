@@ -113,11 +113,6 @@ for _pid in EMULATOR_PLATFORMS:
                                "extensions": [], "note": ""})
 
 
-def emulator_name(platform: str) -> str:
-    """Name of the emulator the spec assigns to this platform ('' if none)."""
-    return DEFAULTS.get(platform, {}).get("emulator", "")
-
-
 def default_extensions(platform: str) -> List[str]:
     return list(DEFAULTS.get(platform, {}).get("extensions", []))
 
@@ -300,10 +295,6 @@ for _pid in EMULATOR_PLATFORMS:
     CATALOG.setdefault(_pid, [])
 
 
-def catalog_for(platform: str) -> List[dict]:
-    return list(CATALOG.get(platform, []))
-
-
 def choices_for(platform: str) -> List[tuple]:
     """[(emulator_id, label), ...] for the dropdown: a 'not chosen' row, every
     catalog emulator, then 'Custom...'."""
@@ -336,13 +327,6 @@ def default_emulator_id(platform: str) -> str:
         if e["name"] == name:
             return e["id"]
     return NONE
-
-
-def choice_label(platform: str, emulator_id: Optional[str]) -> str:
-    for cid, label in choices_for(platform):
-        if cid == (emulator_id or NONE):
-            return label
-    return "Not chosen"
 
 
 def choice_note(platform: str, emulator_id: Optional[str]) -> str:

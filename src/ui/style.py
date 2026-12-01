@@ -209,13 +209,3 @@ def preselect_first_action(menu) -> None:
         if a.isEnabled() and not a.isSeparator() and a.text():
             menu.setActiveAction(a)
             return
-
-
-def card_style() -> str:
-    return f"""
-        QFrame {{
-            background: {COLORS['surface']};
-            border: 1px solid {COLORS['border']};
-            border-radius: 12px;
-        }}
-    """

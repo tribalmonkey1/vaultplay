@@ -506,16 +506,6 @@ def _ytdlp_cli_search(exe: str, query: str, n: int = 5) -> list:
     return entries
 
 
-def ytdlp_available() -> bool:
-    """True if yt-dlp is usable either as an importable module or as an
-    executable on the system (the YouTube fallback tier needs one)."""
-    try:
-        import yt_dlp  # noqa: F401
-        return True
-    except ImportError:
-        return _find_ytdlp_cli() is not None
-
-
 def search_youtube_candidates(title: str, developer: str = "",
                               publisher: str = "") -> list:
     """

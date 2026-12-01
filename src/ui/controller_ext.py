@@ -386,7 +386,6 @@ class ControllerExt(QObject):
     def open_osk(self, target):
         if _alive(self.osk):
             return
-        parent = QApplication.activeModalWidget() or self.mw
         self.osk = OSK(target, self.mw, anchor=self.mw)
         self.osk.closed.connect(self._osk_closed)
         self.osk.popup_show()

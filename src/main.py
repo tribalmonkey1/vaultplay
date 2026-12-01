@@ -99,7 +99,7 @@ from ui.main_window import MainWindow
 
 def _load_app_icon():
     """
-    Build the application QIcon from the assets folder (icon_12/32/48/128 +
+    Build the application QIcon from the assets folder (icon_16/32/48/128 +
     icon.png at 256). Searches the AppImage layout first, then a flattened
     layout, then the source checkout (vaultplay/assets next to vaultplay/src).
     Returns an empty QIcon (and logs a warning) if nothing is found.
@@ -121,7 +121,7 @@ def _load_app_icon():
     for d in candidates:
         if (d / "icon.png").exists():
             icon = QIcon()
-            for name in ("icon_12.png", "icon_32.png", "icon_48.png",
+            for name in ("icon_16.png", "icon_32.png", "icon_48.png",
                          "icon_128.png", "icon.png"):
                 p = d / name
                 if p.exists():

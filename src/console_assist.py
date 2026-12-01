@@ -167,7 +167,6 @@ def describe(platform: str, path) -> Optional[dict]:
                     "unreadable": True}
         high = tid >> 32
         game = high in (0x00040000, 0x00040010)
-        base = (tid & 0xFFFFFFFF) if game else None
         kind = {0x0004000E: "update", 0x0004008C: "DLC"}.get(high, "")
         target = _3ds_launch(tid if game else (0x00040000 << 32 | (tid & 0xFFFFFFFF)))
         if not game:
@@ -217,7 +216,6 @@ def complete(game_id: int, assist: dict, dest) -> dict:
     """Record the install once the main title is in the emulator."""
     refresh(assist)
     main = main_item(assist)
-    plat = assist["platform"]
     if main is None:
         launch = next((i.get("launch") for i in assist["items"] if i.get("launch")), None)
     else:

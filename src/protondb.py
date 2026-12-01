@@ -56,7 +56,6 @@ if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 # ─────────────────────────────────────────────────────────────────────────────
 
-import json
 import os
 import re
 import logging
@@ -630,15 +629,6 @@ def find_version_value_for_binary(wine_bin: str) -> Optional[str]:
     return None
 
 
-def is_version_installed(canonical_key: str) -> bool:
-    """
-    Check whether a canonical version key (from ProtonDB reports) maps to
-    any currently installed version.
-    """
-    installed = get_versions_for_ui()
-    return match_to_installed(canonical_key, installed) is not None
-
-
 # ── Version matching ──────────────────────────────────────────────────────────
 
 def match_to_installed(recommended_version: str,
@@ -1022,43 +1012,3 @@ def fetch_and_store_batch(game_ids: list) -> int:
             updated += 1
         time.sleep(0.05)
     return updated
-
-
-# ── Convenience: load stored version counts for UI ───────────────────────────
-
-def get_version_counts_for_game(game_id: int) -> dict:
-    """
-    Load the stored protondb_version_counts JSON for a game from DB.
-    Returns dict {canonical_key: count} with __sample__ stripped out.
-    """
-    try:
-        game = db.get_game(game_id)
-        if not game:
-            return {}
-        raw = game["protondb_version_counts"]
-        if raw:
-            data = json.loads(raw)
-            data.pop("__sample__", None)
-            return data
-    except (KeyError, IndexError, json.JSONDecodeError, Exception):
-        pass
-    return {}
-
-
-def get_sample_size_for_game(game_id: int) -> int:
-    """
-    Return the number of reports sampled when building version counts.
-    Stored as __sample__ inside protondb_version_counts JSON.
-    Returns 0 if not available.
-    """
-    try:
-        game = db.get_game(game_id)
-        if not game:
-            return 0
-        raw = game["protondb_version_counts"]
-        if raw:
-            data = json.loads(raw)
-            return int(data.get("__sample__", 0))
-    except (KeyError, IndexError, json.JSONDecodeError, Exception):
-        pass
-    return 0

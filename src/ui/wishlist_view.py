@@ -10,14 +10,11 @@ badge, no favorite star, no "Now Playing" overlay) and NOT virtualized
 the way library_view.py's grid is, since wishlist lists are expected to
 be small.
 
-Drag-and-drop reorder reuses the exact QDrag/QMimeData +
-insertion-line-indicator pattern already built for Collections' Lock B in
-library_view.py (new MIME type, same interaction shape) — see
-_WishlistCanvas / _drop_index_at / _paint_drag_indicator below, which
-mirror LibraryView's _LibraryCanvas / _drop_index_at / _paint_drag_indicator
-almost exactly, just without the "is this collection locked" gate (whole
-Wishlist grid is always reorderable — priority order is the only order
-this view has, per spec).
+Drag-and-drop reorder uses ui/grid_reorder.py, the same canvas, drop-index
+math and insertion-line indicator as the Library's in-collection reorder
+(own MIME type, and no "is this collection locked" gate: the whole Wishlist
+grid is always reorderable, since priority order is the only order this
+view has, per spec).
 
 Since the backing store is a shared NAS file another machine may also be
 editing (see wishlist_store.py), this view polls wishlist.json's mtime
@@ -59,14 +56,15 @@ from PyQt6.QtWidgets import (
     QFrame, QMenu, QMessageBox
 )
 from PyQt6.QtCore import (
-    Qt, pyqtSignal, QTimer, QRunnable, QThreadPool, pyqtSlot, QObject, QPoint,
-    QMimeData
+    Qt, pyqtSignal, QTimer, QRunnable, QThreadPool, pyqtSlot, QObject, QPoint
 )
-from PyQt6.QtGui import QPixmap, QFont, QColor, QPainter, QPen, QDrag
+from PyQt6.QtGui import QPixmap, QFont
 
 import metadata as meta_mod
 import wishlist_store
 from ui.style import COLORS, accent_button_style
+from ui.grid_reorder import (ReorderCanvas, drop_index_at, move_item,
+                             paint_insert_line, start_tile_drag)
 from ui.wishlist_dialog import WishlistItemDialog
 from ui.wishlist_restore_dialog import WishlistRestoreDialog
 
@@ -239,22 +237,7 @@ class WishlistTile(QFrame):
         self._press_pos = None
 
     def _start_drag(self):
-        drag = QDrag(self)
-        mime = QMimeData()
-        mime.setData(_WISHLIST_DRAG_MIME, self.item_id.encode("utf-8"))
-        drag.setMimeData(mime)
-
-        pixmap = self.grab()
-        ghost = QPixmap(pixmap.size())
-        ghost.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(ghost)
-        painter.setOpacity(0.72)
-        painter.drawPixmap(0, 0, pixmap)
-        painter.end()
-        drag.setPixmap(ghost)
-        drag.setHotSpot(QPoint(pixmap.width() // 2, pixmap.height() // 2))
-
-        drag.exec(Qt.DropAction.MoveAction)
+        start_tile_drag(self, _WISHLIST_DRAG_MIME, self.item_id.encode("utf-8"))
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
@@ -282,32 +265,8 @@ class WishlistTile(QFrame):
 
 # ── Canvas (drag/drop target + insertion-line paint) ──────────────────────────
 
-class _WishlistCanvas(QWidget):
-    """Mirrors library_view.py's _LibraryCanvas: a plain positioning
-    surface (tiles placed via setGeometry(), no QLayout) that forwards
-    drag/drop events to its owner and paints whatever insertion index the
-    owner computed. All actual reorder math lives on WishlistView."""
-
-    def __init__(self, owner: "WishlistView", parent=None):
-        super().__init__(parent)
-        self._owner = owner
-        self.setAcceptDrops(True)
-
-    def dragEnterEvent(self, event):
-        self._owner._on_canvas_drag_enter(event)
-
-    def dragMoveEvent(self, event):
-        self._owner._on_canvas_drag_move(event)
-
-    def dragLeaveEvent(self, event):
-        self._owner._on_canvas_drag_leave(event)
-
-    def dropEvent(self, event):
-        self._owner._on_canvas_drop(event)
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        self._owner._paint_drag_indicator(self)
+# Same drop-accepting positioning surface the Library grid uses.
+_WishlistCanvas = ReorderCanvas
 
 
 # ── Main view ─────────────────────────────────────────────────────────────────
@@ -636,24 +595,9 @@ class WishlistView(QWidget):
     # library_view.py's collection-reorder drop math almost exactly.
 
     def _drop_index_at(self, pos) -> int:
-        if self._cols <= 0 or self._row_h <= 0 or not self._items:
-            return 0
-        x, y = pos.x(), pos.y()
-
-        total_rows = -(-len(self._items) // self._cols)
-        row = int((y - self.MARGIN_TOP) // self._row_h)
-        row = max(0, min(row, max(0, total_rows - 1)))
-
-        col_w = self.TILE_W + self.COL_SPACING
-        rel_x = x - self.MARGIN_LEFT
-        col_f = (rel_x / col_w) if col_w else 0.0
-        col = int(col_f)
-        frac = col_f - col
-        insert_col = col + (1 if frac > 0.5 else 0)
-        insert_col = max(0, min(insert_col, self._cols))
-
-        index = row * self._cols + insert_col
-        return max(0, min(index, len(self._items)))
+        return drop_index_at(
+            pos, len(self._items), self._cols, self._row_h, self.TILE_W,
+            self.MARGIN_LEFT, self.MARGIN_TOP, self.COL_SPACING)
 
     def _on_canvas_drag_enter(self, event):
         if not event.mimeData().hasFormat(_WISHLIST_DRAG_MIME):
@@ -696,17 +640,8 @@ class WishlistView(QWidget):
             self.canvas.update()
             return
 
-        target_index = self._drop_index_at(event.position().toPoint())
-        source_index = current_order.index(dragged_id)
-        current_order.remove(dragged_id)
-        # target_index was computed against the list WITH the dragged item
-        # still in it — removing it shifts every later index down by one,
-        # so a forward drag needs the same shift applied here (see
-        # library_view.py's _on_canvas_drop() for the identical fix).
-        if target_index > source_index:
-            target_index -= 1
-        target_index = max(0, min(target_index, len(current_order)))
-        current_order.insert(target_index, dragged_id)
+        current_order = move_item(
+            current_order, dragged_id, self._drop_index_at(event.position().toPoint()))
 
         wishlist_store.reorder_items(current_order)
 
@@ -717,23 +652,10 @@ class WishlistView(QWidget):
         self.changed.emit()
 
     def _paint_drag_indicator(self, canvas_widget):
-        if self._drag_insert_index is None or self._cols <= 0:
-            return
-        idx = self._drag_insert_index
-        row = idx // self._cols
-        col = idx % self._cols
-        x = (self.MARGIN_LEFT + col * (self.TILE_W + self.COL_SPACING)
-             - self.COL_SPACING // 2 - 1)
-        y = self.MARGIN_TOP + row * self._row_h
-
-        painter = QPainter(canvas_widget)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pen = QPen(QColor(COLORS["accent"]))
-        pen.setWidth(3)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        painter.setPen(pen)
-        painter.drawLine(x, y, x, y + self._tile_h)
-        painter.end()
+        paint_insert_line(
+            canvas_widget, self._drag_insert_index, self._cols, self.TILE_W,
+            self._tile_h, self._row_h, self.MARGIN_LEFT, self.MARGIN_TOP,
+            self.COL_SPACING)
 
     # ── Controller Support ────────────────────────────────────────────────
 
