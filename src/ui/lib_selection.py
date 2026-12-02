@@ -223,7 +223,7 @@ class LibrarySelectionMixin:
         menu.addSeparator()
         status_menu = menu.addMenu("✓  Set Completion Status")
         status_actions = {}
-        for value, label in COMPLETION_FILTER_OPTIONS[1:]:   # skip "All Statuses"
+        for label, value in COMPLETION_FILTER_OPTIONS[1:]:   # skip "All Statuses"
             act = status_menu.addAction(label)
             status_actions[act] = value
 

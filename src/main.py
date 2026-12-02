@@ -133,7 +133,18 @@ def _load_app_icon():
     return QIcon()
 
 
+def _log_unhandled(exc_type, exc, tb):
+    """An exception escaping a Qt slot makes PyQt6 abort the whole process
+    unless sys.excepthook is replaced. Log it (with traceback) and keep the
+    app running instead — one broken button shouldn't take the session down."""
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc, tb)
+        return
+    log.error("Unhandled exception", exc_info=(exc_type, exc, tb))
+
+
 def main():
+    sys.excepthook = _log_unhandled
     _print_system_info()
     _log_phase("main() start")
 

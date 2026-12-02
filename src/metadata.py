@@ -32,8 +32,11 @@ except Exception:
 # Single shared HTTP session with strict pool limits
 SESSION = requests.Session()
 SESSION.headers["User-Agent"] = "VaultPlay/1.0"
+# Cover art downloads run on up to 8 threads at once (LibraryView's thread
+# pool); a smaller pool makes urllib3 discard connections ("Connection pool
+# is full") and pay a new TLS handshake for each extra download.
 _adapter = requests.adapters.HTTPAdapter(
-    pool_connections=2, pool_maxsize=2, max_retries=1
+    pool_connections=4, pool_maxsize=8, max_retries=1
 )
 SESSION.mount("https://", _adapter)
 SESSION.mount("http://", _adapter)

@@ -134,7 +134,10 @@ class LibraryGridMixin:
         tile.hide()
         tile.set_focused(False)
         self._tiles_by_game_id.pop(tile.game_id, None)
-        if len(self._tile_pool) < self._TILE_POOL_MAX:
+        # A tile's size is fixed when it's built, so one built for another tile
+        # size must never be pooled (after a tile-size change the old on-screen
+        # tiles are released here, after _rebuild() has already emptied the pool).
+        if tile.tile_width == self._tile_w and len(self._tile_pool) < self._TILE_POOL_MAX:
             self._tile_pool.append(tile)
         else:
             tile.deleteLater()
@@ -195,8 +198,13 @@ class LibraryGridMixin:
                 continue
             game = self._filtered[idx]
 
-            if self._tile_pool:
+            tile = None
+            while self._tile_pool and tile is None:
                 tile = self._tile_pool.pop()
+                if tile.tile_width != self._tile_w:   # built for another size
+                    tile.deleteLater()
+                    tile = None
+            if tile is not None:
                 tile._apply_game(game)
             else:
                 tile = GameTile(game, self._tile_w, parent=self.canvas,
