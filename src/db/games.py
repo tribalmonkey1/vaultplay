@@ -319,6 +319,59 @@ def clear_match_extras(game_id: int) -> None:
             WHERE game_id=?""", (game_id,))
 
 
+# ── Platform copies (one tile, several platform folders) ──────────────────────
+# The library shows copies of the same game in different platform folders
+# (PC + PSP "Ys SEVEN") as one tile, grouped by gamematch.group_key of the
+# title. Facts about the game itself are shared between them when edited;
+# art, Steam App ID and trailer stay per copy.
+
+SHARED_INFO_FIELDS = ("title", "description", "developer", "publisher",
+                      "ip_holder", "release_date", "genres")
+
+
+def get_platform_copies(game_id: int) -> list:
+    """The same game's copies in OTHER platform folders, as
+    [(game_id, category)] — what the library merges into this game's tile."""
+    import gamematch
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT g.id, g.category,
+                   COALESCE(m.title, g.display_name, g.folder_name) AS title
+            FROM games g LEFT JOIN metadata m ON m.game_id = g.id""").fetchall()
+    me = next((r for r in rows if r["id"] == game_id), None)
+    if me is None:
+        return []
+    key = gamematch.group_key(me["title"] or "")
+    if not key:
+        return []
+    return [(r["id"], r["category"]) for r in rows
+            if r["id"] != game_id and (r["category"] or "") != (me["category"] or "")
+            and gamematch.group_key(r["title"] or "") == key]
+
+
+def share_game_info(game_ids: list, data: dict, sort_name: Optional[str]) -> None:
+    """Copy the shared facts (SHARED_INFO_FIELDS + sort name) onto other
+    copies, marking them hand-edited like the copy the user edited. Art,
+    Steam App ID, trailer and everything else are left as they are."""
+    vals = {f: data.get(f) for f in SHARED_INFO_FIELDS}
+    if isinstance(vals["genres"], list):
+        vals["genres"] = json.dumps(vals["genres"])
+    cols = ", ".join(SHARED_INFO_FIELDS)
+    marks = ", ".join(":" + f for f in SHARED_INFO_FIELDS)
+    sets = ", ".join(f"{f} = excluded.{f}" for f in SHARED_INFO_FIELDS)
+    with get_connection() as conn:
+        for gid in game_ids:
+            conn.execute(f"""
+                INSERT INTO metadata (game_id, {cols}) VALUES (:game_id, {marks})
+                ON CONFLICT(game_id) DO UPDATE SET {sets}, user_edited = 1""",
+                {**vals, "game_id": gid})
+            conn.execute("UPDATE metadata SET user_edited = 1 WHERE game_id = ?", (gid,))
+            conn.execute("""
+                INSERT INTO game_state (game_id, sort_name) VALUES (?, ?)
+                ON CONFLICT(game_id) DO UPDATE SET sort_name = excluded.sort_name""",
+                (gid, sort_name))
+
+
 def set_metadata_user_edited(game_id: int, edited: bool) -> None:
     with get_connection() as conn:
         conn.execute("UPDATE metadata SET user_edited=? WHERE game_id=?",

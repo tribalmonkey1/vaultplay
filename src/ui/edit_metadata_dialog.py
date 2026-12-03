@@ -66,7 +66,7 @@ from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit,
     QTextEdit, QWidget, QFrame, QScrollArea, QFileDialog, QMessageBox,
     QButtonGroup, QRadioButton, QListWidget, QListWidgetItem,
-    QAbstractItemView, QInputDialog
+    QAbstractItemView, QInputDialog, QCheckBox
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QThread, QSize, QThreadPool
 from PyQt6.QtGui import QFont, QPixmap, QIcon
@@ -637,6 +637,23 @@ class EditMetadataDialog(QDialog):
         self.genres_edit = QLineEdit(", ".join(genres_list))
         self.genres_edit.setPlaceholderText("Action, RPG, Adventure")
         basic_box.add(_field_row("Genres", self.genres_edit))
+
+        # Same game in other platform folders (one tile in the library):
+        # facts about the game are saved to every copy.
+        self._copies = db.get_platform_copies(game_id)
+        self.share_chk = None
+        if self._copies:
+            labels = {c["folder_name"]: (c["display_name"] or c["folder_name"])
+                      for c in db.get_all_categories()}
+            names = ", ".join(sorted({labels.get(cat, cat or "?") for _i, cat in self._copies}))
+            self.share_chk = QCheckBox(f"Also apply to the {names} "
+                                       f"cop{'ies' if len(self._copies) > 1 else 'y'}")
+            self.share_chk.setChecked(True)
+            self.share_chk.setToolTip(
+                "Title, sort name, developer, publisher, IP holder, release date, "
+                "genres and description are saved to every platform copy of this "
+                "game. Art, Steam App ID and trailer stay separate for each copy.")
+            basic_box.add(self.share_chk)
         body_l.addWidget(basic_box)
 
         # ── Description ───────────────────────────────────────────────────────
@@ -866,6 +883,11 @@ class EditMetadataDialog(QDialog):
             if reply != QMessageBox.StandardButton.Yes:
                 return
             db.set_sort_name(self._game_id, sort_name)
+            if self._sharing():
+                # this copy's form edits are replaced by the refetch, so only
+                # the sort name (kept here too) goes to the other copies
+                for gid, _cat in self._copies:
+                    db.set_sort_name(gid, sort_name)
             # A trailer picked THIS session must survive the refetch below —
             # fetch_metadata_for_game()'s trailer-detection hook already
             # checks trailer_manual_override and skips auto-detection when
@@ -912,6 +934,8 @@ class EditMetadataDialog(QDialog):
         }
         db.upsert_metadata(self._game_id, metadata_dict)
         db.set_sort_name(self._game_id, sort_name)
+        if self._sharing():
+            db.share_game_info([g for g, _c in self._copies], metadata_dict, sort_name)
         # Only write the trailer back if the user actually touched the
         # picker this session — a save where this section was never opened
         # must leave whatever's already stored exactly as it was, whether
@@ -920,6 +944,9 @@ class EditMetadataDialog(QDialog):
             db.set_trailer(self._game_id, self._trailer_url,
                            self._trailer_source, manual_override=self._trailer_manual)
         self._finish_save()
+
+    def _sharing(self) -> bool:
+        return bool(self._copies) and self.share_chk is not None and self.share_chk.isChecked()
 
     def _start_refetch(self, new_app_id: int):
         self.save_btn.setEnabled(False)

@@ -56,6 +56,9 @@ from db.categories import (
     upsert_category_safe,
 )  # noqa: F401
 from db.games import (
+    SHARED_INFO_FIELDS,
+    get_platform_copies,
+    share_game_info,
     get_metadata_match,
     clear_match_extras,
     set_metadata_user_edited,
