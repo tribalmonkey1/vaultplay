@@ -5,6 +5,7 @@ from PyQt6.QtGui import QCursor
 import logging
 import db
 import platforms
+import gamematch
 from ui.style import menu_style, preselect_first_action
 from ui.lib_filter import FilterState
 from ui.lib_filter import SORT_OPTIONS_STANDARD
@@ -65,7 +66,8 @@ class LibrarySortFilterMixin:
         is required.
         """
         def title_key(g):
-            return (_safe_get(g, "sort_key") or _safe_get(g, "title") or "").lower()
+            # sequels in number order: "Ys SEVEN", "Ys VIII", "Ys IX", "Ys X"
+            return gamematch.sort_title(_safe_get(g, "sort_key") or _safe_get(g, "title") or "")
 
         if sort_key == "az":
             return sorted(games, key=title_key)

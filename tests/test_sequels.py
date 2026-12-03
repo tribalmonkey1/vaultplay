@@ -57,5 +57,41 @@ check("saved tracker: redirected → error", (r["status"], "different game" in (
 vc.SESSION.get = lambda url, **k: R("https://x.com/ys-vii-pc/")
 r = vc.check_tracker({"id": None, "source_url": "https://x.com/ys-vii"}, is_formula_site=True)
 check("same game redirect still read", (r["status"], r["dotted_version"]), ("ok", "20.2"))
+# A–Z sort: sequels in number order however they're written
+titles = ["Ys X: Nordics", "Ys: Memories of Celceta", "Ys IX: Monstrum Nox", "Ys VIII: Lacrimosa of DANA",
+          "Ys SEVEN", "Ys Origin", "Ys I & II Chronicles+", "Final Fantasy X-2", "Final Fantasy X",
+          "Final Fantasy IX", "Final Fantasy V", "Mega Man X", "Mega Man 2", "Two Worlds II", "Two Worlds",
+          "Civ II", "Half-Life 2", "Half-Life", "Grand Theft Auto V", "Grand Theft Auto IV"]
+check("sort order", sorted(titles, key=g.sort_title), [
+    "Civ II", "Final Fantasy V", "Final Fantasy IX", "Final Fantasy X", "Final Fantasy X-2",
+    "Grand Theft Auto IV", "Grand Theft Auto V", "Half-Life", "Half-Life 2", "Mega Man 2", "Mega Man X",
+    "Two Worlds", "Two Worlds II", "Ys I & II Chronicles+", "Ys SEVEN", "Ys VIII: Lacrimosa of DANA",
+    "Ys IX: Monstrum Nox", "Ys X: Nordics", "Ys Origin", "Ys: Memories of Celceta"])
+check("Civ stays a word", g.sort_title("Sid Meier's Civ VI"), "sid meier's civ 0006")
+check("Mega Man X stays X", g.sort_title("Mega Man X: Command Mission"), "mega man x: command mission")
+
+# metadata: a typo in the folder name, the archive has it right → search that too
+import tempfile
+_t = tempfile.mkdtemp(); os.environ.update(VAULTPLAY_CONFIG_DIR=_t, VAULTPLAY_DB_PATH=_t + "/v.db", HOME=_t)
+import db; db.init_db()
+import metadata as md
+check("archive name used for a folder typo",
+      md._archive_search_name({"archive_name": "game-ys.ix.monstrum.nox-(56082).rar"}, "Ys IX Monstrum Pox"),
+      "ys ix monstrum nox")
+check("archive name not used when it's the same", md._archive_search_name(
+      {"archive_name": "game-ys.ix.monstrum.nox-(56082).rar"}, "Ys IX Monstrum Nox"), None)
+check("generic archive name never used", md._archive_search_name({"archive_name": "data.rar"}, "Hollow Knight"), None)
+db.upsert_category("PC", "PC")
+gid = db.upsert_game("Ys IX Monstrum Pox-(56082)", "/nas/PC/Ys/Ys IX Monstrum Pox-(56082)", "Ys IX Monstrum Pox",
+                     "rar", "game-ys.ix.monstrum.nox-(56082).rar", 1, "installer", "PC")
+asked = []
+md.sgdb_search = lambda name, key: (asked.append(name), {"id": 9, "name": "Ys IX: Monstrum Nox"} if "nox" in name.lower() else None)[1]
+md.sgdb_get_art = lambda *a: {"cover_url": "c"}
+md.steam_search_app_id = lambda *a, **k: None
+db.set_setting("trailer_auto_fetch", "false"); db.set_setting("steam_store_auto_fill", "false")
+check("fetch saved", md.fetch_metadata_for_game(gid, "K", "", "", "alternate"), True)
+check("searched folder name first, then archive name", asked, ["Ys IX Monstrum Pox", "ys ix monstrum nox"])
+check("matched Ys IX: Monstrum Nox", db.get_game(gid)["title"], "Ys IX: Monstrum Nox")
+
 print("ALL PASS" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)

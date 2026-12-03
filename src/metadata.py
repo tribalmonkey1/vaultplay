@@ -669,14 +669,16 @@ def fetch_metadata_for_game(game_id: int, sgdb_key: str, igdb_id_key: str,
     if not search_name:
         search_name = game["display_name"] or game["folder_name"]
     category = game["category"] if "category" in game.keys() else None
+    alt_name = _archive_search_name(game, search_name)
 
     old = db.get_metadata_match(game_id)    # the previous match, if any
     metadata: dict = {}
     if sgdb_key:
-        _meta_from_sgdb(metadata, search_name, sgdb_key, style_pref, force_steam_app_id)
+        _meta_from_sgdb(metadata, search_name, sgdb_key, style_pref, force_steam_app_id,
+                        alt_name)
     if igdb_id_key and igdb_secret:
         _meta_from_igdb(metadata, search_name, category, igdb_id_key, igdb_secret,
-                        force_steam_app_id)
+                        force_steam_app_id, alt_name)
     _meta_fill_gaps(metadata, search_name, category, force_steam_app_id)
 
     changed = _match_changed(old, metadata, sgdb_key)
@@ -712,11 +714,39 @@ def fetch_metadata_for_game(game_id: int, sgdb_key: str, igdb_id_key: str,
 
 # ── fetch_metadata_for_game() steps ───────────────────────────────────────────
 
+def _archive_search_name(game, search_name: str) -> Optional[str]:
+    """The game's main archive name, cleaned like a folder name, as a second
+    name to search when the folder name finds nothing — e.g. a typo in the
+    folder ("Ys IX Monstrum Pox") but not in the archive
+    ("game-ys.ix.monstrum.nox-(56082).rar"). Only when it's a different but
+    close name (shares most of the words), so a generic "data.rar" can never
+    pull in an unrelated game."""
+    from scanner import clean_folder_name
+    import gamematch
+    try:
+        archive = game["archive_name"] or ""
+    except (KeyError, IndexError):
+        return None
+    stem = re.sub(r"\.[A-Za-z0-9]{1,4}$", "", archive)         # .rar / .7z / .zip
+    stem = re.sub(r"\.part\d+$", "", stem, flags=re.I)         # multi-part sets
+    alt = clean_folder_name(stem) if stem else ""
+    if not alt or gamematch.search_keys(alt) == gamematch.search_keys(search_name):
+        return None
+    if gamematch.title_match_score(search_name, alt) < 0.5:
+        return None
+    return alt
+
+
 def _meta_from_sgdb(metadata: dict, search_name: str, sgdb_key: str,
-                    style_pref: str, force_steam_app_id):
+                    style_pref: str, force_steam_app_id, alt_name: Optional[str] = None):
     """SteamGridDB: id, name, art; plus the Steam App ID via Steam's store
-    search (SGDB's API doesn't expose it)."""
+    search (SGDB's API doesn't expose it). alt_name (the archive's name) is
+    searched only if search_name finds nothing."""
     match = sgdb_search(search_name, sgdb_key)
+    if not match and alt_name:
+        match = sgdb_search(alt_name, sgdb_key)
+        if match:
+            log.info("SGDB: '%s' found by its archive name '%s'", search_name, alt_name)
     if not match:
         log.info("No SGDB match for '%s'", search_name)
         return
@@ -738,7 +768,7 @@ def _meta_from_sgdb(metadata: dict, search_name: str, sgdb_key: str,
 
 
 def _meta_from_igdb(metadata: dict, search_name: str, category, igdb_id_key: str,
-                    igdb_secret: str, force_steam_app_id):
+                    igdb_secret: str, force_steam_app_id, alt_name: Optional[str] = None):
     """IGDB: description, developer, genres, … (never art). Doesn't replace a
     Steam App ID SGDB already found or the user pinned."""
     platform_id = None
@@ -749,6 +779,8 @@ def _meta_from_igdb(metadata: dict, search_name: str, category, igdb_id_key: str
     except Exception as e:
         log.debug("IGDB platform lookup failed: %s", e)
     igdb_data = igdb_search(search_name, igdb_id_key, igdb_secret, platform_id)
+    if not igdb_data and alt_name:
+        igdb_data = igdb_search(alt_name, igdb_id_key, igdb_secret, platform_id)
     if not igdb_data:
         log.info("No IGDB match for '%s'", search_name)
         return

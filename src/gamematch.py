@@ -376,6 +376,51 @@ def _to_roman(n: int) -> str:
     return out
 
 
+# ── Sorting ───────────────────────────────────────────────────────────────────
+
+def _ends_number(s: str, pos: int) -> bool:
+    """A subtitle or '&' follows at s[pos]: "Ys X: Nordics", "Ys I & II"."""
+    rest = s[pos:].lstrip()
+    return bool(rest) and rest[0] in ":-–&"
+
+
+@lru_cache(maxsize=8192)
+def sort_title(t: str) -> str:
+    """A–Z sort key that puts sequels in number order whatever way the number
+    is written: "Ys SEVEN" → "ys 0007", "Ys VIII: Lacrimosa" → "ys 0008:
+    lacrimosa", "Ys IX" → "ys 0009", and "Ys 10" after "Ys 9" (all numbers
+    zero-padded). Only clear sequel numbers change: romans up to XXX (a
+    single-letter I/V/X only as the last word or before ":", "-" or "&" —
+    "Final Fantasy V", "Ys X: Nordics", "Ys I & II" — while "Civ" and "Mix"
+    stay words), number words two–twenty after the first
+    word, and never inside a ROMAN_EXCEPTIONS title ("Mega Man X")."""
+    s = fold_accents(t or "").lower()
+    spans = list(re.finditer(r"[a-z0-9]+", s))
+    words = [m.group() for m in spans]
+    keep = set()
+    for phrase in _exception_phrases():
+        n = len(phrase)
+        for i in range(len(words) - n + 1):
+            if tuple(words[i:i + n]) == phrase:
+                keep.update(range(i, i + n))
+    out, last = [], 0
+    for i, m in enumerate(spans):
+        w = rep = m.group()
+        if i > 0 and i not in keep:
+            if w in _NUMBER_WORDS and 2 <= int(_NUMBER_WORDS[w]) <= 20:
+                rep = _NUMBER_WORDS[w]
+            elif ((len(w) > 1 or i == len(spans) - 1 or _ends_number(s, m.end()))
+                  and 0 < _roman_value(w) <= 30):
+                rep = str(_roman_value(w))
+        if rep.isdigit():
+            rep = rep.zfill(4)
+        out.append(s[last:m.start()])
+        out.append(rep)
+        last = m.end()
+    out.append(s[last:])
+    return "".join(out)
+
+
 # ── Is it a different sequel? ─────────────────────────────────────────────────
 
 def _is_seq_num(w: str) -> bool:
