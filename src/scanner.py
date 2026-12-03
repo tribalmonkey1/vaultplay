@@ -373,6 +373,9 @@ _CLEAN_PATTERNS = [
                r"PROPHET|TENOKE|elamigos|ElAmigos|GOG|DODI|TiNYiSO|GoldBerg|"
                r"HOODLUM|RAZOR|REPACK|PROPER|READNFO|DARKSiDERS)\s*$",
                re.IGNORECASE),
+    # Repackers written with spaces: "- El Amigo(s)", "- ElAmigos",
+    # "- FitGirl", "- FitGirl Repack"
+    re.compile(r"\s*[-–]\s*(?:El\s*Amigos?|FitGirl(?:\s+Repack)?)\s*$", re.IGNORECASE),
     # -(12345) or (12345) GOG/store IDs
     re.compile(r"\s*-?\(\d{4,7}\)\s*$"),
     # [GoldBerg] [EMPRESS] [anything in brackets] at end
