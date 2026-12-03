@@ -11,20 +11,28 @@ from PyQt6.QtWidgets import QMenu, QInputDialog
 lv = w.library_view
 ids = [g["id"] for g in db.get_games_for_library()][:4]
 LOG = []
-def rec(name, orig=None):
+# Game ids depend on the order the test scan found folders (differs between
+# machines), so they're recorded as their position in `ids` instead.
+def G(x):
+    if isinstance(x, (set, list, tuple)):
+        return sorted(f"g{ids.index(i)}" for i in x)
+    return f"g{ids.index(x)}"
+def rec(name, game_args=()):
     def f(*a, **k):
-        LOG.append((name, [str(x) for x in a], sorted((kk, str(v)) for kk, v in k.items())))
+        a = [G(x) if i in game_args else str(x) for i, x in enumerate(a)]
+        LOG.append((name, a, sorted((kk, str(v)) for kk, v in k.items())))
     return f
-for fn in ("add_game_to_collection", "remove_game_from_collection", "set_completion_status"):
-    setattr(db, fn, rec(fn))
-db.create_collection = lambda name: (LOG.append(("create_collection", [name], [])), 777)[1]
+db.add_game_to_collection = rec("add_game_to_collection", (1,))
+db.remove_game_from_collection = rec("remove_game_from_collection", (1,))
+db.set_completion_status = rec("set_completion_status", (0,))
+db.create_collection = lambda name: (LOG.append(("create_collection", [name], [])), 7777)[1]
 QInputDialog.getText = staticmethod(lambda *a, **k: ("  Road Trip  ", True))
 lv._finish_bulk_action = rec("finish")
-lv._bulk_add_favorites = rec("bulk_add_favorites")
-lv._bulk_set_favorite = rec("bulk_set_favorite")
-lv._bulk_set_hidden = rec("bulk_set_hidden")
+lv._bulk_add_favorites = rec("bulk_add_favorites", (0,))
+lv._bulk_set_favorite = rec("bulk_set_favorite", (0,))
+lv._bulk_set_hidden = rec("bulk_set_hidden", (0,))
 lv._clear_selection = rec("clear_selection")
-lv.bulk_metadata_refresh_requested.connect(lambda l: LOG.append(("refresh_emit", [str(sorted(l))], [])))
+lv.bulk_metadata_refresh_requested.connect(lambda l: LOG.append(("refresh_emit", G(l), [])))
 
 def structure(menu, depth=0):
     out = []
@@ -67,7 +75,9 @@ def run_case(case):
         QMenu.exec = exec_pick
         lv._selected_game_ids = set(g["id"] for g in games)
         lv._show_bulk_menu(None)
-        out.append(list(LOG))
+        # games are acted on in id order, and ids vary between runs (the
+        # test scan is multi-threaded) — compare the calls, not their order
+        out.append(sorted(LOG, key=repr))
     return out
 
 cases = []

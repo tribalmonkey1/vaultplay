@@ -74,6 +74,10 @@ def run(sc, out):
         shutil.rmtree(root / "nas")
     res = cg.install_console_game(gid, install_root, lambda s, p, m: progs.append((s, p, m)))
     files = sorted(str(p.relative_to(root)) for p in root.rglob("*")) if root.exists() else []
+    # Per-file copy progress ("Copying <file>…  n / m MB") follows the order
+    # the filesystem lists files in, which differs between machines — leave it
+    # out; every other progress step is compared in order.
+    progs = [p for p in progs if not (p[0] == "Copying" and p[2].endswith(" MB"))]
     blob = json.dumps([res, calls, progs, files], default=str, sort_keys=True)
     blob = blob.replace(str(root), "<ROOT>").replace(t, "<HOME>")
     out.append(blob)

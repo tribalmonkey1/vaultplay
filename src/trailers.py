@@ -384,7 +384,11 @@ def _gog_search_product_id(title: str) -> Optional[int]:
             best = prod
             break
         if best is None and want and got and (got.startswith(want) or want.startswith(got)):
-            best = prod
+            # "ys viii" starts with "ys vii" — a prefix is only good enough
+            # when it isn't a different sequel
+            import gamematch
+            if not gamematch.sequel_mismatch(title, prod.get("title") or ""):
+                best = prod
     if not best:
         _DIAG["gog_mismatch"] += 1
         if len(_GOG_MISMATCH_SAMPLES) < 4:
@@ -528,6 +532,7 @@ def search_youtube_candidates(title: str, developer: str = "",
 
     if not title:
         return []
+    import gamematch
 
     def run_search(query: str) -> list:
         if ydl is not None:
@@ -567,6 +572,11 @@ def search_youtube_candidates(title: str, developer: str = "",
                     score += 30
                 if "official trailer" in vtitle.lower():
                     score += 10
+                # A different sequel's trailer ("Ys VIII …" for Ys VII) goes
+                # to the bottom of the picker and is never auto-picked.
+                other_sequel = gamematch.sequel_mismatch(title, vtitle)
+                if other_sequel:
+                    score -= 100
 
                 candidates.append({
                     "url":       f"https://www.youtube.com/watch?v={video_id}",
@@ -575,6 +585,7 @@ def search_youtube_candidates(title: str, developer: str = "",
                     "channel":   entry.get("channel") or entry.get("uploader") or "",
                     "source":    "youtube",
                     "score":     score,
+                    "other_sequel": other_sequel,
                 })
             # Same politeness spirit as metadata.py's 0.4s inter-request
             # sleep — this is several searches per game, not one.
@@ -596,7 +607,9 @@ def fetch_youtube_trailer(title: str, developer: str = "",
                           publisher: str = "") -> Optional[dict]:
     """Convenience wrapper: just the top-ranked YouTube candidate, or None."""
     candidates = search_youtube_candidates(title, developer, publisher)
-    return candidates[0] if candidates else None
+    if candidates and not candidates[0].get("other_sequel"):
+        return candidates[0]
+    return None
 
 
 # ── Orchestration ─────────────────────────────────────────────────────────

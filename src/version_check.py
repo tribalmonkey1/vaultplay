@@ -688,6 +688,26 @@ def highest_per_format(matches: list[tuple[str, str]]) -> dict[str, str]:
 
 # ── Main check function ───────────────────────────────────────────────────────
 
+def _page_slug(url: str) -> str:
+    """Last part of a page address, as words: ".../ys-viii-lacrimosa-of-dana/"
+    → "ys viii lacrimosa of dana" (query, fragment and .html dropped)."""
+    from urllib.parse import urlsplit
+    path = urlsplit(url or "").path.rstrip("/")
+    last = path.rsplit("/", 1)[-1]
+    last = re.sub(r"\.(html?|php|aspx?)$", "", last, flags=re.I)
+    return re.sub(r"[-_+]+", " ", last)
+
+
+def _redirected_to_other_sequel(asked: str, landed: str) -> bool:
+    """The page asked for named one game, the page landed on names another
+    sequel of it (different or added number)."""
+    want, got = _page_slug(asked), _page_slug(landed)
+    if not want or not got or want == got:
+        return False
+    import gamematch
+    return gamematch.sequel_mismatch(want, got)
+
+
 def check_tracker(tracker_row, is_formula_site: bool = False) -> dict:
     """
     Fetch the tracker's source URL and extract the current version.
@@ -756,6 +776,18 @@ def check_tracker(tracker_row, is_formula_site: bool = False) -> dict:
         log.warning("[VERSION] HTTP %d for %s", resp.status_code, source_url)
         return {**result_base, "status": "error",
                 "error_msg": f"HTTP {resp.status_code}"}
+
+    # ── Redirected to a different game? ───────────────────────────────────────
+    # WordPress sites answer a missing page by redirecting to their closest
+    # guess, so /ys-vii lands on /ys-viii-lacrimosa-of-dana/ — that page's
+    # version is not this game's.
+    if resp.history and _redirected_to_other_sequel(source_url, resp.url):
+        resp.close()
+        status = "no_match" if is_formula_site else "error"
+        log.info("[VERSION] %s redirected to %s — a different game → %s",
+                 source_url, resp.url, status)
+        return {**result_base, "status": status,
+                "error_msg": f"The site sent this to a different game's page: {resp.url}"}
 
     # ── Read with size cap ────────────────────────────────────────────────────
     try:

@@ -188,12 +188,22 @@ MATCH_THRESHOLD = 0.75   # below this a result is treated as "no match"
 _RELEASE_WORDS = _EDITION_WORDS | {"version"}
 
 
+# Spelled-out sequel numbers: "Ys SEVEN" is "Ys VII" is "Ys 7".
+_NUMBER_WORDS = {w: str(i) for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve "
+    "thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty".split())}
+_NUMBER_NAMES = {v: k for k, v in _NUMBER_WORDS.items()}
+
+
 def _match_tokens(t: str, keep_editions: bool = True) -> list:
     """group_key() words, with apostrophes removed first so "Baldur's"
-    and "Baldurs" agree (group_key alone would make "baldur s"). With
-    keep_editions False, release words ("Gold Edition", "Version") go too."""
+    and "Baldurs" agree (group_key alone would make "baldur s"), and number
+    words after the first as digits ("Ys Seven" → "ys 7", like "VII" → "7"). With keep_editions
+    False, release words ("Gold Edition", "Version") go too."""
     t = re.sub(r"['’`]", "", t or "")
     words = group_key(t, keep_editions=True).split()
+    # not the first word: "Two Worlds", "Seven Kingdoms" are names, not numbers
+    words = words[:1] + [_NUMBER_WORDS.get(w, w) for w in words[1:]]
     if not keep_editions:
         words = [w for w in words if w not in _RELEASE_WORDS]
     return words
@@ -315,7 +325,88 @@ def search_name_variants(name: str) -> list:
     for v in (stripped, re.sub(r"\band\b", "&", stripped, flags=re.I)):
         if v and v not in out:
             out.append(v)
+    # A sequel number written another way: "Ys VII" → "Ys 7", "Ys Seven"
+    # (the store/database may only know one spelling).
+    for v in _numeral_spellings(stripped):
+        if v not in out:
+            out.append(v)
     return out
+
+
+def _numeral_spellings(name: str) -> list:
+    """Other spellings of the LAST sequel number in a name (2–20):
+    "Ys VII" → ["Ys 7", "Ys Seven"]; "Ys Seven" → ["Ys 7", "Ys VII"];
+    "Ys 7" → nothing (digits are already the usual form). Single-letter romans ("Mega Man X", "Final Fantasy V") and
+    ROMAN_EXCEPTIONS are left alone."""
+    words = (name or "").split()
+    for i in range(len(words) - 1, 0, -1):          # never the first word
+        w = words[i]
+        core = w.strip(":-–,")
+        low = core.lower()
+        n = 0
+        if low.isdigit():
+            n = int(low)
+        elif low in _NUMBER_WORDS:
+            n = int(_NUMBER_WORDS[low])
+        elif len(low) > 1 and _roman_value(low):
+            n = _roman_value(low)
+            if any(tuple(norm_title(" ".join(words[:i + 1])).split()[-len(p):]) == p
+                   for p in _exception_phrases()):
+                n = 0
+        if not 2 <= n <= 20:
+            continue
+        tail = w[len(w.rstrip(":-–,")):]
+        # digits are what stores and databases mostly use; the word form only
+        # for a roman numeral, roman only for a word ("Ys VII" ↔ "Ys Seven")
+        forms = [str(n)]
+        if not low.isdigit():
+            forms.append(_to_roman(n) if low in _NUMBER_WORDS
+                         else _NUMBER_NAMES[str(n)].capitalize())
+        return [" ".join(words[:i] + [f + tail] + words[i + 1:])
+                for f in forms if f.lower() != low]
+    return []
+
+
+def _to_roman(n: int) -> str:
+    out = ""
+    for v, r in ((10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")):
+        while n >= v:
+            out += r
+            n -= v
+    return out
+
+
+# ── Is it a different sequel? ─────────────────────────────────────────────────
+
+def _is_seq_num(w: str) -> bool:
+    return w.isdigit() and len(w) <= 2          # 2–99, never a year
+
+
+def sequel_mismatch(ours: str, text: str) -> bool:
+    """True when `text` (a video title, a page's address, a store listing)
+    names our game with a DIFFERENT sequel number: ours "Ys VII" vs
+    "Ys VIII: Lacrimosa of DANA - Trailer" or ".../ys-viii-lacrimosa-of-dana/".
+    Also when ours has no number and the text's has one ("Two Worlds" vs
+    "Two Worlds II"). Roman, digit and word numbers all count ("Ys SEVEN" is
+    fine for "Ys VII").
+
+    Only the word right after our game's name is looked at, so "Trailer 2" or
+    "PS5" elsewhere don't count; False when our name isn't found in the text
+    at all (can't tell)."""
+    q = _match_tokens(ours, keep_editions=False)
+    t = _match_tokens(re.sub(r"[-_/+]", " ", text or ""), keep_editions=True)
+    if not q or not t:
+        return False
+    idx = next((i for i in range(len(q) - 1, 0, -1) if _is_seq_num(q[i])), None)
+    base, num = (q[:idx], q[idx]) if idx is not None else (q, None)
+    n = len(base)
+    for i in range(len(t) - n + 1):
+        if t[i:i + n] == base:
+            nxt = t[i + n] if i + n < len(t) else None
+            if nxt is not None and _is_seq_num(nxt):
+                return nxt != num
+            return False
+    return False
 
 
 # ── Library search ────────────────────────────────────────────────────────────
