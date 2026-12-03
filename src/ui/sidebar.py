@@ -5,45 +5,163 @@ from PyQt6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QLabel,
     QPushButton, QFrame, QLineEdit, QScrollArea
 )
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QPoint
-from PyQt6.QtGui import QFont
+import math
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QPoint, QPointF, QRectF
+from PyQt6.QtGui import QFont, QColor, QPainter, QPainterPath, QPen, QPolygonF
 import db
-from ui.library_view import (
-    COMPLETION_FILTER_OPTIONS
-)
+from ui.lib_filter import COMPLETION_FILTER_OPTIONS
 from ui.style import COLORS, menu_style, preselect_first_action
 from ui.mw_widgets import PlayingIndicator
 
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
 
+# Sidebar palette: a touch lighter than text_dim/text_muted so labels and
+# counts pass 4.5:1 contrast on the sidebar background.
+_SB_LABEL = "#c3c8d2"
+_SB_MUTED = "#8b93a1"
+_PILL_QSS = ("QLabel#sb_pill {{ background: {bg}; color: {fg}; border-radius: 9px;"
+             " padding: 0px 7px; {extra} }}")
+
+
+def _pill_style(kind: str) -> str:
+    """Count pill: "" normal, "active" (row selected), "alert" (a count you
+    act on — Updates Available)."""
+    if kind == "active":
+        return _PILL_QSS.format(bg="rgba(232,199,106,0.18)", fg=COLORS["accent"], extra="")
+    if kind == "alert":
+        return _PILL_QSS.format(bg=COLORS["accent"], fg=COLORS["bg"], extra="font-weight: 600;")
+    return _PILL_QSS.format(bg="rgba(255,255,255,0.06)", fg=COLORS["text_dim"], extra="")
+
+
+class _CountPill(QLabel):
+    def __init__(self, parent=None):
+        super().__init__("", parent)
+        self.setObjectName("sb_pill")
+        self.setFont(QFont("DM Mono", 8))
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setFixedHeight(18)
+        self.setMinimumWidth(28)
+
+    def set_count(self, count: int, kind: str = ""):
+        self.setVisible(bool(count))
+        self.setText(f"{count:,}" if count else "")
+        self.setStyleSheet(_pill_style(kind))
+
+
+class _SidebarIcon(QWidget):
+    """Line icon for a Library entry, drawn with QPainter (no emoji font
+    needed) on a 24-unit grid, like the notification bell."""
+
+    def __init__(self, name: str, parent=None):
+        super().__init__(parent)
+        self._name = name
+        self._color = QColor(_SB_MUTED)
+        self.setFixedSize(16, 16)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def set_color(self, color: str):
+        self._color = QColor(color)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.scale(self.width() / 24, self.height() / 24)
+        pen = QPen(self._color, 1.9)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        n = self._name
+        P = QPointF
+        if n == "all":
+            for x, y in ((3, 3), (14, 3), (3, 14), (14, 14)):
+                p.drawRoundedRect(QRectF(x, y, 7, 7), 1.2, 1.2)
+        elif n in ("installed", "uninstalled"):
+            p.drawLine(P(12, 3), P(12, 15))
+            p.drawPolyline(QPolygonF([P(7, 10), P(12, 15), P(17, 10)]))
+            p.drawLine(P(4, 20.5), P(20, 20.5))
+            if n == "uninstalled":
+                p.drawLine(P(3.5, 3.5), P(20.5, 20.5))
+        elif n == "favorites":
+            pts = []
+            for i in range(10):
+                r = 9.5 if i % 2 == 0 else 4.2
+                a = math.radians(-90 + i * 36)
+                pts.append(P(12 + r * math.cos(a), 12.6 + r * math.sin(a)))
+            p.drawPolygon(QPolygonF(pts))
+        elif n == "recent":
+            p.drawEllipse(QRectF(3, 3, 18, 18))
+            p.drawPolyline(QPolygonF([P(12, 7), P(12, 12), P(15.5, 14)]))
+        elif n == "updates":
+            p.drawLine(P(12, 20), P(12, 4.5))
+            p.drawPolyline(QPolygonF([P(5, 11.5), P(12, 4.5), P(19, 11.5)]))
+        elif n == "hidden":
+            eye = QPainterPath()
+            eye.moveTo(2.5, 12)
+            eye.cubicTo(6, 5.5, 18, 5.5, 21.5, 12)
+            eye.cubicTo(18, 18.5, 6, 18.5, 2.5, 12)
+            p.drawPath(eye)
+            p.drawEllipse(QRectF(9.5, 9.5, 5, 5))
+            p.drawLine(P(3.5, 3.5), P(20.5, 20.5))
+        elif n == "missing":
+            tri = QPainterPath()
+            tri.moveTo(12, 3.5)
+            tri.lineTo(21.5, 20)
+            tri.lineTo(2.5, 20)
+            tri.closeSubpath()
+            p.drawPath(tri)
+            p.drawLine(P(12, 9.5), P(12, 14))
+            p.drawPoint(P(12, 17))
+        elif n == "wishlist":
+            heart = QPainterPath()
+            heart.moveTo(12, 20.5)
+            heart.cubicTo(5, 15.5, 2.5, 11.5, 2.5, 8.5)
+            heart.cubicTo(2.5, 5.5, 4.8, 3.5, 7.5, 3.5)
+            heart.cubicTo(9.5, 3.5, 11, 4.6, 12, 6.3)
+            heart.cubicTo(13, 4.6, 14.5, 3.5, 16.5, 3.5)
+            heart.cubicTo(19.2, 3.5, 21.5, 5.5, 21.5, 8.5)
+            heart.cubicTo(21.5, 11.5, 19, 15.5, 12, 20.5)
+            p.drawPath(heart)
+        p.end()
+
+
 class SidebarItem(QWidget):
+    """One single-select sidebar row: optional line icon, label, count pill.
+    Styles are scoped to this row's own id (#sb_item) — an unscoped
+    "QWidget { … }" rule here used to cascade into the label and count,
+    each drawing its own rounded border (the stray ")" marks)."""
     clicked = pyqtSignal(str)  # emits the filter key
 
-    def __init__(self, label: str, key: str, count: int = 0, parent=None):
+    # A count on these rows is something to act on: gold pill when > 0
+    ALERT_KEYS = frozenset({"updates", "missing"})
+
+    def __init__(self, label: str, key: str, count: int = 0, parent=None,
+                 icon: Optional[str] = None):
         super().__init__(parent)
         self.key     = key
         self._active = False
         self._focused = False   # Controller Support focus ring
+        self._hover = False
+        self._count = count
         self.setObjectName("sb_item")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedHeight(30)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setContentsMargins(10, 0, 8, 0)
         layout.setSpacing(8)
 
-        self.dot = QLabel("●")
-        self.dot.setFixedWidth(12)
-        self.dot.setFont(QFont("monospace", 7))
+        self.icon_w = _SidebarIcon(icon) if icon else None
+        if self.icon_w:
+            layout.addWidget(self.icon_w)
 
         self.label_w = QLabel(label)
         self.label_w.setFont(QFont("DM Sans", 10))
 
-        self.count_w = QLabel(str(count) if count else "")
-        self.count_w.setFont(QFont("DM Mono", 9))
-        self.count_w.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.count_w = _CountPill()
 
-        layout.addWidget(self.dot)
         layout.addWidget(self.label_w, 1)
         layout.addWidget(self.count_w)
 
@@ -60,33 +178,46 @@ class SidebarItem(QWidget):
         self._update_style()
 
     def set_focused(self, focused: bool):
-        """Controller Support — 2px accent focus ring on this row only
-        (id-selector, so child labels don't inherit the border)."""
+        """Controller Support — 2px accent focus ring on this row only."""
         if self._focused == focused:
             return
         self._focused = focused
         self._update_style()
 
+    def _pill_kind(self) -> str:
+        if self.key in self.ALERT_KEYS and self._count:
+            return "alert"
+        return "active" if self._active else ""
+
     def _update_style(self):
-        ring = (f"#sb_item {{ border: 2px solid {COLORS['accent']}; }}"
-                if self._focused else "")
         if self._active:
-            self.setStyleSheet(f"""
-                QWidget {{ background: {COLORS['surface3']}; border-radius: 6px; }}
-                {ring}
-            """)
-            self.label_w.setStyleSheet(f"color: {COLORS['accent']};")
-            self.dot.setStyleSheet(f"color: {COLORS['accent']};")
-            self.count_w.setStyleSheet(f"color: {COLORS['accent']}; opacity: 0.7;")
+            bg = "rgba(232,199,106,0.09)"
+        elif self._hover:
+            bg = "rgba(255,255,255,0.04)"
         else:
-            self.setStyleSheet(
-                f"QWidget {{ background: transparent; border-radius: 6px; }} {ring}")
-            self.label_w.setStyleSheet(f"color: {COLORS['text_dim']};")
-            self.dot.setStyleSheet(f"color: {COLORS['text_muted']};")
-            self.count_w.setStyleSheet(f"color: {COLORS['text_muted']};")
+            bg = "transparent"
+        border = (f"border: 2px solid {COLORS['accent']};" if self._focused
+                  else "border: 2px solid transparent;")
+        self.setStyleSheet(f"#sb_item {{ background: {bg}; border-radius: 6px; {border} }}")
+        fg = COLORS["accent"] if self._active else _SB_LABEL
+        self.label_w.setStyleSheet(f"color: {fg}; background: transparent;")
+        if self.icon_w:
+            self.icon_w.set_color(COLORS["accent"] if self._active else _SB_MUTED)
+        self.count_w.set_count(self._count, self._pill_kind())
 
     def update_count(self, count: int):
-        self.count_w.setText(str(count) if count else "")
+        self._count = count
+        self.count_w.set_count(count, self._pill_kind())
+
+    def enterEvent(self, event):
+        self._hover = True
+        self._update_style()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self._update_style()
+        super().leaveEvent(event)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -96,7 +227,8 @@ class SidebarItem(QWidget):
 class TagChipItem(QWidget):
     """One toggleable tag row in the sidebar's Tags group — unlike
     SidebarItem (single-select Library/Category filters), any number of
-    these can be active at once (Group C, AND logic — see Tags spec)."""
+    these can be active at once (Group C, AND logic — see Tags spec).
+    Same look as SidebarItem: scoped row style and a count pill."""
     toggled = pyqtSignal(int, bool)   # tag_id, now_active
 
     def __init__(self, tag_id: int, name: str, count: int, parent=None):
@@ -104,34 +236,29 @@ class TagChipItem(QWidget):
         self.tag_id = tag_id
         self._active = False
         self._focused = False   # Controller Support focus ring
+        self._count = count
         self.setObjectName("tag_chip_item")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedHeight(28)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 4, 10, 4)
+        layout.setContentsMargins(10, 0, 8, 0)
         layout.setSpacing(8)
         self.label_w = QLabel(name)
         self.label_w.setFont(QFont("DM Sans", 10))
-        self.count_w = QLabel(str(count) if count else "")
-        self.count_w.setFont(QFont("DM Mono", 9))
-        self.count_w.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.count_w = _CountPill()
         layout.addWidget(self.label_w, 1)
         layout.addWidget(self.count_w)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._update_style()
 
     def _update_style(self):
-        ring = (f"#tag_chip_item {{ border: 2px solid {COLORS['accent']}; }}"
-                if self._focused else "")
-        if self._active:
-            self.setStyleSheet(
-                f"QWidget {{ background: {COLORS['surface3']}; border-radius: 6px; }} {ring}")
-            self.label_w.setStyleSheet(f"color: {COLORS['accent']};")
-            self.count_w.setStyleSheet(f"color: {COLORS['accent']};")
-        else:
-            self.setStyleSheet(
-                f"QWidget {{ background: transparent; border-radius: 6px; }} {ring}")
-            self.label_w.setStyleSheet(f"color: {COLORS['text_dim']};")
-            self.count_w.setStyleSheet(f"color: {COLORS['text_muted']};")
+        bg = "rgba(232,199,106,0.09)" if self._active else "transparent"
+        border = (f"border: 2px solid {COLORS['accent']};" if self._focused
+                  else "border: 2px solid transparent;")
+        self.setStyleSheet(f"#tag_chip_item {{ background: {bg}; border-radius: 6px; {border} }}")
+        fg = COLORS["accent"] if self._active else _SB_LABEL
+        self.label_w.setStyleSheet(f"color: {fg}; background: transparent;")
+        self.count_w.set_count(self._count, "active" if self._active else "")
 
     def set_active(self, val: bool):
         self._active = val
@@ -179,13 +306,13 @@ class CollapsibleSectionHeader(QWidget):
         self.chevron = QLabel()
         self.chevron.setFixedWidth(12)
         self.chevron.setFont(QFont("DM Sans", 9))
-        self.chevron.setStyleSheet(f"color: {COLORS['text_muted']}; background: transparent;")
+        self.chevron.setStyleSheet(f"color: {_SB_MUTED}; background: transparent;")
         layout.addWidget(self.chevron)
 
         self.title_lbl = QLabel(title.upper())
         self.title_lbl.setFont(QFont("DM Mono", 8))
         self.title_lbl.setStyleSheet(
-            f"color: {COLORS['text_muted']}; letter-spacing: 2px; background: transparent;")
+            f"color: {_SB_MUTED}; letter-spacing: 2px; background: transparent;")
         layout.addWidget(self.title_lbl, 1)
 
         self._update_chevron()
@@ -242,12 +369,21 @@ class Sidebar(QWidget):
     # other group's highlighting. See Filter Composability: Group A and
     # Group B are independent single-select axes, not one shared radio group.
     _LIBRARY_GROUP_KEYS = frozenset(
-        {"all", "installed", "uninstalled", "favorites", "recent", "hidden"})
+        {"all", "installed", "uninstalled", "favorites", "recent", "updates",
+         "missing", "hidden"})
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedWidth(220)
-        self.setStyleSheet(f"background: {COLORS['surface']}; border-right: 1px solid {COLORS['border']};")
+        # The background cascades on purpose (children rely on it instead of
+        # the app's darker QWidget background); the border must NOT — as a
+        # selector-less rule it gave every label in the sidebar its own 1px
+        # right border, the stray "|" before each count.
+        self.setObjectName("sidebar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(
+            f"QWidget {{ background: {COLORS['surface']}; }}"
+            f"#sidebar {{ border-right: 1px solid {COLORS['border']}; }}")
 
         # The groups (title … Completion Status) live in a scroll area so that
         # expanding Tags/Categories never squeezes the rows below their natural
@@ -291,9 +427,18 @@ class Sidebar(QWidget):
         self._add_item(self.library_layout, "All Games",       "all",         0)
         self._add_item(self.library_layout, "Installed",        "installed",   0)
         self._add_item(self.library_layout, "Not Installed",    "uninstalled", 0)
-        self._add_item(self.library_layout, "★  Favorites",     "favorites",   0)
-        self._add_item(self.library_layout, "🕐  Recently Added","recent",      0)
-        self._add_item(self.library_layout, "⊘  Hidden",        "hidden",      0)
+        self._add_item(self.library_layout, "Favorites",        "favorites",   0)
+        self._add_item(self.library_layout, "Recently Added",   "recent",      0)
+        self._add_item(self.library_layout, "Updates Available", "updates",  0)
+        self.items["updates"].setToolTip(
+            "Games where a version tracker shows a newer version than your NAS "
+            "copy, or your NAS copy is newer than what's installed")
+        self._add_item(self.library_layout, "Missing from NAS", "missing",     0)
+        self.items["missing"].setToolTip(
+            "Games whose file or folder wasn't found on the NAS in the last scan. "
+            "Only shown while there are any.")
+        self.items["missing"].parentWidget().hide()    # until a scan finds some
+        self._add_item(self.library_layout, "Hidden",           "hidden",      0)
         self._add_collapsible_group(layout, "Library", "library", self.library_container)
 
         # Wishlist — own top-level page (not a Library filter), so it's a
@@ -304,7 +449,7 @@ class Sidebar(QWidget):
         # for the "wishlist" key — so selecting it correctly un-highlights
         # whatever else was active, and navigating back to a Library filter
         # correctly un-highlights it in turn.
-        self._add_item(layout, "🌟  Wishlist", "wishlist", 0)
+        self._add_item(layout, "Wishlist", "wishlist", 0)
 
         # Genre section — Collapsible Sidebar Groups
         self.genre_container = QWidget()
@@ -504,12 +649,17 @@ class Sidebar(QWidget):
     def _add_section_label(self, layout, text):
         lbl = QLabel(text.upper())
         lbl.setFont(QFont("DM Mono", 8))
-        lbl.setStyleSheet(f"color: {COLORS['text_muted']}; letter-spacing: 2px; padding: 4px 16px 4px 16px;")
+        lbl.setStyleSheet(f"color: {_SB_MUTED}; letter-spacing: 2px; padding: 4px 16px 4px 16px;")
         layout.addWidget(lbl)
         return lbl
 
+    # Library entries get a line icon (SidebarItem draws it); other rows none.
+    _ITEM_ICONS = frozenset({"all", "installed", "uninstalled", "favorites",
+                             "recent", "updates", "missing", "hidden", "wishlist"})
+
     def _add_item(self, layout, label, key, count):
-        item = SidebarItem(label, key, count)
+        item = SidebarItem(label, key, count,
+                           icon=key if key in self._ITEM_ICONS else None)
         item.clicked.connect(self._on_item_clicked)
         self.items[key] = item
         container = QWidget()
@@ -559,7 +709,8 @@ class Sidebar(QWidget):
 
     def update_counts(self, all_count, installed, uninstalled, cat_counts: dict,
                       favorites: int = 0, hidden: int = 0,
-                      active_category: Optional[str] = None):
+                      active_category: Optional[str] = None, updates: int = 0,
+                      missing: int = 0):
         """
         cat_counts: {folder_name: (display_name, count)}
         active_category: the currently-selected Group B folder name (from
@@ -579,6 +730,16 @@ class Sidebar(QWidget):
             self.items["favorites"].update_count(favorites)
         if "hidden" in self.items:
             self.items["hidden"].update_count(hidden)
+        if "updates" in self.items:
+            self.items["updates"].update_count(updates)
+        if "missing" in self.items:
+            # Only shown while something is missing; viewing it when the last
+            # one is removed (or found again) drops back to All Games.
+            item = self.items["missing"]
+            item.update_count(missing)
+            item.parentWidget().setVisible(missing > 0)
+            if not missing and item.active:
+                QTimer.singleShot(0, lambda: self._on_item_clicked("all"))
 
         # Rebuild category items
         self._clear_layout(self.genre_layout)
@@ -893,10 +1054,22 @@ class Sidebar(QWidget):
         elif chosen == delete_action:
             self.collection_delete_requested.emit(coll["id"], coll["name"])
 
+    _NAS_STATES = {
+        # state: (text, colour, tooltip)
+        "connected":    ("● NAS · {path}", "installed", "Connected — checked every 10 seconds"),
+        "disconnected": ("○ NAS: Disconnected", "danger",
+                         "{path} isn't reachable (missing, or an empty unmounted folder)"),
+        "unresponsive": ("◌ NAS: Not responding", "accent",
+                         "{path} didn't answer in 5 seconds — the network mount may be hung"),
+        "unconfigured": ("○ NAS: Not set up", "text_muted", "Set the NAS path in Settings → NAS"),
+    }
+
+    def set_nas_status(self, state: str, path: str = ""):
+        """Live NAS indicator (ui.nas_monitor.NasMonitor drives it)."""
+        text, colour, tip = self._NAS_STATES.get(state, self._NAS_STATES["disconnected"])
+        self.nas_status.setText(text.format(path=path))
+        self.nas_status.setToolTip(tip.format(path=path or "The NAS path"))
+        self.nas_status.setStyleSheet(f"color: {COLORS[colour]}; border: none;")
+
     def set_nas_connected(self, connected: bool, address: str = ""):
-        if connected:
-            self.nas_status.setText(f"● NAS · {address}")
-            self.nas_status.setStyleSheet(f"color: {COLORS['installed']}; border: none;")
-        else:
-            self.nas_status.setText("○ NAS: Not connected")
-            self.nas_status.setStyleSheet(f"color: {COLORS['text_muted']}; border: none;")
+        self.set_nas_status("connected" if connected else "disconnected", address)

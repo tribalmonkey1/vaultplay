@@ -527,6 +527,32 @@ class _RefetchWorker(QThread):
             self.finished_.emit(False, str(e))
 
 
+class _RematchWorker(QThread):
+    """Re-fetch one game's metadata from its folder name (no pinned App ID)."""
+    finished_ = pyqtSignal(bool, str)   # ok, message
+
+    def __init__(self, game_id: int):
+        super().__init__()
+        self._game_id = game_id
+
+    def run(self):
+        try:
+            sgdb_key = db.get_setting("sgdb_api_key", "")
+            if not sgdb_key:
+                self.finished_.emit(False, "No SteamGridDB API key set (Settings → Metadata).")
+                return
+            ok = meta_mod.fetch_metadata_for_game(
+                self._game_id, sgdb_key,
+                db.get_setting("igdb_client_id", ""),
+                db.get_setting("igdb_client_secret", ""),
+                db.get_setting("sgdb_art_style", "alternate"))
+            self.finished_.emit(True, "") if ok else self.finished_.emit(
+                False, "No match found — the current metadata was kept.")
+        except Exception as e:
+            log.error("Re-match failed for game %d: %s", self._game_id, e, exc_info=True)
+            self.finished_.emit(False, str(e))
+
+
 # ── Main dialog ───────────────────────────────────────────────────────────────
 
 class EditMetadataDialog(QDialog):
@@ -740,6 +766,12 @@ class EditMetadataDialog(QDialog):
             f"background: {COLORS['surface']}; border-top: 1px solid {COLORS['border']};")
         foot_l = QHBoxLayout(footer)
         foot_l.setContentsMargins(20, 12, 20, 12)
+        self.rematch_btn = QPushButton("🔄  Re-match from Folder Name")
+        self.rematch_btn.setToolTip(
+            "Search again using the game's folder name and replace this game's "
+            "metadata with the best match (your edits here are discarded)")
+        self.rematch_btn.clicked.connect(self._on_rematch)
+        foot_l.addWidget(self.rematch_btn)
         foot_l.addStretch()
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.clicked.connect(self.reject)
@@ -910,5 +942,35 @@ class EditMetadataDialog(QDialog):
             self._status_lbl.setStyleSheet(f"color: {COLORS['danger']}; {_LABEL_BASE}")
 
     def _finish_save(self):
+        # A save from this dialog is a hand edit: the mismatch finder lists
+        # such games unticked so a bulk re-match doesn't overwrite them.
+        db.set_metadata_user_edited(self._game_id, True)
+        self.saved.emit(self._game_id)
+        self.accept()
+
+    # ── Re-match from folder name ─────────────────────────────────────────────
+
+    def _on_rematch(self):
+        if QMessageBox.question(
+                self, "Re-match from Folder Name",
+                f"Search again for “{self._folder_name}” and replace this game's "
+                "metadata with the best match?\n\nAny changes in this dialog "
+                "are discarded.") != QMessageBox.StandardButton.Yes:
+            return
+        for b in (self.save_btn, self.cancel_btn, self.rematch_btn):
+            b.setEnabled(False)
+        self._status_lbl.setText("Searching again from the folder name…")
+        self._status_lbl.setStyleSheet(f"color: {COLORS['text_muted']}; {_LABEL_BASE}")
+        self._rematch_worker = _RematchWorker(self._game_id)
+        self._rematch_worker.finished_.connect(self._on_rematch_done)
+        self._rematch_worker.start()
+
+    def _on_rematch_done(self, ok: bool, msg: str):
+        for b in (self.save_btn, self.cancel_btn, self.rematch_btn):
+            b.setEnabled(True)
+        if not ok:
+            self._status_lbl.setText(f"✗ {msg}")
+            self._status_lbl.setStyleSheet(f"color: {COLORS['danger']}; {_LABEL_BASE}")
+            return
         self.saved.emit(self._game_id)
         self.accept()

@@ -9,9 +9,9 @@ from PyQt6.QtWidgets import (
     QPushButton, QFrame
 )
 from PyQt6.QtCore import (
-    Qt, pyqtSignal
+    Qt, pyqtSignal, QRectF, QPointF
 )
-from PyQt6.QtGui import QFont
+from PyQt6.QtGui import QFont, QPainter, QPainterPath, QPen, QColor
 import db
 from ui.style import COLORS
 
@@ -25,6 +25,7 @@ _NOTIF_TYPE_ICONS = {
     "scan_summary":       "📦",
     "corrupted_archive":  "🗄",
     "app_update":         "⬆️",
+    "nas_update":         "📥",
 }
 
 
@@ -54,15 +55,15 @@ def _relative_time(created_at) -> str:
 class NotificationBell(QPushButton):
     """
     Bell icon button for the library header — opens the notifications
-    dropdown panel. The unread-count badge is a small child QLabel overlay,
-    the same pattern GameTile uses for badge_installed/badge_favorite
-    elsewhere in this file.
+    dropdown panel. The bell is drawn with QPainter (like the refresh
+    button's arrow) rather than the 🔔 emoji, which needs an emoji font the
+    system may not have. The unread-count badge is a small child QLabel in
+    the top-right corner, inside the button (children are clipped to it).
     """
 
     def __init__(self, parent=None):
-        super().__init__("🔔", parent)
+        super().__init__("", parent)
         self.setFixedSize(36, 36)
-        self.setFont(QFont("DM Sans", 14))
         self.setToolTip("Notifications")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setStyleSheet(f"""
@@ -96,10 +97,34 @@ class NotificationBell(QPushButton):
         text = str(count) if count <= 99 else "99+"
         self.badge.setText(text)
         self.badge.adjustSize()
-        w = max(16, self.badge.width() + 6)
+        w = max(16, self.badge.sizeHint().width() + 6)
         self.badge.setFixedSize(w, 16)
-        self.badge.move(self.width() - w + 6, -4)
+        self.badge.move(self.width() - w - 1, 1)
         self.badge.show()
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = QColor(COLORS["text"] if self.underMouse() else COLORS["text_muted"])
+        p.translate(self.width() / 2, self.height() / 2 + 0.5)
+        pen = QPen(color, 1.8)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        # Bell: flared rim, straight sides, round dome.
+        body = QPainterPath()
+        body.moveTo(-7.5, 5.0)
+        body.cubicTo(-5.8, 3.4, -5.6, 1.0, -5.6, -1.5)
+        body.arcTo(QRectF(-5.6, -7.1, 11.2, 11.2), 180, -180)
+        body.cubicTo(5.6, 1.0, 5.8, 3.4, 7.5, 5.0)
+        body.closeSubpath()
+        p.drawPath(body)
+        p.drawLine(QPointF(0, -7.1), QPointF(0, -8.4))       # top loop
+        p.drawArc(QRectF(-2.2, 4.6, 4.4, 4.0), 180 * 16, 180 * 16)   # clapper
+        p.end()
 
 
 class _NotificationRow(QFrame):
@@ -205,10 +230,12 @@ class NotificationPanel(QWidget):
     notification_clicked = pyqtSignal(str, object)
     state_changed         = pyqtSignal()
 
+    PANEL_WIDTH = 440
+    PANEL_MAX_HEIGHT = 600      # taller lists scroll
+
     def __init__(self, parent=None):
         super().__init__(parent, Qt.WindowType.Popup)
-        self.setFixedWidth(360)
-        self.setMaximumHeight(440)
+        self.setFixedWidth(self.PANEL_WIDTH)
         self.setStyleSheet(f"""
             QWidget {{
                 background: {COLORS['surface2']};
@@ -243,6 +270,7 @@ class NotificationPanel(QWidget):
         clear_btn.clicked.connect(self._on_clear_all)
         h_l.addWidget(clear_btn)
         layout.addWidget(header)
+        self._header = header
 
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
@@ -254,7 +282,6 @@ class NotificationPanel(QWidget):
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll.setMaximumHeight(380)
 
         self.list_body = QWidget()
         scope_transparent(self.list_body)
@@ -280,6 +307,7 @@ class NotificationPanel(QWidget):
                 f"color: {COLORS['text_muted']}; background: transparent; "
                 "border: none; padding: 24px 0;")
             self.list_layout.addWidget(empty)
+            self._fit_height()
             return
 
         for n in notifs:
@@ -287,6 +315,34 @@ class NotificationPanel(QWidget):
             row.dismissed.connect(self._on_dismiss)
             row.clicked_row.connect(self._on_row_clicked)
             self.list_layout.addWidget(row)
+        self._fit_height()
+
+    def _fit_height(self):
+        """Size the panel to its rows (measured at the real width, so wrapped
+        messages count in full), up to PANEL_MAX_HEIGHT; longer lists scroll.
+        Runs after every refresh — the popup is sized before showEvent fills
+        it, so without this it kept the empty list's height. Rows are summed
+        one by one because the list's layout hasn't recalculated yet here."""
+        m = self.list_layout.contentsMargins()
+
+        def list_height(width: int) -> int:
+            inner = width - m.left() - m.right()
+            ws = [self.list_layout.itemAt(i).widget()
+                  for i in range(self.list_layout.count())]
+            ws = [w for w in ws if w is not None]
+            hs = [(w.heightForWidth(inner) if w.hasHeightForWidth() else -1)
+                  for w in ws]
+            hs = [h if h > 0 else w.sizeHint().height() for h, w in zip(hs, ws)]
+            return (sum(hs) + self.list_layout.spacing() * max(0, len(hs) - 1)
+                    + m.top() + m.bottom())
+
+        body_w = self.PANEL_WIDTH - 2                        # panel border
+        header_h = self._header.sizeHint().height() + 1      # + separator
+        list_h = list_height(body_w)
+        if header_h + list_h + 2 > self.PANEL_MAX_HEIGHT:
+            # a vertical scrollbar will take width — measure without it
+            list_h = list_height(body_w - self.scroll.verticalScrollBar().sizeHint().width())
+        self.setFixedHeight(min(self.PANEL_MAX_HEIGHT, header_h + list_h + 2))
 
     def showEvent(self, event):
         super().showEvent(event)

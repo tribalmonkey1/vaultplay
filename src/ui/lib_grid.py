@@ -214,13 +214,16 @@ class LibraryGridMixin:
                                 multi_select_active_fn=self._is_multi_select_active,
                                 long_press_enabled_fn=self._long_press_enabled,
                                 long_press_ms_fn=self._long_press_ms,
-                                variants_fn=self._variant_entries)
+                                variants_fn=self._variant_entries,
+                                copy_label_fn=self._copy_label)
                 tile.clicked.connect(self._on_tile_clicked)
                 tile.long_press_triggered.connect(self._on_tile_long_press)
                 tile.bulk_menu_requested.connect(self._on_tile_bulk_menu_requested)
                 tile.state_changed.connect(self.game_state_changed)
                 tile.track_versions.connect(self.track_versions_requested)
                 tile.edit_metadata.connect(self.edit_metadata_requested)
+                tile.refresh_metadata.connect(
+                    lambda gid: self.bulk_metadata_refresh_requested.emit([gid]))
                 tile.collection_toggled.connect(self._on_collection_toggled)
                 tile.collection_created.connect(self._on_collection_created_from_tile)
                 tile.removed_from_active_collection.connect(

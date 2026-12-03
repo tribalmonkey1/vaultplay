@@ -1582,6 +1582,23 @@ def _run_addon_installer(addon_row, prefix_path: Path, wine_bin: str,
         return False
 
 
+
+def _record_installed_version(game_id: int, addon_result: dict, archive_name,
+                              exe_path, folder_name: str) -> None:
+    """Installed version after an install: an applied update's version wins;
+    otherwise it's the game's NAS version (version + build, including a manual
+    edit); failing that, whatever the archive/exe/folder names carry."""
+    applied = addon_result.get("installed_version") or {}
+    if any(applied.get(k) for k in ("dotted", "plain", "date")):
+        db.set_installed_version(game_id, **applied)
+        return
+    if db.seed_installed_from_nas(game_id):
+        return
+    v = scanner.detect_addon_version(
+        archive_name, [exe_path.name] if exe_path else [], folder_name)
+    if v["dotted"] or v["plain"] or v["date"]:
+        db.set_installed_version(game_id, **v)
+
 def _install_pending_addons(game_id: int, prefix_path: Path, wine_bin: str,
                             selected_addon_ids, tmp_base: Path,
                             progress_cb: Callable = None) -> dict:
@@ -1907,14 +1924,8 @@ def run_install(game_id: int, options: dict, progress_cb: Callable = None) -> di
         addon_result = _install_pending_addons(
             game_id, prefix_path, wine_bin,
             options.get("selected_addon_ids"), tmp_base, prog)
-        final_version = addon_result["installed_version"]
-        if not (final_version["dotted"] or final_version["plain"] or final_version["date"]):
-            # No update applied — seed installed_version from the base
-            # archive's own detected version instead, if it has one.
-            final_version = scanner.detect_addon_version(
-                archive_name, [exe_path.name] if exe_path else [], game["folder_name"])
-        if final_version["dotted"] or final_version["plain"] or final_version["date"]:
-            db.set_installed_version(game_id, **final_version)
+        _record_installed_version(game_id, addon_result, archive_name, exe_path,
+                                  game["folder_name"])
 
         prog("Done", 100, f"'{title}' installed!")
         return {"success": True, "error": None,
@@ -2009,12 +2020,8 @@ def run_install(game_id: int, options: dict, progress_cb: Callable = None) -> di
         addon_result = _install_pending_addons(
             game_id, prefix_path, wine_bin,
             options.get("selected_addon_ids"), tmp_base, prog)
-        final_version = addon_result["installed_version"]
-        if not (final_version["dotted"] or final_version["plain"] or final_version["date"]):
-            final_version = scanner.detect_addon_version(
-                archive_name, [exe_path.name] if exe_path else [], game["folder_name"])
-        if final_version["dotted"] or final_version["plain"] or final_version["date"]:
-            db.set_installed_version(game_id, **final_version)
+        _record_installed_version(game_id, addon_result, archive_name, exe_path,
+                                  game["folder_name"])
 
         prog("Done", 100, f"'{title}' installed!")
         return {"success": True, "error": None,
@@ -2104,12 +2111,8 @@ def run_install(game_id: int, options: dict, progress_cb: Callable = None) -> di
         addon_result = _install_pending_addons(
             game_id, prefix_path, wine_bin,
             options.get("selected_addon_ids"), tmp_base, prog)
-        final_version = addon_result["installed_version"]
-        if not (final_version["dotted"] or final_version["plain"] or final_version["date"]):
-            final_version = scanner.detect_addon_version(
-                archive_name, [exe_path.name] if exe_path else [], game["folder_name"])
-        if final_version["dotted"] or final_version["plain"] or final_version["date"]:
-            db.set_installed_version(game_id, **final_version)
+        _record_installed_version(game_id, addon_result, archive_name, exe_path,
+                                  game["folder_name"])
 
         prog("Done", 100, f"'{title}' installed!")
         return {

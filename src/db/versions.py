@@ -34,16 +34,51 @@ def _normalize_base_url(url: str) -> str:
 
 
 def get_version_sites() -> list:
-    """Return all version_sites rows ordered by label."""
+    """Return all version_sites rows ordered by label, each with its
+    `platform` (one per site for now; see version_site_platforms)."""
+    with get_connection() as conn:
+        return conn.execute("""
+            SELECT s.*, COALESCE(
+                (SELECT platform FROM version_site_platforms p
+                 WHERE p.site_id = s.id ORDER BY platform LIMIT 1), 'pc') AS platform
+            FROM version_sites s ORDER BY s.label COLLATE NOCASE
+        """).fetchall()
+
+
+def get_site_platform(site_id: int) -> str:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT platform FROM version_site_platforms WHERE site_id=? "
+            "ORDER BY platform LIMIT 1", (site_id,)).fetchone()
+    return row["platform"] if row else "pc"
+
+
+def set_site_platform(site_id: int, platform: str) -> None:
+    """Make `platform` this site's (only) platform."""
+    with get_connection() as conn:
+        conn.execute("DELETE FROM version_site_platforms WHERE site_id=?", (site_id,))
+        conn.execute("INSERT INTO version_site_platforms (site_id, platform) VALUES (?, ?)",
+                     (site_id, platform or "pc"))
+
+
+# SQL fragment: the game aliased `g` is on a platform this site (param) covers.
+_GAME_ON_SITE_PLATFORM = """
+    COALESCE((SELECT c2.platform_type FROM categories c2
+              WHERE c2.folder_name = g.category), 'pc')
+    IN (SELECT platform FROM version_site_platforms WHERE site_id = ?)"""
+
+
+def game_on_site_platform(game_id: int, site_id: int) -> bool:
     with get_connection() as conn:
         return conn.execute(
-            "SELECT * FROM version_sites ORDER BY label COLLATE NOCASE"
-        ).fetchall()
+            f"SELECT 1 FROM games g WHERE g.id=? AND {_GAME_ON_SITE_PLATFORM}",
+            (game_id, site_id)).fetchone() is not None
 
 
 def get_or_create_version_site_by_base_url(base_url: str, label: str = "",
                                             suffix: str = "",
-                                            auto_track: bool = False) -> sqlite3.Row:
+                                            auto_track: bool = False,
+                                            platform: str = "pc") -> sqlite3.Row:
     """
     Look up a version_sites row by normalized base_url.
     If found, return it (ignoring label/suffix/auto_track — caller uses the
@@ -67,9 +102,12 @@ def get_or_create_version_site_by_base_url(base_url: str, label: str = "",
             VALUES (?, ?, ?, ?)
         """, (display_label, base_url.rstrip("/"), suffix,
               1 if auto_track else 0))
-        return conn.execute(
+        row = conn.execute(
             "SELECT * FROM version_sites WHERE id=last_insert_rowid()"
         ).fetchone()
+        conn.execute("INSERT OR IGNORE INTO version_site_platforms (site_id, platform) "
+                     "VALUES (?, ?)", (row["id"], platform or "pc"))
+        return row
 
 
 def _base_url_to_label(base_url: str) -> str:
@@ -177,29 +215,23 @@ def update_version_tracker_result(tracker_id: int, status: str,
                                    dotted_version: Optional[str] = None,
                                    plain_version:  Optional[str] = None,
                                    date_version:   Optional[str] = None,
-                                   error_msg:      Optional[str] = None):
+                                   error_msg:      Optional[str] = None,
+                                   version_codes:  Optional[list] = None):
     """
     Record the result of a version check.
 
-    Rules:
     - last_status, last_error, last_checked_at always update.
-    - dotted_version / plain_version / date_version update ONLY when
-      status == 'ok' AND the new value is strictly higher than what's
-      stored (monotonic — never regress).
-    - On 'error' or 'no_match', stored version values are left as-is.
-    - If tracker_id no longer exists (deleted while check was running), no-op.
-
-    version_check.py's sort_key() is used for dotted/plain comparisons.
-    date_version uses date_sort_key() instead — dates are chronological,
-    NOT comparable via the same numeric-tuple logic as dotted versions
-    (e.g. "14.08.2023" must not be read as major.minor.patch = 14.8.2023).
+    - On 'ok' the stored values become what the page shows now — all three
+      together, so a value the page no longer shows is cleared. A wrong
+      value (an install size read as a version) is corrected by the next
+      check instead of sticking. The "Latest" version across all of a
+      game's trackers is still the highest (get_best_versions_for_game).
+    - An 'ok' that yielded only release codes nothing matched leaves the
+      stored values alone (no usable reading).
+    - On 'error' or 'no_match', stored values are left as-is.
+    - If tracker_id no longer exists (deleted while checking), no-op.
     """
-    try:
-        import version_check as _vc
-        has_vc = True
-    except ImportError:
-        has_vc = False
-
+    import version_check as _vc
     with get_connection() as conn:
         row = conn.execute(
             "SELECT * FROM version_trackers WHERE id=?", (tracker_id,)
@@ -207,34 +239,18 @@ def update_version_tracker_result(tracker_id: int, status: str,
         if not row:
             return  # deleted mid-check — no-op
 
-        new_dotted = row["dotted_version"]
-        new_plain  = row["plain_version"]
-        try:
-            new_date = row["date_version"]
-        except (IndexError, KeyError):
-            new_date = None  # older DB row from before this column existed
+        # A release code ("v302256" for Steam's 1.0302256) that matches one
+        # of the game's linked versions stands for that version and build.
+        if status == "ok" and version_codes:
+            for code in version_codes:
+                hit = resolve_version_code(row["game_id"], code, conn=conn)
+                if hit and (not dotted_version
+                            or _vc.sort_key(hit[0]) > _vc.sort_key(dotted_version)):
+                    dotted_version, plain_version = hit
 
-        if status == "ok" and has_vc:
-            if dotted_version and (
-                not new_dotted
-                or _vc.sort_key(dotted_version) > _vc.sort_key(new_dotted)
-            ):
-                new_dotted = dotted_version
-            if plain_version and (
-                not new_plain
-                or _vc.sort_key(plain_version) > _vc.sort_key(new_plain)
-            ):
-                new_plain = plain_version
-            if date_version and (
-                not new_date
-                or _vc.date_sort_key(date_version) > _vc.date_sort_key(new_date)
-            ):
-                new_date = date_version
-        elif status == "ok":
-            # version_check not available — accept values as-is
-            new_dotted = dotted_version or new_dotted
-            new_plain  = plain_version  or new_plain
-            new_date   = date_version   or new_date
+        values = (row["dotted_version"], row["plain_version"], row["date_version"])
+        if status == "ok" and (dotted_version or plain_version or date_version):
+            values = (dotted_version, plain_version, date_version)
 
         conn.execute("""
             UPDATE version_trackers
@@ -245,7 +261,7 @@ def update_version_tracker_result(tracker_id: int, status: str,
                 plain_version   = ?,
                 date_version    = ?
             WHERE id = ?
-        """, (status, error_msg, new_dotted, new_plain, new_date, tracker_id))
+        """, (status, error_msg, *values, tracker_id))
 
 
 def get_trackers_for_game(game_id: int) -> list:
@@ -290,136 +306,6 @@ def get_all_trackers(include_blacklisted: bool = False) -> list:
         """).fetchall()
 
 
-def get_best_versions_for_game(game_id: int) -> dict:
-    """
-    Compute the highest version seen across ALL trackers for a game,
-    per format bucket.
-
-    Returns:
-        {
-          "dotted": str | None,   -- highest dotted version found
-          "plain":  str | None,   -- highest plain/build-number version found
-          "date":   str | None,   -- highest date-based version found (chronological)
-          "dotted_url":  str | None,  -- source URL for the dotted winner
-          "plain_url":   str | None,  -- source URL for the plain winner
-          "date_url":    str | None,  -- source URL for the date winner
-          "dotted_checked_at": str | None,
-          "plain_checked_at":  str | None,
-          "date_checked_at":   str | None,
-        }
-
-    Tie-breaking (multiple trackers with identical highest value):
-      prefer most recently checked (last_checked_at DESC), then lowest id.
-
-    Also folds in version_equivalences: for each distinct plain value any
-    tracker has reported, checks for a dotted equivalent and includes it
-    as a candidate in the dotted comparison.
-    """
-    try:
-        import version_check as _vc
-        sort_key = _vc.sort_key
-        date_sort_key = _vc.date_sort_key
-    except ImportError:
-        sort_key = lambda v: v  # fallback: lexicographic
-        date_sort_key = lambda v: v
-
-    with get_connection() as conn:
-        rows = conn.execute("""
-            SELECT vt.id, vt.dotted_version, vt.plain_version, vt.date_version,
-                   vt.last_checked_at,
-                   (vs.base_url || vt.path ||
-                    CASE WHEN vt.is_manual = 1 THEN '' ELSE vs.suffix END
-                   ) AS source_url
-            FROM version_trackers vt
-            JOIN version_sites vs ON vs.id = vt.site_id
-            WHERE vt.game_id = ?
-        """, (game_id,)).fetchall()
-
-    best_dotted = best_plain = best_date = None
-    best_dotted_url = best_plain_url = best_date_url = None
-    best_dotted_checked = best_plain_checked = best_date_checked = None
-
-    # Candidates: (value, url, checked_at, tracker_id)
-    dotted_candidates: list[tuple] = []
-    plain_candidates:  list[tuple] = []
-    date_candidates:   list[tuple] = []
-
-    for row in rows:
-        if row["dotted_version"]:
-            dotted_candidates.append((
-                row["dotted_version"], row["source_url"],
-                row["last_checked_at"], row["id"]
-            ))
-        if row["plain_version"]:
-            plain_candidates.append((
-                row["plain_version"], row["source_url"],
-                row["last_checked_at"], row["id"]
-            ))
-        try:
-            row_date = row["date_version"]
-        except (IndexError, KeyError):
-            row_date = None
-        if row_date:
-            date_candidates.append((
-                row_date, row["source_url"],
-                row["last_checked_at"], row["id"]
-            ))
-
-    # Fold in dotted equivalents for every plain value seen
-    with get_connection() as conn:
-        equiv_rows = conn.execute("""
-            SELECT ve.plain_value, ve.dotted_value,
-                   vt.last_checked_at,
-                   (vs.base_url || vt.path || vs.suffix) AS source_url,
-                   vt.id
-            FROM version_equivalences ve
-            JOIN version_trackers vt ON vt.game_id = ve.game_id
-            JOIN version_sites vs    ON vs.id = vt.site_id
-            WHERE ve.game_id = ?
-              AND vt.plain_version = ve.plain_value
-        """, (game_id,)).fetchall()
-    for eq in equiv_rows:
-        dotted_candidates.append((
-            eq["dotted_value"], eq["source_url"],
-            eq["last_checked_at"], eq["id"]
-        ))
-
-    # Pick best dotted: highest sort_key, tie-break by most recent checked then lowest id
-    if dotted_candidates:
-        best = max(
-            dotted_candidates,
-            key=lambda c: (sort_key(c[0]), c[2] or "", -c[3])
-        )
-        best_dotted, best_dotted_url, best_dotted_checked, _ = best
-
-    # Pick best plain
-    if plain_candidates:
-        best = max(
-            plain_candidates,
-            key=lambda c: (sort_key(c[0]), c[2] or "", -c[3])
-        )
-        best_plain, best_plain_url, best_plain_checked, _ = best
-
-    # Pick best date — chronological comparison, NOT the dotted sort_key
-    if date_candidates:
-        best = max(
-            date_candidates,
-            key=lambda c: (date_sort_key(c[0]), c[2] or "", -c[3])
-        )
-        best_date, best_date_url, best_date_checked, _ = best
-
-    return {
-        "dotted":            best_dotted,
-        "plain":             best_plain,
-        "date":              best_date,
-        "dotted_url":        best_dotted_url,
-        "plain_url":         best_plain_url,
-        "date_url":          best_date_url,
-        "dotted_checked_at": best_dotted_checked,
-        "plain_checked_at":  best_plain_checked,
-        "date_checked_at":   best_date_checked,
-    }
-
 
 def log_autotrack_attempt(game_id: int, site_id: int, result: str):
     """
@@ -445,7 +331,8 @@ def get_unattempted_new_games_for_site(site_id: int,
     for this site: not already in version_trackers for this site, and
     not logged as 'no_match' in version_autotrack_log for this site.
     'error' entries ARE retried (not excluded here).
-    Excludes games in blacklisted categories.
+    Excludes games in blacklisted categories, and games on a platform the
+    site isn't set up for (see version_site_platforms).
     """
     if not new_game_ids:
         return []
@@ -459,6 +346,8 @@ def get_unattempted_new_games_for_site(site_id: int,
             LEFT JOIN categories c ON c.folder_name = g.category
             WHERE g.id IN ({placeholders})
               AND (c.blacklisted IS NULL OR c.blacklisted = 0)
+              AND COALESCE(c.platform_type, 'pc') IN
+                  (SELECT platform FROM version_site_platforms WHERE site_id = ?)
               AND g.id NOT IN (
                   SELECT game_id FROM version_trackers
                   WHERE site_id = ?
@@ -468,7 +357,7 @@ def get_unattempted_new_games_for_site(site_id: int,
                   WHERE site_id = ?
                     AND last_result = 'no_match'
               )
-        """, (*new_game_ids, site_id, site_id)).fetchall()
+        """, (*new_game_ids, site_id, site_id, site_id)).fetchall()
     return list(rows)
 
 
@@ -488,6 +377,8 @@ def get_backfill_candidates_for_site(site_id: int) -> list:
             LEFT JOIN metadata m   ON m.game_id = g.id
             LEFT JOIN categories c ON c.folder_name = g.category
             WHERE (c.blacklisted IS NULL OR c.blacklisted = 0)
+              AND COALESCE(c.platform_type, 'pc') IN
+                  (SELECT platform FROM version_site_platforms WHERE site_id = ?)
               AND g.id NOT IN (
                   SELECT game_id FROM version_trackers
                   WHERE site_id = ?
@@ -498,7 +389,7 @@ def get_backfill_candidates_for_site(site_id: int) -> list:
                     AND last_result = 'no_match'
               )
             ORDER BY COALESCE(m.title, g.display_name, g.folder_name) COLLATE NOCASE
-        """, (site_id, site_id)).fetchall()
+        """, (site_id, site_id, site_id)).fetchall()
 
 
 # ── NAS version helpers (metadata.current_version_*) ──────────────────────────
@@ -563,3 +454,419 @@ def get_nas_version(game_id: int) -> dict:
         "plain":  row["current_version_plain"],
         "date":   row["current_version_date"],
     }
+
+
+# ── NAS / installed version pairs (version + build) ───────────────────────────
+# A base game's NAS version can be a dotted version ("1.6.23508"), a plain
+# build / Switch update number ("28572959" / "1966080"), or both — both means
+# they describe the same release, and that pair is recorded in
+# version_equivalences so a tracker reporting only one of them still compares.
+
+_VERSION_KEYS = ("dotted", "plain", "date")
+
+
+def link_version_pair(game_id: int, dotted: Optional[str], plain: Optional[str],
+                      keep_existing: bool = False, source: Optional[str] = None) -> bool:
+    """Record that `plain` (build / update no.) and `dotted` are one release.
+    keep_existing=True leaves a build that's already linked alone (used by
+    the SteamDB feed, so pairs the user typed or a file name gave win).
+    Returns True if a row was added or changed."""
+    if not (dotted and plain):
+        return False
+    conflict = ("DO NOTHING" if keep_existing
+                else "DO UPDATE SET dotted_value=excluded.dotted_value, source=excluded.source")
+    with get_connection() as conn:
+        cur = conn.execute(f"""
+            INSERT INTO version_equivalences (game_id, plain_value, dotted_value, source)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(game_id, plain_value) {conflict}
+        """, (game_id, plain, dotted, source))
+        return cur.rowcount > 0
+
+
+def get_steamdb_link_candidates() -> list:
+    """Games where pairing builds with versions from SteamDB's patch feed
+    could change something — a Steam app ID, not in a blacklisted category,
+    and at least one of:
+      * the NAS or installed version has only one of version/build
+      * a tracker has no stored value yet (its page may only show a release
+        code like "v302256-17280", which needs a linked version to resolve)
+      * a tracker and the NAS copy share no bucket (tracker shows only
+        builds, NAS knows only the version, or the other way round)
+    Only PC games: metadata finds a Steam app ID by name for any game, so a
+    Switch copy of a game that's also on Steam has one too — but Steam's
+    builds and versions aren't the Switch release's.
+    Rows: game_id, steam_app_id, title."""
+    import platforms
+    has = "COALESCE({0}, '') <> ''".format
+    one_sided = "(({0}) <> ({1}))"
+    nas_d, nas_p = has("m.current_version_dotted"), has("m.current_version_plain")
+    inst_d, inst_p = has("i.installed_version_dotted"), has("i.installed_version_plain")
+    vt_d, vt_p, vt_t = (has("vt.dotted_version"), has("vt.plain_version"),
+                        has("vt.date_version"))
+    with get_connection() as conn:
+        rows = conn.execute(f"""
+            SELECT g.id AS game_id, m.steam_app_id, c.platform_type,
+                   COALESCE(m.title, g.display_name, g.folder_name) AS title
+            FROM games g
+            JOIN metadata m ON m.game_id = g.id
+            LEFT JOIN installs i ON i.game_id = g.id
+            LEFT JOIN categories c ON c.folder_name = g.category
+            WHERE m.steam_app_id IS NOT NULL AND m.steam_app_id > 0
+              AND (c.blacklisted IS NULL OR c.blacklisted = 0)
+              AND ({one_sided.format(nas_d, nas_p)}
+                   OR (i.game_id IS NOT NULL AND {one_sided.format(inst_d, inst_p)})
+                   OR EXISTS (
+                        SELECT 1 FROM version_trackers vt
+                        WHERE vt.game_id = g.id
+                          AND (NOT ({vt_d} OR {vt_p} OR {vt_t})
+                               OR (({nas_d} OR {nas_p})
+                                   AND ({vt_d} OR {vt_p})
+                                   AND NOT (({vt_d} AND {nas_d}) OR ({vt_p} AND {nas_p}))))))
+            ORDER BY title COLLATE NOCASE
+        """).fetchall()
+    return [r for r in rows if platforms.is_pc(r["platform_type"])]
+
+def resolve_version_code(game_id: int, code: str, conn=None) -> Optional[tuple]:
+    """(dotted, build) for a release code like "302256" (from "v302256-17280")
+    when one of the game's linked versions ends with it after its last dot —
+    Steam's "1.0302256". Codes under 5 digits never match (too ambiguous).
+    Returns the highest such version, or None."""
+    if not code or len(code) < 5 or not code.isdigit():
+        return None
+    sql = ("SELECT plain_value, dotted_value FROM version_equivalences "
+           "WHERE game_id=? AND dotted_value LIKE ?")
+    args = (game_id, f"%.%{code}")
+    if conn is None:
+        with get_connection() as c:
+            rows = c.execute(sql, args).fetchall()
+    else:
+        rows = conn.execute(sql, args).fetchall()
+    hits = [(r["dotted_value"], r["plain_value"]) for r in rows
+            if r["dotted_value"].rsplit(".", 1)[-1].endswith(code)]
+    if not hits:
+        return None
+    import version_check as vc
+    return max(hits, key=lambda h: (vc.sort_key(h[0]), int(h[1]) if h[1].isdigit() else 0))
+
+
+
+def record_scanned_nas_version(game_id: int, source: str, dotted: Optional[str],
+                               plain: Optional[str], date: Optional[str],
+                               dlc_count: Optional[int]) -> bool:
+    """
+    Store what a scan read from the game's file/folder name (`source`).
+    A manual NAS version is kept until `source` changes (a newer download
+    replaced the file); after that the scan's values win again — unless the
+    new name carries no version at all, in which case the manual value stays.
+    Detected values are written as a set (a stale build never sticks to a
+    new version). Returns True if anything changed.
+    """
+    new = {"dotted": dotted, "plain": plain, "date": date}
+    has_version = any(new.values())
+    with get_connection() as conn:
+        conn.execute("INSERT INTO metadata (game_id) VALUES (?) ON CONFLICT(game_id) DO NOTHING",
+                     (game_id,))
+        row = conn.execute("""
+            SELECT current_version_dotted AS dotted, current_version_plain AS plain,
+                   current_version_date AS date, nas_version_manual AS manual,
+                   nas_version_source AS source, nas_dlc_count AS dlc
+            FROM metadata WHERE game_id=?""", (game_id,)).fetchone()
+        old = {k: row[k] for k in _VERSION_KEYS}
+        manual = bool(row["manual"])
+        same_file = row["source"] is None or row["source"] == source
+        if manual and (same_file or not has_version):
+            # Keep the user's values; just remember which file they belong to.
+            if row["source"] != source or row["dlc"] != dlc_count:
+                conn.execute("UPDATE metadata SET nas_version_source=?, nas_dlc_count=? "
+                             "WHERE game_id=?", (source, dlc_count, game_id))
+            return False
+        if not has_version and same_file:
+            # Same file and nothing readable this time (or the first scan
+            # since source tracking): keep what's stored rather than wiping
+            # it. Values are only cleared when the file itself changed.
+            new = old
+        changed = (new != old or row["source"] != source or row["dlc"] != dlc_count
+                   or manual)
+        if changed:
+            conn.execute("""
+                UPDATE metadata SET current_version_dotted=?, current_version_plain=?,
+                       current_version_date=?, nas_version_source=?, nas_dlc_count=?,
+                       nas_version_manual=0
+                WHERE game_id=?""",
+                (new["dotted"], new["plain"], new["date"], source, dlc_count, game_id))
+    if changed:
+        link_version_pair(game_id, new["dotted"], new["plain"])
+        log.info("NAS version for game_id=%d (%s): %s", game_id, source,
+                 " / ".join(x for x in (new["dotted"], new["plain"], new["date"]) if x)
+                 or "none")
+    return changed
+
+
+def set_nas_version_manual(game_id: int, dotted: Optional[str], plain: Optional[str]) -> None:
+    """User-entered NAS version/build (either may be None to clear it)."""
+    with get_connection() as conn:
+        conn.execute("INSERT INTO metadata (game_id) VALUES (?) ON CONFLICT(game_id) DO NOTHING",
+                     (game_id,))
+        conn.execute("""
+            UPDATE metadata SET current_version_dotted=?, current_version_plain=?,
+                   current_version_date=NULL, nas_version_manual=1
+            WHERE game_id=?""", (dotted or None, plain or None, game_id))
+    link_version_pair(game_id, dotted, plain)
+
+
+def set_installed_version_manual(game_id: int, dotted: Optional[str], plain: Optional[str]) -> None:
+    """User-entered installed version/build (overwrites all three columns)."""
+    with get_connection() as conn:
+        conn.execute("""
+            UPDATE installs SET installed_version_dotted=?, installed_version_plain=?,
+                   installed_version_date=NULL
+            WHERE game_id=?""", (dotted or None, plain or None, game_id))
+    link_version_pair(game_id, dotted, plain)
+
+
+def seed_installed_from_nas(game_id: int, only_if_empty: bool = False) -> bool:
+    """Set the installed version to the NAS version (what was just installed).
+    Returns True if a NAS version existed and was copied."""
+    nas = get_nas_version(game_id)
+    if not any(nas.values()):
+        return False
+    with get_connection() as conn:
+        if only_if_empty:
+            row = conn.execute("""
+                SELECT installed_version_dotted, installed_version_plain, installed_version_date
+                FROM installs WHERE game_id=?""", (game_id,)).fetchone()
+            if not row or any(row):
+                return False
+        conn.execute("""
+            UPDATE installs SET installed_version_dotted=?, installed_version_plain=?,
+                   installed_version_date=?
+            WHERE game_id=?""", (nas["dotted"], nas["plain"], nas["date"], game_id))
+    return True
+
+
+def get_nas_version_info(game_id: int) -> dict:
+    """NAS version plus {"manual": bool, "dlc_count": int|None}."""
+    with get_connection() as conn:
+        row = conn.execute("""
+            SELECT current_version_dotted, current_version_plain, current_version_date,
+                   nas_version_manual, nas_dlc_count
+            FROM metadata WHERE game_id=?""", (game_id,)).fetchone()
+    if not row:
+        return {"dotted": None, "plain": None, "date": None, "manual": False, "dlc_count": None}
+    return {"dotted": row["current_version_dotted"], "plain": row["current_version_plain"],
+            "date": row["current_version_date"], "manual": bool(row["nas_version_manual"]),
+            "dlc_count": row["nas_dlc_count"]}
+
+
+
+def nas_newer_than_installed(game_id: int) -> bool:
+    from db.installs import get_installed_version
+    inst = get_installed_version(game_id)
+    if not any(inst.values()):
+        return False
+    return compare_version_dicts(game_id, get_nas_version(game_id), inst) > 0
+
+
+def mark_nas_update_notified(game_id: int, version_label: str) -> bool:
+    """Remember that `version_label` was announced. Returns False if it
+    already had been (so each new NAS version notifies once)."""
+    with get_connection() as conn:
+        row = conn.execute("SELECT nas_update_notified FROM metadata WHERE game_id=?",
+                           (game_id,)).fetchone()
+        if row and row["nas_update_notified"] == version_label:
+            return False
+        conn.execute("UPDATE metadata SET nas_update_notified=? WHERE game_id=?",
+                     (version_label, game_id))
+    return True
+
+
+# ── Shared version comparison ─────────────────────────────────────────────────
+# One set of rules for everything that compares versions — the detail page's
+# "Latest" rows, NAS vs installed, the Updates Available filter and the
+# version-update notification:
+#   * a value is dotted (1.6.2), plain (build / Switch update no.) or date
+#   * buckets are never compared with each other; dotted first, then plain,
+#     then date, using only buckets both sides have — so the same version
+#     with a newer build still counts as newer
+#   * a version and build recorded as one release (version_equivalences)
+#     fill in each other's missing half before comparing
+
+
+def _bucket_keys() -> tuple:
+    import version_check as vc   # local: version_check imports db
+    return (("dotted", vc.sort_key), ("plain", vc.sort_key), ("date", vc.date_sort_key))
+
+
+def _safe_key(key, value):
+    try:
+        return key(value)
+    except Exception:
+        return None
+
+
+def _equiv_maps(rows) -> tuple:
+    """({build: version}, {version: highest build}) from (plain_value,
+    dotted_value) rows of one game."""
+    import version_check as vc
+    p2d, d2p = {}, {}
+    for plain, dotted in rows:
+        p2d[plain] = dotted
+        cur = d2p.get(dotted)
+        if cur is None or vc.sort_key(plain) > vc.sort_key(cur):
+            d2p[dotted] = plain
+    return p2d, d2p
+
+
+def _load_equiv_maps(game_id: int, conn=None) -> tuple:
+    sql = "SELECT plain_value, dotted_value FROM version_equivalences WHERE game_id=?"
+    if conn is None:
+        with get_connection() as c:
+            rows = c.execute(sql, (game_id,)).fetchall()
+    else:
+        rows = conn.execute(sql, (game_id,)).fetchall()
+    return _equiv_maps((r["plain_value"], r["dotted_value"]) for r in rows)
+
+
+def _fill(v: dict, maps: tuple) -> dict:
+    """Copy of `v` with a missing dotted/plain filled in from a linked pair."""
+    if bool(v.get("dotted")) == bool(v.get("plain")):
+        return dict(v)
+    p2d, d2p = maps
+    v = dict(v)
+    if v.get("plain"):
+        v["dotted"] = p2d.get(v["plain"])
+    else:
+        v["plain"] = d2p.get(v["dotted"])
+    return v
+
+
+def _compare_filled(a: dict, b: dict) -> int:
+    """1 if `a` is newer than `b`, -1 if older, 0 if equal or not comparable."""
+    for k, key in _bucket_keys():
+        if a.get(k) and b.get(k):
+            ka, kb = _safe_key(key, a[k]), _safe_key(key, b[k])
+            if ka is None or kb is None:
+                return 0
+            if ka != kb:
+                return 1 if ka > kb else -1
+    return 0
+
+
+def _best_of_trackers(rows, p2d: dict) -> dict:
+    """Highest dotted/plain/date across tracker rows, with the winning row
+    for each: {"dotted": (value, row) | None, ...}. A build that's linked to
+    a version also counts as that version. Ties go to the most recently
+    checked row, then the lowest id."""
+    best = {"dotted": None, "plain": None, "date": None}
+    keys = dict(_bucket_keys())
+
+    def offer(k, value, row):
+        if not value:
+            return
+        kv = _safe_key(keys[k], value)
+        if kv is None:
+            return
+        rank = (kv, row["last_checked_at"] or "", -row["id"])
+        if best[k] is None or rank > best[k][2]:
+            best[k] = (value, row, rank)
+
+    for r in rows:
+        offer("dotted", r["dotted_version"], r)
+        if r["plain_version"]:
+            offer("dotted", p2d.get(r["plain_version"]), r)
+        offer("plain", r["plain_version"], r)
+        offer("date", r["date_version"], r)
+    return {k: (v[0], v[1]) if v else None for k, v in best.items()}
+
+
+def get_best_versions_for_game(game_id: int) -> dict:
+    """
+    Highest version across all of a game's trackers, per bucket:
+        {"dotted", "plain", "date",                 -- values or None
+         "dotted_url", "plain_url", "date_url",     -- page each came from
+         "dotted_checked_at", ...}                   -- when it was checked
+    """
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT vt.id, vt.dotted_version, vt.plain_version, vt.date_version,
+                   vt.last_checked_at,
+                   (vs.base_url || vt.path ||
+                    CASE WHEN vt.is_manual = 1 THEN '' ELSE vs.suffix END
+                   ) AS source_url
+            FROM version_trackers vt
+            JOIN version_sites vs ON vs.id = vt.site_id
+            WHERE vt.game_id = ?
+        """, (game_id,)).fetchall()
+        p2d, _ = _load_equiv_maps(game_id, conn)
+    out = {}
+    for k, hit in _best_of_trackers(rows, p2d).items():
+        out[k] = hit[0] if hit else None
+        out[f"{k}_url"] = hit[1]["source_url"] if hit else None
+        out[f"{k}_checked_at"] = hit[1]["last_checked_at"] if hit else None
+    return out
+
+
+def fill_version_equivalents(game_id: int, v: dict) -> dict:
+    """Copy of `v` with a missing dotted/plain filled in from a linked pair."""
+    if bool(v.get("dotted")) == bool(v.get("plain")):
+        return dict(v)
+    return _fill(v, _load_equiv_maps(game_id))
+
+
+def compare_version_dicts(game_id: int, a: dict, b: dict) -> int:
+    """1 if `a` is newer than `b`, -1 if older, 0 if equal or not comparable
+    (rules above)."""
+    maps = _load_equiv_maps(game_id)
+    return _compare_filled(_fill(a, maps), _fill(b, maps))
+
+
+def get_game_update_ids() -> dict:
+    """Games with an update available: {"tracker": {ids}, "nas": {ids}}.
+      tracker — a version tracker reports something newer than the NAS copy
+      nas     — the NAS copy is newer than what's installed
+    Same rules as compare_version_dicts(), in bulk (four queries), so it's
+    cheap enough for every library refresh. Used by the Updates Available
+    filter and the version-update notification."""
+    with get_connection() as conn:
+        trackers = conn.execute(
+            "SELECT id, game_id, dotted_version, plain_version, date_version, "
+            "last_checked_at FROM version_trackers").fetchall()
+        equivs = conn.execute(
+            "SELECT game_id, plain_value, dotted_value FROM version_equivalences").fetchall()
+        nas_rows = conn.execute(
+            "SELECT game_id, current_version_dotted, current_version_plain, "
+            "current_version_date FROM metadata").fetchall()
+        inst_rows = conn.execute(
+            "SELECT game_id, installed_version_dotted, installed_version_plain, "
+            "installed_version_date FROM installs").fetchall()
+
+    pairs: dict = {}
+    for r in equivs:
+        pairs.setdefault(r["game_id"], []).append((r["plain_value"], r["dotted_value"]))
+    maps = {gid: _equiv_maps(rows) for gid, rows in pairs.items()}
+    no_maps = ({}, {})
+    by_game: dict = {}
+    for r in trackers:
+        by_game.setdefault(r["game_id"], []).append(r)
+    nas = {r["game_id"]: {"dotted": r["current_version_dotted"],
+                          "plain": r["current_version_plain"],
+                          "date": r["current_version_date"]} for r in nas_rows}
+
+    out = {"tracker": set(), "nas": set()}
+    for gid, rows in by_game.items():
+        m = maps.get(gid, no_maps)
+        best = {k: (hit[0] if hit else None)
+                for k, hit in _best_of_trackers(rows, m[0]).items()}
+        if _compare_filled(_fill(best, m), _fill(nas.get(gid, {}), m)) > 0:
+            out["tracker"].add(gid)
+    for r in inst_rows:
+        inst = {"dotted": r["installed_version_dotted"],
+                "plain": r["installed_version_plain"],
+                "date": r["installed_version_date"]}
+        if not any(inst.values()):
+            continue
+        m = maps.get(r["game_id"], no_maps)
+        if _compare_filled(_fill(nas.get(r["game_id"], {}), m), _fill(inst, m)) > 0:
+            out["nas"].add(r["game_id"])
+    return out

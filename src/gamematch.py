@@ -14,6 +14,7 @@ unfiltered (Windows/DOS/Mac/Linux releases are too varied to filter on).
 """
 
 import re
+import unicodedata
 from typing import Optional
 
 # canonical key -> {"igdb": IGDB platform id, "rawg": [acceptable RAWG platform names]}
@@ -79,15 +80,23 @@ _EDITION_WORDS = {
 }
 
 
-def norm_title(t: str) -> str:
-    """Loose comparison key: lowercase, drop (..)/[..] tags, '&'→'and',
-    punctuation out, leading 'the' and edition words ('GOTY', 'Remastered'…)
-    out. Two titles that normalise equal are treated as the same game."""
-    t = (t or "").lower()
+def fold_accents(t: str) -> str:
+    """"Pokémon" → "Pokemon": letters with accents compare as their plain
+    letter (otherwise "é" splits the word in two)."""
+    return "".join(c for c in unicodedata.normalize("NFD", t or "")
+                   if not unicodedata.combining(c))
+
+
+def norm_title(t: str, keep_editions: bool = False) -> str:
+    """Loose comparison key: lowercase, accents folded, drop (..)/[..] tags,
+    '&'→'and', punctuation out, leading 'the' and edition words ('GOTY',
+    'Remastered'…) out unless keep_editions. Two titles that normalise equal
+    are treated as the same game."""
+    t = fold_accents(t).lower()
     t = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", t)
     t = t.replace("&", " and ").replace("game of the year", " ")
     t = re.sub(r"[^a-z0-9]+", " ", t).strip()
-    words = [w for w in t.split() if w not in _EDITION_WORDS]
+    words = [w for w in t.split() if keep_editions or w not in _EDITION_WORDS]
     if words and words[0] == "the":
         words = words[1:]
     return " ".join(words)
@@ -131,11 +140,11 @@ def _exception_phrases() -> list:
     return [tuple(norm_title(p).split()) for p in ROMAN_EXCEPTIONS if p]
 
 
-def group_key(t: str) -> str:
+def group_key(t: str, keep_editions: bool = False) -> str:
     """Key used to recognise the SAME game on different platforms (the PC and
     PS1 copies of Final Fantasy IX). norm_title() plus roman→arabic numerals,
     except inside the titles listed in ROMAN_EXCEPTIONS."""
-    words = norm_title(t).split()
+    words = norm_title(t, keep_editions).split()
     keep = set()                      # word positions inside an exception title
     for phrase in _exception_phrases():
         n = len(phrase)
@@ -162,3 +171,147 @@ def igdb_platform_id(category: Optional[str]) -> Optional[int]:
 def rawg_platform_names(category: Optional[str]) -> list:
     key = platform_key(category)
     return list(PLATFORMS[key]["rawg"]) if key else []
+
+
+# ── Picking the right search result ───────────────────────────────────────────
+# SteamGridDB, Steam store search and IGDB all return several results for a
+# name; taking the first one turned "Baldurs Gate Dark Alliance" into Dark
+# Alliance II and "command and conquer generals" into "Command & Conquer and
+# The Covert Operations". These score each result against the name instead.
+
+MATCH_THRESHOLD = 0.75   # below this a result is treated as "no match"
+
+
+# Words that label a release rather than name the game: ignored in one of the
+# two comparisons title_match_score() makes ("Pokémon HeartGold Version").
+_RELEASE_WORDS = _EDITION_WORDS | {"version"}
+
+
+def _match_tokens(t: str, keep_editions: bool = True) -> list:
+    """group_key() words, with apostrophes removed first so "Baldur's"
+    and "Baldurs" agree (group_key alone would make "baldur s"). With
+    keep_editions False, release words ("Gold Edition", "Version") go too."""
+    t = re.sub(r"['’`]", "", t or "")
+    words = group_key(t, keep_editions=True).split()
+    if not keep_editions:
+        words = [w for w in words if w not in _RELEASE_WORDS]
+    return words
+
+
+def _merge_compounds(a: list, b: list) -> list:
+    """Join neighbouring words of `a` that form one word of `b`:
+    ["heart", "gold"] vs ["heartgold"] → ["heartgold"]."""
+    bs, out, i = set(b), [], 0
+    while i < len(a):
+        if i + 1 < len(a) and a[i] + a[i + 1] in bs and a[i] not in bs:
+            out.append(a[i] + a[i + 1])
+            i += 2
+        else:
+            out.append(a[i])
+            i += 1
+    return out
+
+
+def _contains_run(c: list, q: list) -> bool:
+    """True if q appears in c as consecutive words, in order."""
+    n = len(q)
+    return any(c[i:i + n] == q for i in range(len(c) - n + 1))
+
+
+def _expand_acronyms(q: list, c: list) -> list:
+    """Replace a query word that spells the initials of consecutive result
+    words with those words: "gta 5" vs "grand theft auto 5"."""
+    out = []
+    for w in q:
+        if len(w) >= 2 and w.isalpha() and w not in c:
+            for i in range(len(c) - len(w) + 1):
+                if "".join(x[0] for x in c[i:i + len(w)]) == w:
+                    out.extend(c[i:i + len(w)])
+                    break
+            else:
+                out.append(w)
+        else:
+            out.append(w)
+    return out
+
+
+def _token_score(q: list, c: list) -> float:
+    if not q or not c:
+        return 0.0
+    q = _merge_compounds(q, c)
+    c = _merge_compounds(c, q)
+    if q == c:
+        return 1.0
+    q = _expand_acronyms(q, c)
+    if q == c:
+        return 1.0
+    qs, cs = set(q), set(c)
+    common = len(qs & cs)
+    dice = 2 * common / (len(qs) + len(cs))
+    if common == len(qs) and _contains_run(c, q):
+        score = max(dice, 0.9)         # the name, plus a subtitle/edition around it
+    elif common == len(qs):
+        score = 0.85 * dice            # words inserted INTO the name: another game
+    else:
+        score = 0.85 * (common / len(qs)) * dice ** 0.5
+        score = max(score, dice * 0.9)
+    nums_q = {w for w in qs if w.isdigit()}
+    nums_c = {w for w in cs if w.isdigit()}
+    if nums_q != nums_c:
+        score *= 0.3
+    return score
+
+
+def title_match_score(query: str, candidate: str) -> float:
+    """0..1 — how well a search result's title fits the name searched for.
+      1.0   same title (ignoring case, accents, punctuation, '&'/'and',
+            III/3, "Heart Gold"/"HeartGold")
+      0.95  same once release words are ignored ('Deluxe Edition',
+            'Version', 'Gold')
+      ~0.9  the name with a subtitle around it ("Witcher 3" → "The
+            Witcher 3: Wild Hunt")
+      lower partial overlap, or words inserted into the name ("Pokemon X"
+            vs "Pokemon Ancestral X")
+    A different sequel number on either side cuts the score hard, so
+    "Dark Alliance" never picks "Dark Alliance II"."""
+    qf, cf = _match_tokens(query), _match_tokens(candidate)
+    full = _token_score(qf, cf)
+    # Ignoring release words may not throw away a word that tells two games
+    # apart: "Pokemon Gold" mustn't fit "Pokémon Silver Version". It counts
+    # only if the name's release words are in the result too, or the result
+    # adds nothing but release words ("… Deluxe Edition" → "…").
+    q_rel = {w for w in qf if w in _RELEASE_WORDS}
+    extra = set(_merge_compounds(cf, qf)) - set(_merge_compounds(qf, cf))
+    if q_rel <= set(cf) or extra <= _RELEASE_WORDS:
+        core = 0.95 * _token_score(_match_tokens(query, False),
+                                   _match_tokens(candidate, False))
+    else:
+        core = 0.0
+    return round(max(full, core), 3)
+
+
+def best_title_match(query, items, name=lambda x: x, threshold: float = MATCH_THRESHOLD):
+    """(item, score) for the item whose name(item) best fits `query` (a
+    string, or several names to try — the highest score counts), or
+    (None, best_score) if none reaches `threshold`. Ties keep the earlier
+    item (the search service's own ranking)."""
+    queries = [query] if isinstance(query, str) else [x for x in query if x]
+    best, best_score = None, 0.0
+    for it in items:
+        s = max((title_match_score(qq, name(it) or "") for qq in queries), default=0.0)
+        if s > best_score:
+            best, best_score = it, s
+    return (best, best_score) if best_score >= threshold else (None, best_score)
+
+
+def search_name_variants(name: str) -> list:
+    """Names to search for, most specific first: as cleaned, then without
+    edition words ("... Deluxe Edition" → "..."), then with 'and' as '&'."""
+    stripped = re.sub(r"\s*\bgame of the year\b", "", name or "", flags=re.I)
+    stripped = " ".join(w for w in stripped.split()
+                        if w.lower().strip(":-–") not in _EDITION_WORDS)
+    out = [name]
+    for v in (stripped, re.sub(r"\band\b", "&", stripped, flags=re.I)):
+        if v and v not in out:
+            out.append(v)
+    return out

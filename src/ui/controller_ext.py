@@ -260,7 +260,7 @@ class ControllerExt(QObject):
         UNselected tile must not wear the gold border (that means 'selected');
         the white cursor ring marks it instead."""
         try:
-            from ui.library_view import GameTile
+            from ui.game_tile import GameTile
         except Exception:
             return
         if getattr(GameTile, "_cx_patched", False) or not hasattr(GameTile, "_restyle"):
@@ -301,6 +301,9 @@ class ControllerExt(QObject):
             return
         self.mode = m
         self._apply_hint()
+        hook = getattr(self.mw, "_ctrl_input_mode_changed", None)
+        if hook is not None:
+            hook(m)
         for w in QApplication.topLevelWidgets():
             if isinstance(w, (QMessageBox, QInputDialog)) and w.isVisible():
                 (self.decorate if m == "pad" else self.undecorate)(w)

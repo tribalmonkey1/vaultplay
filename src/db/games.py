@@ -94,6 +94,9 @@ def get_games_for_library() -> list:
                 g.category,
                 g.install_tag,
                 g.first_seen,
+                g.missing_from_nas,
+                m.current_version_dotted AS nas_dotted,
+                m.current_version_plain  AS nas_plain,
                 COALESCE(m.title, g.display_name, g.folder_name) AS title,
                 m.cover_url,
                 m.developer,
@@ -161,7 +164,22 @@ def get_games_missing_metadata() -> list:
         """).fetchall()
 
 
-def upsert_metadata(game_id: int, data: dict):
+_ART_KEEP = """cover_url    = COALESCE(excluded.cover_url, metadata.cover_url),
+                hero_url     = COALESCE(excluded.hero_url,  metadata.hero_url),
+                logo_url     = COALESCE(excluded.logo_url,  metadata.logo_url),
+                screenshots  = COALESCE(excluded.screenshots, metadata.screenshots),"""
+_ART_REPLACE = """cover_url    = excluded.cover_url,
+                hero_url     = excluded.hero_url,
+                logo_url     = excluded.logo_url,
+                screenshots  = excluded.screenshots,"""
+
+
+def upsert_metadata(game_id: int, data: dict, replace_art: bool = False):
+    """Save fetched/edited metadata. Art (cover/hero/logo/screenshots) normally
+    keeps the old value when the new one is empty, so art you picked
+    survives a refresh that finds none. replace_art=True writes the new
+    values as-is — used when a refresh matched a DIFFERENT game (or none),
+    whose old art would otherwise stay on the tile."""
     def _to_json(v):
         """Accept already-serialized strings or lists."""
         if v is None:
@@ -191,12 +209,9 @@ def upsert_metadata(game_id: int, data: dict):
                 ip_holder    = excluded.ip_holder,
                 release_date = excluded.release_date,
                 genres       = excluded.genres,
-                cover_url    = COALESCE(excluded.cover_url, metadata.cover_url),
-                hero_url     = COALESCE(excluded.hero_url,  metadata.hero_url),
-                logo_url     = COALESCE(excluded.logo_url,  metadata.logo_url),
-                screenshots  = COALESCE(excluded.screenshots, metadata.screenshots),
+                {art}
                 fetched_at   = datetime('now')
-        """, {
+        """.replace("{art}", _ART_REPLACE if replace_art else _ART_KEEP), {
             "game_id":      game_id,
             "sgdb_id":      data.get("sgdb_id"),
             "igdb_id":      data.get("igdb_id"),
@@ -229,3 +244,95 @@ def set_game_missing_from_nas(game_id: int, missing: bool):
             "UPDATE games SET missing_from_nas=? WHERE id=?",
             (1 if missing else 0, game_id)
         )
+
+
+def merge_renamed_game(old_id: int, new_id: int) -> None:
+    """
+    A game's folder/file was renamed on the NAS: the scan saw the old path
+    vanish and registered the new name as a new game (new_id). Keep the
+    original row — and everything attached to it (playtime, favorites,
+    collections, tags, installs, trackers, metadata) — and move the new
+    name/path onto it. The duplicate row is deleted; its freshly scanned
+    addons move over. NAS version info is re-applied by the caller (so the
+    "manual until the file changes" rule sees the new name).
+    """
+    with get_connection() as conn:
+        new = conn.execute("SELECT * FROM games WHERE id=?", (new_id,)).fetchone()
+        old = conn.execute("SELECT * FROM games WHERE id=?", (old_id,)).fetchone()
+        if not new or not old:
+            return
+        conn.execute("DELETE FROM game_addons WHERE game_id=?", (old_id,))
+        conn.execute("UPDATE game_addons SET game_id=? WHERE game_id=?", (old_id, new_id))
+        conn.execute("DELETE FROM games WHERE id=?", (new_id,))
+        install_tag = old["install_tag"] if old["install_tag_override"] else new["install_tag"]
+        conn.execute("""
+            UPDATE games SET folder_name=?, nas_path=?, display_name=?, file_type=?,
+                   archive_name=?, size_bytes=?, install_tag=?, missing_from_nas=0,
+                   last_scanned=datetime('now')
+            WHERE id=?""",
+            (new["folder_name"], new["nas_path"], new["display_name"], new["file_type"],
+             new["archive_name"], new["size_bytes"], install_tag, old_id))
+
+
+def game_has_user_data(game_id: int) -> bool:
+    """True if the user did anything with this game that a re-scan can't
+    rebuild: installed it, played it, favorited or hid it, set a completion
+    status, put it in a collection, set up a version tracker or edited its
+    metadata by hand."""
+    with get_connection() as conn:
+        for sql in ("SELECT 1 FROM installs WHERE game_id=?",
+                    "SELECT 1 FROM collection_games WHERE game_id=?",
+                    "SELECT 1 FROM version_trackers WHERE game_id=?",
+                    "SELECT 1 FROM metadata WHERE game_id=? AND COALESCE(user_edited, 0) = 1"):
+            if conn.execute(sql, (game_id,)).fetchone():
+                return True
+        st = conn.execute("""SELECT is_favorite, is_hidden, playtime_minutes, completion_status
+                             FROM game_state WHERE game_id=?""", (game_id,)).fetchone()
+    return bool(st and (st["is_favorite"] or st["is_hidden"]
+                        or (st["playtime_minutes"] or 0) > 0
+                        or (st["completion_status"] or "unplayed") != "unplayed"))
+
+
+def delete_game(game_id: int) -> None:
+    with get_connection() as conn:
+        conn.execute("DELETE FROM games WHERE id=?", (game_id,))
+
+
+def get_metadata_match(game_id: int):
+    """(sgdb_id, igdb_id, steam_app_id, title, user_edited) of the stored
+    match, or None if the game has no metadata row."""
+    with get_connection() as conn:
+        return conn.execute(
+            "SELECT sgdb_id, igdb_id, steam_app_id, title, "
+            "COALESCE(user_edited, 0) AS user_edited FROM metadata WHERE game_id=?",
+            (game_id,)).fetchone()
+
+
+def clear_match_extras(game_id: int) -> None:
+    """After a refresh matched a different game (or none): drop the old
+    game's ProtonDB data, which belongs to its Steam app ID."""
+    with get_connection() as conn:
+        conn.execute("""
+            UPDATE metadata SET protondb_tier=NULL, protondb_reports=0,
+                   recommended_proton=NULL, protondb_fetched_at=NULL,
+                   protondb_internal_id=NULL, protondb_version_counts=NULL
+            WHERE game_id=?""", (game_id,))
+
+
+def set_metadata_user_edited(game_id: int, edited: bool) -> None:
+    with get_connection() as conn:
+        conn.execute("UPDATE metadata SET user_edited=? WHERE game_id=?",
+                     (1 if edited else 0, game_id))
+
+
+def get_match_review_rows() -> list:
+    """Every game with a metadata title, for the mismatch finder:
+    id, folder_name, category, title, steam_app_id, user_edited."""
+    with get_connection() as conn:
+        return conn.execute("""
+            SELECT g.id, g.folder_name, g.category, m.title, m.steam_app_id,
+                   COALESCE(m.user_edited, 0) AS user_edited
+            FROM games g JOIN metadata m ON m.game_id = g.id
+            WHERE m.title IS NOT NULL AND m.title <> ''
+            ORDER BY g.category, g.folder_name COLLATE NOCASE
+        """).fetchall()

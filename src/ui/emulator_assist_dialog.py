@@ -44,13 +44,21 @@ class EmulatorAssistDialog(QDialog):
         root.setContentsMargins(22, 20, 22, 16)
         root.setSpacing(12)
 
-        head = QLabel(f"One more step: install it in <b>{name}</b>")
+        # launch_file: the game itself is already installed (it launches from
+        # its file) and only extras — DLC / updates — go into the emulator.
+        extras_only = bool(assist.get("launch_file"))
+        head = QLabel(f"The game is installed. Now add its DLC in <b>{name}</b>"
+                      if extras_only else f"One more step: install it in <b>{name}</b>")
         head.setFont(QFont("DM Sans", 13))
         head.setWordWrap(True)
         head.setStyleSheet(f"color: {COLORS['text']}; {_BASE}")
         root.addWidget(head)
 
-        how = QLabel(f"{platforms.platform_label(plat)} games live inside {name} itself. "
+        how = QLabel((f"{platforms.platform_label(plat)} DLC and updates live inside {name} "
+                      f"itself. {_STEPS.get(plat, '')} Then come back and press Continue — "
+                      "or Not now to play without them for now.")
+                     if extras_only else
+                     f"{platforms.platform_label(plat)} games live inside {name} itself. "
                      f"{_STEPS.get(plat, '')} Then come back and press Continue.")
         how.setFont(QFont("DM Sans", 10))
         how.setWordWrap(True)

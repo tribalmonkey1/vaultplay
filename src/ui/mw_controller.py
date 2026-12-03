@@ -286,6 +286,42 @@ class MainWindowControllerMixin:
         else:
             self._ctrl_set_zone("sidebar")
 
+    def _ctrl_input_mode_changed(self, mode: str):
+        """Controller focus rings only make sense while the controller is in
+        use: switching to mouse/keyboard hides whichever ring is showing
+        (sidebar, header, the page's own focus, Settings); picking the
+        controller up again brings the same one back where it was."""
+        try:
+            idx = self.stack.currentIndex()
+            zone = getattr(self, "_ctrl_zone", None)
+            if mode == "kbm":
+                self._ctrl_hidden_ring = (idx, zone)
+                self.sidebar.controller_set_focus_visible(False)
+                self.library_view.controller_header_set_visible(False)
+                if idx == 2:
+                    self.settings_view.set_controller_focus_visible(False)
+                elif zone == "content":
+                    cw = self._ctrl_content_widget()
+                    if cw is not None:
+                        cw.set_controller_focus_visible(False)
+                return
+            hidden = getattr(self, "_ctrl_hidden_ring", None)
+            self._ctrl_hidden_ring = None
+            if hidden is None or hidden[0] != idx:
+                return                  # page changed meanwhile: nothing to restore
+            if idx == 2:
+                self.settings_view.set_controller_focus_visible(True)
+            elif zone == "sidebar":
+                self.sidebar.controller_set_focus_visible(True)
+            elif zone == "header":
+                self.library_view.controller_header_set_visible(True)
+            elif zone == "content":
+                cw = self._ctrl_content_widget()
+                if cw is not None:
+                    cw.set_controller_focus_visible(True)
+        except Exception:
+            log.debug("_ctrl_input_mode_changed: ignored error", exc_info=True)
+
     def _ctrl_set_zone(self, zone: Optional[str]):
         self._ctrl_zone = zone
         self.library_view.controller_header_set_visible(zone == "header")

@@ -217,7 +217,10 @@ def complete(game_id: int, assist: dict, dest) -> dict:
     refresh(assist)
     main = main_item(assist)
     if main is None:
-        launch = next((i.get("launch") for i in assist["items"] if i.get("launch")), None)
+        # The game launches from its own file (launch_file, set when only
+        # extras like DLC need the emulator), else from the installed title.
+        launch = assist.get("launch_file") or next(
+            (i.get("launch") for i in assist["items"] if i.get("launch")), None)
     else:
         launch = main.get("target")
     if not launch:

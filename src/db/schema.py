@@ -134,7 +134,7 @@ def init_db():
             );
 
             -- version_trackers: one row per (game, site) pair.
-            -- Stored version values are monotonic — never regress to a lower value.
+            -- Stored version values are the page's reading at the last successful check.
             -- Source URL is never stored; always computed as base_url + path + suffix.
             CREATE TABLE IF NOT EXISTS version_trackers (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -146,9 +146,9 @@ def init_db():
                 last_checked_at TEXT,
                 last_status     TEXT,       -- 'ok' | 'no_match' | 'error'
                 last_error      TEXT,
-                dotted_version  TEXT,       -- highest dotted version EVER seen (monotonic)
-                plain_version   TEXT,       -- highest plain/build-number version EVER seen (monotonic)
-                date_version    TEXT,       -- highest date-based version EVER seen (chronologically monotonic)
+                dotted_version  TEXT,       -- dotted version at the last successful check
+                plain_version   TEXT,       -- build / update number at the last successful check
+                date_version    TEXT,       -- date-based version at the last successful check
                 created_at      TEXT DEFAULT (datetime('now')),
                 UNIQUE(game_id, site_id)
             );
@@ -261,7 +261,61 @@ def init_db():
     _migrate_db()
     _rekey_games_per_category()
     _ensure_lookup_indexes()
+    _ensure_version_site_platforms()
+    _ensure_equivalence_source()
     _init_default_settings()
+
+
+def _ensure_equivalence_source():
+    """version_equivalences.source: 'steamdb' for pairs read from SteamDB's
+    patch feed, NULL for pairs typed by hand or read from a file name — so
+    feed pairs can be told apart and removed if ever needed.
+
+    One-time cleanup (setting migr_console_steam_pairs_v1): the first SteamDB
+    release also looked at console games that have a Steam app ID (metadata
+    finds one by name), linking Steam builds to e.g. a Switch copy. Switch
+    update numbers are always multiples of 65536, so a Switch pair whose
+    number isn't one came from Steam and is removed."""
+    with get_connection() as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(version_equivalences)")}
+        if "source" not in cols:
+            conn.execute("ALTER TABLE version_equivalences ADD COLUMN source TEXT")
+        done = conn.execute(
+            "SELECT 1 FROM settings WHERE key='migr_console_steam_pairs_v1'").fetchone()
+        if done:
+            return
+        cur = conn.execute("""
+            DELETE FROM version_equivalences
+            WHERE game_id IN (
+                    SELECT g.id FROM games g
+                    JOIN categories c ON c.folder_name = g.category
+                    WHERE c.platform_type IN ('switch', 'switch2'))
+              AND (plain_value GLOB '*[^0-9]*' OR CAST(plain_value AS INTEGER) % 65536 <> 0)
+        """)
+        if cur.rowcount:
+            import logging
+            logging.getLogger(__name__).info(
+                "Removed %d Steam build pairs from Switch games", cur.rowcount)
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) "
+                     "VALUES ('migr_console_steam_pairs_v1', '1')")
+
+
+def _ensure_version_site_platforms():
+    """Which platform each tracker site is for. A link table (not a column)
+    so a site can later cover several platforms without a data migration —
+    the UI currently offers one platform per site. Sites that predate this
+    are PC sites."""
+    with get_connection() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS version_site_platforms (
+                site_id  INTEGER NOT NULL REFERENCES version_sites(id) ON DELETE CASCADE,
+                platform TEXT NOT NULL,
+                PRIMARY KEY (site_id, platform)
+            )""")
+        conn.execute("""
+            INSERT OR IGNORE INTO version_site_platforms (site_id, platform)
+            SELECT id, 'pc' FROM version_sites
+            WHERE id NOT IN (SELECT site_id FROM version_site_platforms)""")
 
 
 def _ensure_lookup_indexes():
@@ -452,6 +506,9 @@ def _migrate_db():
             ("steam_app_id",            "ALTER TABLE metadata ADD COLUMN steam_app_id INTEGER"),
             ("protondb_internal_id",    "ALTER TABLE metadata ADD COLUMN protondb_internal_id INTEGER"),
             ("protondb_version_counts", "ALTER TABLE metadata ADD COLUMN protondb_version_counts TEXT"),
+            # 1 after a save from Edit Metadata — the mismatch finder leaves
+            # those unticked; a re-match from the folder name resets it to 0
+            ("user_edited",             "ALTER TABLE metadata ADD COLUMN user_edited INTEGER DEFAULT 0"),
             # current_version_* — the base game's own NAS-detected version,
             # refreshed on every scan (not just at install time). Was
             # inert scaffolding until Update & DLC Install Support wired it
@@ -477,6 +534,15 @@ def _migrate_db():
             ("trailer_source",          "ALTER TABLE metadata ADD COLUMN trailer_source TEXT"),
             ("trailer_manual_override", "ALTER TABLE metadata ADD COLUMN trailer_manual_override INTEGER DEFAULT 0"),
             ("media_gallery",           "ALTER TABLE metadata ADD COLUMN media_gallery TEXT"),
+            # NAS version details: nas_version_manual = the user set it by hand
+            # (kept until nas_version_source — the file/folder name it was read
+            # from — changes); nas_dlc_count from a "(xG+yU+zD)" tag;
+            # nas_update_notified = the NAS version last announced as newer
+            # than the installed one (so each new version notifies once).
+            ("nas_version_manual",      "ALTER TABLE metadata ADD COLUMN nas_version_manual INTEGER DEFAULT 0"),
+            ("nas_version_source",      "ALTER TABLE metadata ADD COLUMN nas_version_source TEXT"),
+            ("nas_dlc_count",           "ALTER TABLE metadata ADD COLUMN nas_dlc_count INTEGER"),
+            ("nas_update_notified",     "ALTER TABLE metadata ADD COLUMN nas_update_notified TEXT"),
         ]:
             if col not in meta_cols:
                 conn.execute(sql)

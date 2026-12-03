@@ -37,8 +37,8 @@ class GameDetailControllerMixin:
             row = [w for w in (self.fav_btn, self.hide_btn) if ok(w)]
             if row:
                 rows.append(row)
-            for w in (self.track_versions_btn, self.edit_metadata_btn,
-                      self.add_to_collection_btn):
+            for w in (self.track_versions_btn, self.edit_versions_btn, self.edit_metadata_btn,
+                      self.add_to_collection_btn, self.remove_missing_btn):
                 if ok(w):
                     rows.append([w])
             if ok(self.install_btn):
@@ -181,8 +181,8 @@ class GameDetailControllerMixin:
         if self._mode == "game" and self._game_id:
             self._on_add_to_collection_clicked(controller=True)
 
-    _CTRL_NAMES = ("media_gallery", "fav_btn", "hide_btn", "track_versions_btn",
-                   "edit_metadata_btn", "add_to_collection_btn", "install_btn",
+    _CTRL_NAMES = ("media_gallery", "fav_btn", "hide_btn", "track_versions_btn", "edit_versions_btn",
+                   "edit_metadata_btn", "add_to_collection_btn", "remove_missing_btn", "install_btn",
                    "locate_btn", "launch_btn", "cogwheel_btn", "open_folder_btn",
                    "uninstall_btn", "wishlist_edit_btn", "wishlist_remove_btn",
                    "notes_edit_btn")

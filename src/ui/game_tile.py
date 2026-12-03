@@ -19,7 +19,7 @@ from PyQt6.QtGui import (QPixmap,
 import db
 import gamematch
 import metadata as meta_mod
-from ui.style import COLORS, menu_style, preselect_first_action
+from ui.style import COLORS, tooltip_css, menu_style, preselect_first_action
 log = logging.getLogger(__name__)
 
 
@@ -73,6 +73,7 @@ class GameTile(QFrame):
     state_changed  = pyqtSignal(int)   # game_id — emitted after context menu action
     track_versions = pyqtSignal(int)   # game_id — open VersionTrackerDialog
     edit_metadata  = pyqtSignal(int)   # game_id — open EditMetadataDialog
+    refresh_metadata = pyqtSignal(int) # game_id — re-match from the folder name
     # Multi-Select & Bulk Tile Actions
     long_press_triggered = pyqtSignal(int)             # game_id — held past the configured duration
     bulk_menu_requested  = pyqtSignal(int, QPoint)      # game_id, global pos — right-click while selected
@@ -85,7 +86,7 @@ class GameTile(QFrame):
                  is_playing_fn=None, active_collection_fn=None,
                  is_selected_fn=None, multi_select_active_fn=None,
                  long_press_enabled_fn=None, long_press_ms_fn=None,
-                 variants_fn=None):
+                 variants_fn=None, copy_label_fn=None):
         super().__init__(parent)
         self.game_id     = game["id"]
         # variants_fn(game_id) -> [(variant_game_id, platform_label, is_installed,
@@ -94,6 +95,10 @@ class GameTile(QFrame):
         # when the All Games view shows them as one tile. Called fresh on
         # every rebind/menu, never cached (tiles are pooled).
         self._variants_fn = variants_fn
+        # copy_label_fn(game_id) -> str | None: a short label (NAS version,
+        # or folder name) when another copy of this game in the same
+        # category is on screen, so the two tiles can be told apart.
+        self._copy_label_fn = copy_label_fn
         self.tile_width  = tile_width
         # Zero-arg-per-call callable: is_playing_fn(game_id) -> bool.
         # Bound once at construction (tiles are pooled/reused across many
@@ -197,7 +202,8 @@ class GameTile(QFrame):
         self.title_label = QLabel()
         self.title_label.setFont(QFont("DM Sans", 10, QFont.Weight.Medium))
         self.title_label.setStyleSheet(
-            f"color: {COLORS['text']}; background: transparent;"
+            f"QLabel {{ color: {COLORS['text']}; background: transparent; }}"
+            + tooltip_css()
         )
         self.title_label.setFixedWidth(tile_width - 20)
         footer_layout.addWidget(self.title_label)
@@ -223,6 +229,39 @@ class GameTile(QFrame):
         self.badge_installed.adjustSize()
         self.badge_installed.move(tile_width - self.badge_installed.width() - 8, 8)
         self.badge_installed.hide()
+
+        # Folder/file no longer on the NAS (games.missing_from_nas). The tile
+        # stays so you can see it, uninstall it or remove it from the library.
+        self.badge_missing = QLabel("Missing", parent=self)
+        self.badge_missing.setFont(QFont("DM Mono", 8))
+        self.badge_missing.setToolTip("No longer on your NAS")
+        self.badge_missing.setStyleSheet(f"""
+            QLabel {{
+                background: rgba(248,113,113,0.18);
+                border: 1px solid rgba(248,113,113,0.55);
+                border-radius: 4px;
+                color: {COLORS['danger']};
+                padding: 2px 6px;
+            }}
+        """)
+        self.badge_missing.setStyleSheet(self.badge_missing.styleSheet() + tooltip_css())
+        self.badge_missing.adjustSize()
+        self.badge_missing.hide()
+
+        # Which copy this is, when the same game sits twice in one category.
+        self.badge_copy = QLabel("", parent=self)
+        self.badge_copy.setFont(QFont("DM Mono", 8))
+        self.badge_copy.setStyleSheet(f"""
+            QLabel {{
+                background: rgba(13,15,20,0.82);
+                border: 1px solid {COLORS['border']};
+                border-radius: 4px;
+                color: {COLORS['text']};
+                padding: 2px 6px;
+            }}
+        """)
+        self.badge_copy.setStyleSheet(self.badge_copy.styleSheet() + tooltip_css())
+        self.badge_copy.hide()
 
         self.badge_favorite = QLabel("★", parent=self)
         self.badge_favorite.setFont(QFont("DM Sans", 11))
@@ -308,6 +347,24 @@ class GameTile(QFrame):
         self.title_label.setToolTip(tip)
 
         self.badge_installed.setVisible(self._is_installed)
+        missing = bool(_safe_get(game, "missing_from_nas", 0))
+        self.badge_missing.setVisible(missing)
+        if missing:
+            y = 8 + (self.badge_installed.height() + 4 if self._is_installed else 0)
+            self.badge_missing.move(self.tile_width - self.badge_missing.width() - 8, y)
+        label = self._copy_label_fn(self.game_id) if self._copy_label_fn else None
+        if label:
+            fm = self.badge_copy.fontMetrics()
+            self.badge_copy.setText(fm.elidedText(label, Qt.TextElideMode.ElideMiddle,
+                                                  self.tile_width - 32))
+            self.badge_copy.setToolTip(label)
+            self.badge_copy.adjustSize()
+            cover_h = self.cover_label.height()
+            self.badge_copy.move(self.tile_width - self.badge_copy.width() - 8,
+                                 cover_h - 26 - self.badge_copy.height() - 6)
+            self.badge_copy.show()
+        else:
+            self.badge_copy.hide()
         self.badge_favorite.setVisible(self._is_favorite or any(v[3] for v in variants))
 
         # Re-check playing state on every rebind (not just construction) —
@@ -574,7 +631,7 @@ class GameTile(QFrame):
             open_archive_action = menu.addAction("🗄  Open Archive Directory")
 
         multi_actions = {}      # action -> (kind, game_id, arg)  [multi-platform tiles]
-        edit_meta_action = fav_action = hide_action = track_action = None
+        edit_meta_action = refresh_meta_action = fav_action = hide_action = track_action = None
         new_collection_action = remove_from_active_action = None
         collection_actions = {}
         if multi:
@@ -583,6 +640,7 @@ class GameTile(QFrame):
             # Metadata
             menu.addSeparator()
             edit_meta_action = menu.addAction("✏️  Edit Metadata…")
+            refresh_meta_action = menu.addAction("🔄  Refresh Metadata")
 
             # Favorite / Hide
             menu.addSeparator()
@@ -640,6 +698,8 @@ class GameTile(QFrame):
             self._open_archive_directory(archive_actions[chosen])
         elif chosen == edit_meta_action:
             self.edit_metadata.emit(self.game_id)
+        elif chosen == refresh_meta_action:
+            self.refresh_metadata.emit(self.game_id)
         elif chosen == fav_action:
             db.set_favorite(self.game_id, not self._is_favorite)
             self.state_changed.emit(self.game_id)
@@ -669,6 +729,9 @@ class GameTile(QFrame):
         sub = menu.addMenu("✏️  Edit Metadata…")
         for vid, label, *_ in variants:
             out[sub.addAction(label)] = ("edit", vid, None)
+        sub = menu.addMenu("🔄  Refresh Metadata")
+        for vid, label, *_ in variants:
+            out[sub.addAction(label)] = ("refresh", vid, None)
 
         menu.addSeparator()
         sub = menu.addMenu("☆  Favorites")
@@ -701,6 +764,8 @@ class GameTile(QFrame):
     def _run_multi_action(self, kind: str, vid: int, arg):
         if kind == "edit":
             self.edit_metadata.emit(vid)
+        elif kind == "refresh":
+            self.refresh_metadata.emit(vid)
         elif kind == "fav":
             db.set_favorite(vid, arg)
             self.state_changed.emit(vid)

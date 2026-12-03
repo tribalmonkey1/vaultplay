@@ -81,7 +81,10 @@ def find_launch_file(root, platform: str, rom_exts=None) -> Optional[Path]:
             return best[1]
 
     found: List[Tuple[Path, int]] = []
-    for dirpath, _dirs, filenames in os.walk(root):
+    for dirpath, dirs, filenames in os.walk(root):
+        if Path(dirpath) == root:
+            # DLC / updates installed with the game — never the file to launch
+            dirs[:] = [d for d in dirs if d not in ADDON_DIRS.values()]
         for f in filenames:
             if exts and f.lower().endswith(exts):
                 p = Path(dirpath) / f
@@ -208,6 +211,53 @@ def default_install_root(platform: str) -> str:
 #   <games folder>/<Game Name>/PS3_GAME/...
 _GAME_ROOT_MARKER = {"ps3": "PS3_GAME"}
 
+# Where add-ons are put inside a console game's install folder.
+ADDON_DIRS = {"installable_dlc": "DLC", "update": "Updates"}
+
+
+def _install_console_addons(game_id: int, dest: Path, prog) -> list:
+    """Extract (or copy) the game's DLC and update add-ons from the NAS into
+    <install>/DLC and <install>/Updates, and mark them installed. They go
+    with the game: uninstalling deletes the install folder, add-ons included
+    (db.remove_install resets their installed flags). Returns the names of
+    any that failed."""
+    import installer
+    failed = []
+    addons = [a for a in db.get_addons_for_game(game_id)
+              if a["addon_type"] in ADDON_DIRS]
+    for i, a in enumerate(addons):
+        src = Path(a["nas_path"])
+        name = a["archive_name"] or src.name
+        target = dest / ADDON_DIRS[a["addon_type"]]
+        folder = src if src.is_dir() else src.parent
+        if not (folder / a["archive_name"] if a["archive_name"] else src).exists():
+            log.warning("add-on %s is no longer on the NAS — skipped", name)
+            failed.append(name)
+            continue
+        prog("Add-ons", int(100 * i / max(1, len(addons))), f"Adding {name}…")
+        try:
+            if a["archive_name"] and a["file_type"] in ("rar", "7zip", "zip"):
+                ok = installer.extract_archive(str(folder), a["archive_name"],
+                                               a["file_type"], target, prog)
+            elif src.is_dir():
+                _copy_tree(src, target / src.name, prog)
+                ok = True
+            elif src.is_file():
+                target.mkdir(parents=True, exist_ok=True)
+                _copy_single_file(src, target / src.name, prog)
+                ok = True
+            else:
+                ok = False
+        except OSError as e:
+            log.warning("add-on %s: %s", name, e)
+            ok = False
+        if ok:
+            db.mark_addon_installed(a["id"], True)
+            log.info("Installed add-on with the game: %s", name)
+        else:
+            failed.append(name)
+    return failed
+
 
 def _find_marker_dir(root: Path, marker: str, max_depth: int = 5) -> Optional[Path]:
     """Shallowest directory called `marker` (any letter case) under root."""
@@ -293,6 +343,11 @@ def _is_archive_file(path: Path) -> bool:
 
 def install_dest(game, game_path) -> Path:
     return Path(os.path.expanduser(str(game_path))) / game["folder_name"]
+
+
+def _addon_warning(failed: list) -> str:
+    return ("These add-ons couldn't be installed with the game: " + ", ".join(failed)
+            if failed else "")
 
 
 def install_console_game(game_id: int, game_path: str = "",
@@ -398,6 +453,9 @@ def install_console_game(game_id: int, game_path: str = "",
             shutil.rmtree(staging, ignore_errors=True)
             return fail(f"Could not arrange the game folder: {e}")
 
+    # DLC / updates sitting beside the game on the NAS go with it.
+    addon_failed = _install_console_addons(game_id, dest, prog) if dest.is_dir() else []
+
     if plat == "3ds":
         dest = _rename_3ds(dest)
     # Azahar .cia / Vita3K .vpk: the game is installed INTO the emulator, not launched from a file.
@@ -407,21 +465,33 @@ def install_console_game(game_id: int, game_path: str = "",
     except Exception as _e:
         log.warning("emulator-side install check failed: %s", _e)
         _assist = None
+    cfg = db.get_emulator_config(plat) or {}
     if _assist:
         _main = console_assist.main_item(_assist)
-        if _main is not None and _main.get("target"):
+        if _main is None:
+            # Only extras need the emulator (a 3DS DLC .cia next to a .3ds/
+            # .cci game): the game itself launches from its file, so record
+            # it now and let the assist window walk through the DLC.
+            _launch = find_launch_file(dest, plat, cfg.get("rom_extensions"))
+            if _launch is not None and not console_assist.is_assist_file(plat, _launch):
+                _assist["launch_file"] = str(_launch)
+                db.record_install(game_id=game_id, install_path=str(dest), wine_prefix="",
+                                  install_method=EMULATOR_TAG, exe_path=str(_launch),
+                                  game_path=str(dest), launcher_type=EMULATOR_TAG)
+                db.seed_installed_from_nas(game_id)
+        elif _main.get("target"):
             res = console_assist.complete(game_id, _assist, dest)
             prog("Done", 100, f"'{title}' is already installed in the emulator.")
             return res
         prog("Done", 100, "Copied. Finish the install in the emulator.")
         return {"success": True, "error": None, "install_path": str(dest), "exe_path": "",
-                "warning": "", "assist": _assist}
-    cfg = db.get_emulator_config(plat) or {}
+                "warning": _addon_warning(addon_failed), "assist": _assist}
     launch = find_launch_file(dest, plat, cfg.get("rom_extensions"))
-    warning = ""
+    warning = _addon_warning(addon_failed)
     if launch is None:
         warning = ("Installed, but no game file was found to launch "
-                   "(check the ROM file types in Settings → Emulation).")
+                   "(check the ROM file types in Settings → Emulation)."
+                   + ("\n\n" + warning if warning else ""))
 
     db.record_install(
         game_id=game_id,
@@ -432,6 +502,7 @@ def install_console_game(game_id: int, game_path: str = "",
         game_path=str(dest),
         launcher_type=EMULATOR_TAG,
     )
+    db.seed_installed_from_nas(game_id)   # installed version = the NAS copy's
     prog("Done", 100, f"'{title}' installed.")
     return {"success": True, "error": None, "install_path": str(dest),
             "exe_path": str(launch) if launch else "", "warning": warning}
@@ -469,6 +540,7 @@ def adopt_existing(game_id: int, path: str) -> dict:
         wine_prefix="", install_method=EMULATOR_TAG,
         exe_path=str(launch) if launch else "",
         game_path=str(p), launcher_type=EMULATOR_TAG)
+    db.seed_installed_from_nas(game_id)
     return {"success": True, "error": None, "exe_path": str(launch) if launch else ""}
 
 
@@ -574,6 +646,7 @@ def sync_installed() -> int:
                 game_id=gid, install_path=str(found[0]), wine_prefix="",
                 install_method=EMULATOR_TAG, exe_path=str(found[1]),
                 game_path=str(found[0]), launcher_type=EMULATOR_TAG)
+            db.seed_installed_from_nas(gid, only_if_empty=True)
             marked += 1
         except Exception as e:
             log.warning("sync_installed: could not register %s: %s", folder_name, e)

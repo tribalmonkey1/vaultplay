@@ -250,6 +250,42 @@ class GameDetailActionsMixin:
             return
         self.install_finished.emit(self._game_id)
 
+    def _on_remove_missing_clicked(self):
+        """Remove a game whose folder/file is gone from the NAS."""
+        if not self._game_id:
+            return
+        from PyQt6.QtWidgets import QMessageBox
+        game = db.get_game(self._game_id)
+        if not game:
+            return
+        title = game["title"] or game["display_name"] or game["folder_name"]
+        msg = (f"Remove “{title}” from your library?\n\n"
+               "It's no longer on your NAS. Its playtime, collections, tags and "
+               "version info in VaultPlay are removed too.")
+        if game["is_installed"]:
+            msg += ("\n\nIt's still installed: the installed files stay on disk, but "
+                    "VaultPlay will no longer list or launch it. To delete the files, "
+                    "use Uninstall first.")
+        reply = QMessageBox.question(
+            self, "Remove from Library", msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        gid = self._game_id
+        db.delete_game(gid)
+        self.install_finished.emit(gid)   # MainWindow reloads the library + counts
+        self.back_requested.emit()
+
+    def _on_edit_versions_clicked(self):
+        """Edit the NAS / installed version (and build) by hand."""
+        if not self._game_id:
+            return
+        from ui.version_edit_dialog import VersionEditDialog
+        dlg = VersionEditDialog(self._game_id, parent=self)
+        if dlg.exec() == VersionEditDialog.DialogCode.Accepted:
+            self.load_game(self._game_id)
+
     def _on_track_versions_clicked(self):
         """Open the VersionTrackerDialog for this game."""
         if not self._game_id:

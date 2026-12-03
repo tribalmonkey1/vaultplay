@@ -41,6 +41,14 @@ class MainWindowLibraryMixin:
         installed   = sum(1 for g in visible if g["is_installed"])
         uninstalled = all_count - installed
         favorites   = sum(1 for g in visible if _safe_get(g, "is_favorite", 0))
+        try:
+            upd = db.get_game_update_ids()
+            update_ids = upd["tracker"] | upd["nas"]
+        except Exception:
+            log.warning("Updates Available: computing failed", exc_info=True)
+            update_ids = set()
+        updates = sum(1 for g in visible if g["id"] in update_ids)
+        missing = sum(1 for g in visible if _safe_get(g, "missing_from_nas", 0))
 
         categories = db.get_categories()
         cat_counts = {}
@@ -53,7 +61,8 @@ class MainWindowLibraryMixin:
 
         self.sidebar.update_counts(all_count, installed, uninstalled,
                                    cat_counts, favorites=favorites, hidden=hidden,
-                                   active_category=self.library_view.get_filter_state().category)
+                                   active_category=self.library_view.get_filter_state().category,
+                                   updates=updates, missing=missing)
         self.sidebar.update_tags(db.get_all_tags())
 
         # If the active category was just blacklisted its sidebar row is gone —
@@ -64,7 +73,8 @@ class MainWindowLibraryMixin:
                 self.library_view.get_filter_state().with_category(None))
             self.library_view.set_page_title("All Games")
 
-        self.library_view.load_games(games, reset_scroll=reset_scroll)
+        self.library_view.load_games(games, reset_scroll=reset_scroll,
+                                     update_ids=update_ids)
 
     def _on_filter_changed(self, key: str):
         self.stack.setCurrentIndex(0)
@@ -211,7 +221,7 @@ class MainWindowLibraryMixin:
 
         self._load_library()
         self.library_view.show_status(msg, timeout=4000)
-        self.sidebar.set_nas_connected(True, db.get_setting("nas_path", ""))
+        self.nas_monitor.check_now()
         self.library_view.set_scan_running(False)
         self.library_view.stop_spin()
 
@@ -231,7 +241,8 @@ class MainWindowLibraryMixin:
                 f"Archive could not be read — may be corrupted. "
                 f"Check: {corrupted['nas_path']}",
                 game_id=corrupted["game_id"], dedup=True)
-        if new or result.get("corrupted_games"):
+        nas_updates = self._notify_nas_updates()
+        if new or result.get("corrupted_games") or nas_updates:
             self.library_view.refresh_notification_badge()
 
         # Update last scan label in settings if visible
@@ -397,15 +408,40 @@ class MainWindowLibraryMixin:
         """
         self._load_library(reset_scroll=False)
 
+    def _notify_nas_updates(self) -> int:
+        """After a scan: one notification per installed game whose NAS copy is
+        now newer than what's installed — once per NAS version (re-reading
+        the same newer file doesn't notify again). Returns how many were added."""
+        from ui.version_edit_dialog import format_version
+        added = 0
+        try:
+            ids = sorted(db.get_game_update_ids()["nas"])
+        except Exception:
+            log.debug("_notify_nas_updates: update check failed", exc_info=True)
+            return 0
+        for gid in ids:
+            try:
+                game = db.get_game(gid)
+                plat = db.get_category_platform(game["category"])
+                nas = format_version(db.get_nas_version(gid), plat)
+                if not db.mark_nas_update_notified(gid, nas):
+                    continue
+                inst = format_version(db.get_installed_version(gid), plat)
+                title = game["title"] or game["display_name"] or game["folder_name"]
+                db.add_notification(
+                    "nas_update", f"Update on your NAS: {title}",
+                    f"{nas} is on your NAS (installed: {inst}).",
+                    game_id=gid, dedup=False)
+                added += 1
+            except Exception:
+                log.debug("_notify_nas_updates: game %s skipped", gid, exc_info=True)
+        return added
+
     def _on_notification_navigate(self, type_: str, game_id):
         """
         Notifications dropdown panel — a row was clicked. Dispatch per type,
         per spec:
-          version_update      → Installed filter for now. MUST be updated to
-                                 navigate to the future "Update Available"
-                                 Group A filter instead, if that ever gets
-                                 built — the spec calls this connection out
-                                 explicitly, don't forget it.
+          version_update      → Updates Available filter.
           scan_summary         → Recently Added filter (spec allows this
                                  since the filter already exists in this app).
           app_update            → Settings → About (AppImage Self-Update Check).
@@ -417,14 +453,16 @@ class MainWindowLibraryMixin:
         """
         if type_ == "version_update":
             self.stack.setCurrentIndex(0)
-            self.sidebar._on_item_clicked("installed")
+            if not self.sidebar.items["updates"].active:
+                self.sidebar._on_item_clicked("updates")
         elif type_ == "scan_summary":
             self.stack.setCurrentIndex(0)
             self.sidebar._on_item_clicked("recent")
         elif type_ == "app_update":
             self._show_settings()
             self.settings_view.show_about()
-        elif type_ in ("protondb_change", "save_backup_failed", "corrupted_archive") and game_id is not None:
+        elif type_ in ("protondb_change", "save_backup_failed", "corrupted_archive",
+                       "nas_update") and game_id is not None:
             self._show_game_detail(game_id)
 
     def _open_version_tracker_dialog(self, game_id: int):

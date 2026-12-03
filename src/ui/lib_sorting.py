@@ -2,6 +2,7 @@
 game on several platforms into one tile (split from library_view.py, code unchanged)."""
 from utils import safe_get as _safe_get
 from PyQt6.QtGui import QCursor
+import logging
 import db
 import platforms
 from ui.style import menu_style, preselect_first_action
@@ -9,6 +10,8 @@ from ui.lib_filter import FilterState
 from ui.lib_filter import SORT_OPTIONS_STANDARD
 from ui.lib_filter import _filter_recent
 from ui.game_tile import _group_key
+
+log = logging.getLogger(__name__)
 
 
 class LibrarySortFilterMixin:
@@ -127,6 +130,9 @@ class LibrarySortFilterMixin:
     def _update_page_title(self):
         """Sync the header title with current filter state."""
         fs = self._filter_state
+        btn = getattr(self, "remove_missing_btn", None)
+        if btn is not None:
+            btn.setVisible(fs.sidebar_key == "missing")
         if fs.category:
             # Caller is responsible for setting the display name via
             # set_page_title() after resolving from DB, as before.
@@ -147,11 +153,46 @@ class LibrarySortFilterMixin:
             "uninstalled": "Not Installed",
             "favorites":   "Favorites",
             "recent":      "Recently Added",
+            "updates":     "Updates Available",
+            "missing":     "Missing from NAS",
             "hidden":      "Hidden Games",
         }
         if fs.sidebar_key in titles:
             self.page_title.setText(titles[fs.sidebar_key])
         self._refresh_collection_header()
+
+    def _on_remove_all_missing(self):
+        """Missing from NAS view: remove every listed game from the library
+        (what the detail page's Remove does, for all of them at once)."""
+        from PyQt6.QtWidgets import QMessageBox
+        games = [g for g in self._filtered_games() if _safe_get(g, "missing_from_nas", 0)]
+        if not games:
+            return
+        n = len(games)
+        installed = sum(1 for g in games if g["is_installed"])
+        msg = (f"Remove {n} game{'s' if n != 1 else ''} from your library?\n\n"
+               "They're no longer on your NAS. Their playtime, collections, tags "
+               "and version info in VaultPlay are removed too.")
+        if installed:
+            msg += (f"\n\n{installed} {'is' if installed == 1 else 'are'} still installed: "
+                    "the installed files stay on disk, but VaultPlay will no longer "
+                    "list or launch them. To delete the files, uninstall those first.")
+        reply = QMessageBox.question(
+            self, "Remove from Library", msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        removed = 0
+        for g in games:
+            row = db.get_game(g["id"])
+            # only games still flagged missing (a scan may have found one again)
+            if row is not None and _safe_get(row, "missing_from_nas", 0):
+                db.delete_game(g["id"])
+                removed += 1
+        log.info("Removed %d missing game(s) from the library", removed)
+        if removed:
+            self.game_state_changed.emit(games[0]["id"])   # reload library + counts
 
     # ── Filtering ─────────────────────────────────────────────────────────────
 
@@ -185,6 +226,11 @@ class LibrarySortFilterMixin:
             games = [g for g in games if _safe_get(g, "is_favorite", 0)]
         elif fs.sidebar_key == "recent":
             games = _filter_recent(games)
+        elif fs.sidebar_key == "updates":
+            ids = getattr(self, "_update_ids", frozenset())
+            games = [g for g in games if g["id"] in ids]
+        elif fs.sidebar_key == "missing":
+            games = [g for g in games if _safe_get(g, "missing_from_nas", 0)]
         # "all" and "hidden" require no additional pass here
 
         # ── Group B — category ────────────────────────────────────────────────
@@ -253,7 +299,37 @@ class LibrarySortFilterMixin:
         else:
             self._variants_by_rep = {}
 
+        self._copy_labels = self._compute_copy_labels(games)
         return games
+
+    def _compute_copy_labels(self, games: list) -> dict:
+        """{game_id: label} for games that appear more than once in the same
+        category under the same title (e.g. a buggy early build kept next to
+        the patched one): label = NAS version, or the folder name if the
+        version isn't known. Empty for everything else."""
+        from ui.version_edit_dialog import format_version
+        groups: dict = {}
+        for g in games:
+            key = ((_safe_get(g, "category") or ""),
+                   (g["title"] or g["display_name"] or g["folder_name"] or "").strip().lower())
+            groups.setdefault(key, []).append(g)
+        labels, plat_cache = {}, {}
+        for (cat, _t), members in groups.items():
+            if len(members) < 2:
+                continue
+            if cat not in plat_cache:
+                try:
+                    plat_cache[cat] = db.get_category_platform(cat)
+                except Exception:
+                    plat_cache[cat] = "pc"
+            for g in members:
+                v = format_version({"dotted": _safe_get(g, "nas_dotted"),
+                                    "plain": _safe_get(g, "nas_plain")}, plat_cache[cat])
+                labels[g["id"]] = v if v != "Unknown" else g["folder_name"]
+        return labels
+
+    def _copy_label(self, game_id: int):
+        return getattr(self, "_copy_labels", {}).get(game_id)
 
     # ── Multi-platform games ─────────────────────────────────────────────────
 

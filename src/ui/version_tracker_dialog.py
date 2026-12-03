@@ -354,6 +354,7 @@ class TrackerRow(QWidget):
             dotted_version = dotted,
             plain_version  = plain,
             date_version   = result.get("date_version"),
+            version_codes  = result.get("version_codes"),
             error_msg      = result.get("error_msg"),
         )
         self.rechecked.emit()
@@ -484,8 +485,13 @@ class AddTrackerSection(QWidget):
             self._set_result(f"✗ {e}", "error")
             return
 
-        # Get or create site
-        site = db.get_or_create_version_site_by_base_url(base_url)
+        # Get or create site. A new site is set up for this game's platform
+        # (it then auto-tracks only that platform's games). A pasted URL is an
+        # explicit choice, so it's allowed even if it matches a site set up
+        # for another platform.
+        game = db.get_game(self._game_id)
+        platform = db.get_category_platform(game["category"] if game else None)
+        site = db.get_or_create_version_site_by_base_url(base_url, platform=platform)
 
         # Check for existing tracker on this site
         existing = db.get_trackers_for_game(self._game_id)
@@ -541,6 +547,7 @@ class AddTrackerSection(QWidget):
             dotted_version = dotted,
             plain_version  = plain,
             date_version   = result.get("date_version"),
+            version_codes  = result.get("version_codes"),
             error_msg      = result.get("error_msg"),
         )
         self._pending_tracker = None

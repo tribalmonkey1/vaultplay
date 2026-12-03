@@ -23,9 +23,7 @@ import dbsafety
 import playtime as playtime_mod
 import wishlist_store
 
-from ui.library_view import (
-    LibraryView
-)
+from ui.library_view import LibraryView
 from ui.setup_wizard import SetupWizard
 from ui.game_detail import GameDetailView
 from ui.settings_view import SettingsView
@@ -35,9 +33,9 @@ from ui.mw_library import MainWindowLibraryMixin
 from ui.mw_updates import MainWindowUpdatesMixin
 from ui.mw_playtime import MainWindowPlaytimeMixin
 from ui.mw_controller import MainWindowControllerMixin
-from ui.mw_widgets import ControllerHintBar, PlayingIndicator  # noqa: F401  (re-exported)
-from ui.mw_workers import BulkMetadataWorker, MetadataWorker, ProtonDBWorker, ScanWorker, UpdateCheckWorker  # noqa: F401  (re-exported)
-from ui.sidebar import CollapsibleSectionHeader, Sidebar, SidebarItem, TagChipItem  # noqa: F401  (re-exported)
+from ui.mw_widgets import ControllerHintBar
+from ui.mw_workers import BulkMetadataWorker, MetadataWorker, ProtonDBWorker, ScanWorker, UpdateCheckWorker
+from ui.sidebar import Sidebar
 
 log = logging.getLogger(__name__)
 
@@ -81,6 +79,11 @@ class MainWindow(MainWindowLibraryMixin, MainWindowUpdatesMixin, MainWindowPlayt
 
         # Sidebar
         self.sidebar = Sidebar()
+        # Live NAS indicator: background check every 10 s (ui.nas_monitor)
+        from ui.nas_monitor import NasMonitor
+        self.nas_monitor = NasMonitor(self)
+        self.nas_monitor.status_changed.connect(self.sidebar.set_nas_status)
+        self.nas_monitor.start()
         self.sidebar.filter_changed.connect(self._on_filter_changed)
         self.sidebar.settings_requested.connect(self._show_settings)
         self.sidebar.collection_selected.connect(self._on_collection_selected)
@@ -151,6 +154,8 @@ class MainWindow(MainWindowLibraryMixin, MainWindowUpdatesMixin, MainWindowPlayt
         self.settings_view.nas_path_changed.connect(self._on_nas_path_changed)
         self.settings_view.rescan_requested.connect(self._on_rescan_requested)
         self.settings_view.reload_requested.connect(self._load_library)
+        self.settings_view.bulk_metadata_refresh_requested.connect(
+            self._start_bulk_metadata_refresh)
         # Controller Support (Phase B) — live-updates Settings' "Detected
         # Controller" status label on connect/disconnect.
         self.controller_status_changed.connect(
@@ -259,8 +264,7 @@ class MainWindow(MainWindowLibraryMixin, MainWindowUpdatesMixin, MainWindowPlayt
 
     def _on_wizard_complete(self, nas_path: str):
         log.info("Setup wizard complete. NAS path: %s", nas_path)
-        import os
-        self.sidebar.set_nas_connected(os.path.exists(nas_path), nas_path)
+        self.nas_monitor.check_now()
         # Never clear here: re-running the wizard on an existing library
         # must not wipe it. The scan upserts and flags missing games.
         self._start_scan(nas_path, clear_first=False)
@@ -300,7 +304,6 @@ class MainWindow(MainWindowLibraryMixin, MainWindowUpdatesMixin, MainWindowPlayt
 
         nas_path = db.get_setting("nas_path", "")
         if nas_path and nas_path.strip() not in ("", "/"):
-            self.sidebar.set_nas_connected(True, nas_path)
             if db.get_setting("scan_on_launch", "true") == "true":
                 # Don't start the scan now — queue it for after the trickle
                 self._pending_scan = {"nas_path": nas_path, "clear_first": False}
@@ -381,11 +384,7 @@ class MainWindow(MainWindowLibraryMixin, MainWindowUpdatesMixin, MainWindowPlayt
         if path == "__reload__":
             self._load_library()
         else:
-            import os
-            if os.path.exists(path):
-                self.sidebar.set_nas_connected(True, path)
-            else:
-                self.sidebar.set_nas_connected(False, path)
+            self.nas_monitor.check_now()
             self._start_scan(path, clear_first=False)
 
     def _show_library(self):
@@ -449,6 +448,10 @@ class MainWindow(MainWindowLibraryMixin, MainWindowUpdatesMixin, MainWindowPlayt
 
 
     def closeEvent(self, event):
+        try:
+            self.nas_monitor.stop()
+        except Exception:
+            pass
         self._stop_controller()
         # Stop every worker/watcher BEFORE widgets are destroyed — destroying a
         # running QThread aborts the process. Games keep running; their

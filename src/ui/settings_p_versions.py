@@ -12,6 +12,8 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtGui import QFont
 
 import db
+import platforms
+from ui.widgets import NoScrollComboBox
 from ui.style import COLORS
 
 log = logging.getLogger(__name__)
@@ -54,6 +56,18 @@ class VersionTrackingPageMixin:
             "Check Interval",
             "How often to recheck all tracked pages in the background",
             interval_combo)
+
+        steamdb_toggle = SettingsToggle(
+            db.get_setting("steamdb_feed_enabled", "true") == "true")
+        steamdb_toggle.changed.connect(
+            lambda v: self._save("steamdb_feed_enabled", "true" if v else "false"))
+        self._make_setting_row(
+            layout, "steamdb_feed_enabled",
+            "Link Builds from SteamDB",
+            "For games with a Steam app ID, read SteamDB's patch-notes feed to "
+            "pair build IDs with version numbers, so a game you only know the "
+            "build (or version) of still compares against trackers",
+            steamdb_toggle)
 
         # ── Status + manual trigger ───────────────────────────────────────────
         layout.addSpacing(16)
@@ -109,10 +123,12 @@ class VersionTrackingPageMixin:
         layout.addWidget(SectionHeader("Add Formula Site"))
 
         formula_desc = QLabel(
-            "A formula site constructs a URL for each game using its slugified "
-            "name. Provide a base URL, a path prefix, and a suffix. "
-            "The full URL will be: base_url + prefix + slug + suffix.\n"
-            "Example: base='https://pcgamingwiki.com' prefix='/wiki/' suffix=''"
+            "A formula site builds each game's page address from its name: "
+            "base URL + game-name + suffix, with the name lowercased and "
+            "words joined by \"-\". If a page isn't found, the name is tried "
+            "again with roman numerals swapped for numbers (IX ↔ 9).\n"
+            "Example: base='https://website.com/' suffix='-switch-nsp-xci-nsz' "
+            "→ https://website.com/final-fantasy-ix-switch-nsp-xci-nsz"
         )
         formula_desc.setFont(QFont("DM Sans", 10))
         formula_desc.setStyleSheet(
@@ -135,9 +151,8 @@ class VersionTrackingPageMixin:
 
         for field_name, placeholder, attr in [
             ("Label",    "PCGamingWiki",                 "_ver_new_label"),
-            ("Base URL", "https://pcgamingwiki.com",     "_ver_new_base"),
-            ("Prefix",   "/wiki/",                       "_ver_new_prefix"),
-            ("Suffix",   "(leave blank if not needed)",  "_ver_new_suffix"),
+            ("Base URL", "https://website.com/  (may include a path, e.g. /wiki/)", "_ver_new_base"),
+            ("Suffix",   "e.g. -switch-nsp-xci-nsz (leave blank if not needed)", "_ver_new_suffix"),
         ]:
             row_l = QHBoxLayout()
             row_l.setSpacing(10)
@@ -164,6 +179,20 @@ class VersionTrackingPageMixin:
             row_l.addWidget(name_lbl)
             row_l.addWidget(edit, 1)
             form_l.addLayout(row_l)
+
+        plat_row = QHBoxLayout()
+        plat_row.setSpacing(10)
+        plat_row.setContentsMargins(0, 0, 0, 0)
+        plat_lbl = QLabel("Platform")
+        plat_lbl.setFont(QFont("DM Mono", 9))
+        plat_lbl.setFixedWidth(68)
+        plat_lbl.setStyleSheet(
+            f"color: {COLORS['text_muted']}; background: transparent; border: none;")
+        self._ver_new_platform = self._make_platform_combo("pc")
+        plat_row.addWidget(plat_lbl)
+        plat_row.addWidget(self._ver_new_platform)
+        plat_row.addStretch()
+        form_l.addLayout(plat_row)
 
         add_site_row = QHBoxLayout()
         add_site_row.setContentsMargins(0, 4, 0, 0)
@@ -254,6 +283,12 @@ class VersionTrackingPageMixin:
             """)
             top.addWidget(badge)
 
+        plat_combo = self._make_platform_combo(site["platform"])
+        plat_combo.setToolTip("Only games on this platform are tracked with this site")
+        plat_combo.currentIndexChanged.connect(
+            lambda _i, sid=site["id"], c=plat_combo: self._on_site_platform_changed(sid, c))
+        top.addWidget(plat_combo)
+
         count_lbl = QLabel(f"{n_trackers} tracker{'s' if n_trackers != 1 else ''}")
         count_lbl.setFont(QFont("DM Mono", 9))
         count_lbl.setStyleSheet(
@@ -262,7 +297,8 @@ class VersionTrackingPageMixin:
         row_l.addLayout(top)
 
         # Base URL (read-only display)
-        url_lbl = QLabel(site["base_url"] + (site["suffix"] or ""))
+        url_lbl = QLabel(site["base_url"].rstrip("/") + "/<game-name>" + (site["suffix"] or ""))
+        url_lbl.setToolTip("Each game's page: base URL + game-name + suffix")
         url_lbl.setFont(QFont("DM Mono", 9))
         url_lbl.setStyleSheet(
             f"color: {COLORS['accent2']}; background: transparent; border: none;")
@@ -363,7 +399,6 @@ class VersionTrackingPageMixin:
         """Create a new formula site from the add-site form fields."""
         label  = self._ver_new_label.text().strip()
         base   = self._ver_new_base.text().strip().rstrip("/")
-        prefix = self._ver_new_prefix.text().strip()
         suffix = self._ver_new_suffix.text().strip()
 
         if not base:
@@ -376,41 +411,36 @@ class VersionTrackingPageMixin:
             self._set_add_result(f"✗ {err}", "error")
             return
 
-        # The prefix becomes part of the path template.
-        # Stored in version_sites.suffix as the path prefix so that
-        # build_url(base_url, "/" + slug, suffix=prefix_suffix) works.
-        # We store it as: base_url = host, suffix = prefix (goes before slug).
-        # Actually align with how db.get_or_create works:
-        #   base_url = the site root (host only)
-        #   auto-track workers build: base_url + "/" + slug + suffix
-        # So for PCGamingWiki with prefix "/wiki/" the suffix should be "/wiki/"
-        # and workers prepend it: base_url + suffix + slug.
-        # Redefine: store prefix as part of base_url so it's baked in.
-        # e.g. base="https://pcgamingwiki.com" prefix="/wiki/" →
-        #   stored base_url = "https://pcgamingwiki.com/wiki" (no trailing slash)
-        #   workers build: base_url + "/" + slug + suffix
-
-        # Combine base + prefix into base_url (strip trailing slashes)
-        prefix_clean = prefix.lstrip("/").rstrip("/")
-        if prefix_clean:
-            stored_base = base + "/" + prefix_clean
-        else:
-            stored_base = base
+        # Any path in the base URL (e.g. "/wiki") is part of it; the game's
+        # name goes after it: base_url + "/" + game-name + suffix.
+        stored_base = base
 
         site = db.get_or_create_version_site_by_base_url(
             base_url   = stored_base,
             label      = label or _vc._base_url_to_label(base),
             suffix     = suffix,
             auto_track = True,
+            platform   = self._ver_new_platform.currentData() or "pc",
         )
 
         # Clear form
-        for attr in ("_ver_new_label", "_ver_new_base",
-                     "_ver_new_prefix", "_ver_new_suffix"):
+        for attr in ("_ver_new_label", "_ver_new_base", "_ver_new_suffix"):
             getattr(self, attr).clear()
 
         self._set_add_result(f"✓ Site '{site['label']}' added", "good")
         self._refresh_version_sites()
+
+    def _make_platform_combo(self, current: str) -> NoScrollComboBox:
+        combo = NoScrollComboBox()
+        combo.setFont(QFont("DM Sans", 10))
+        for pid, label in platforms.PLATFORMS:
+            combo.addItem(label, pid)
+        idx = combo.findData(current or "pc")
+        combo.setCurrentIndex(idx if idx >= 0 else 0)
+        return combo
+
+    def _on_site_platform_changed(self, site_id: int, combo):
+        db.set_site_platform(site_id, combo.currentData() or "pc")
 
     def _set_add_result(self, text: str, style: str):
         colors = {"good": "#4ade80", "error": COLORS["danger"],

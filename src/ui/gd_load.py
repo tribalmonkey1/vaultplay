@@ -2,6 +2,8 @@
 plus art/trailer/gallery loading (split from game_detail.py, code unchanged)."""
 from utils import utcnow as _utcnow
 from ui.widgets import NoScrollComboBox
+import logging
+import platforms
 from utils import safe_get as _safe_get
 import json
 from pathlib import Path
@@ -29,6 +31,8 @@ from ui.detail_widgets import _format_version_dict
 from ui.detail_widgets import _hex_rgba
 from ui.detail_widgets import _install_tag_label
 from ui.detail_media import _youtube_thumbnail_url
+
+log = logging.getLogger(__name__)
 
 # Matches db.VALID_COMPLETION_STATUSES — (value, display label) in display order.
 COMPLETION_STATUS_OPTIONS = [
@@ -64,6 +68,18 @@ class GameDetailLoadMixin:
         if not game:
             return
 
+        self._load_header(game)
+        self._load_info_rows(game)
+        self._load_version_rows(game, game_id)
+        self._load_save_backup_row(game_id)
+        self._load_completion_row(game)
+        self._load_action_buttons(game, game_id)
+        self._load_media(game)
+        self._load_notes_and_tags(game_id)
+        self._ctrl_restore_focus(_keep_focus)
+
+    def _load_header(self, game) -> None:
+        """Title, developer line, tag chips and description."""
         title = game["title"] or game["display_name"] or game["folder_name"]
         self.title_label.setText(title)
 
@@ -113,6 +129,10 @@ class GameDetailLoadMixin:
         if game["is_installed"]:
             t = self._tag("● Installed", COLORS["installed"], "rgba(74,222,128,0.07)")
             self.tags_layout.addWidget(t)
+        if _safe_get(game, "missing_from_nas", 0):
+            t = self._tag("⚠ Missing from NAS", COLORS["danger"], "rgba(248,113,113,0.08)")
+            t.setToolTip("This game's folder or file is no longer on your NAS.")
+            self.tags_layout.addWidget(t)
 
         # ProtonDB badge
         try:
@@ -145,6 +165,8 @@ class GameDetailLoadMixin:
             game["description"] or "No description available."
         )
 
+    def _load_info_rows(self, game) -> None:
+        """Info card: base rows, playtime and last played."""
         # Info card rows
         while self.info_card_layout.count() > 1:  # keep section title
             item = self.info_card_layout.takeAt(1)
@@ -229,6 +251,8 @@ class GameDetailLoadMixin:
             except (ValueError, TypeError):
                 pass
 
+    def _load_version_rows(self, game, game_id: int) -> None:
+        """Info card: tracker, NAS and installed version rows."""
         # ── Version tracking rows ─────────────────────────────────────────────
         # Always show, even when Unknown — gives user a clear hook to add trackers.
         try:
@@ -257,22 +281,75 @@ class GameDetailLoadMixin:
         # installed right now (Installed Version, set at install time /
         # after applying an update) — always shown, "Unknown" fallback,
         # never a blank row.
+        # Version and build get a row each so both fit the narrow info card.
+        platform = db.get_category_platform(_safe_get(game, "category"))
+        from ui.version_edit_dialog import build_label
+        blabel = build_label(platform)
         try:
-            nas_version = db.get_nas_version(game_id)
+            nas_version = db.get_nas_version_info(game_id)
         except Exception:
-            nas_version = {"dotted": None, "plain": None, "date": None}
-        nas_ver_row = _InfoRow("NAS Version", _format_version_dict(nas_version))
-        self.info_card_layout.addWidget(nas_ver_row)
+            nas_version = {"dotted": None, "plain": None, "date": None,
+                           "manual": False, "dlc_count": None}
+
+        _LINKED_TIP = ("Paired with the other half of this release — from "
+                       "SteamDB's patch notes or a version and build you entered.")
+
+        def add_pair_rows(prefix, v, manual=False):
+            # Fill a missing version or build from a linked pair, marked 🔗.
+            try:
+                filled = db.fill_version_equivalents(game_id, v)
+            except Exception:
+                filled = v
+            linked = {k for k in ("dotted", "plain") if filled.get(k) and not v.get(k)}
+            v = filled
+            ver_only = {k: v.get(k) for k in ("dotted", "date")}
+            text = _format_version_dict(ver_only, platform)
+            if text == "Unknown" and v.get("plain"):
+                text = None        # build only: the build row says it all
+            if text is not None:
+                row = _InfoRow(f"{prefix} Version", text + ("  ✎" if manual else "")
+                               + ("  🔗" if "dotted" in linked else ""))
+                if manual:
+                    row.setToolTip("Set by hand. Kept until the file or folder "
+                                   "on your NAS changes.")
+                elif "dotted" in linked:
+                    row.setToolTip(_LINKED_TIP)
+                self.info_card_layout.addWidget(row)
+            if v.get("plain"):
+                val = v["plain"] if platforms.is_pc(platform) else f"v{v['plain']}"
+                row = _InfoRow(f"{prefix} {blabel.replace(' no.', '')}",
+                               val + ("  🔗" if "plain" in linked else ""))
+                if "plain" in linked:
+                    row.setToolTip(_LINKED_TIP)
+                self.info_card_layout.addWidget(row)
+
+        missing = bool(_safe_get(game, "missing_from_nas", 0))
+        if missing:
+            row = _InfoRow("NAS Status", "Missing from NAS", warn=True)
+            row.setToolTip(f"Not found at:\n{_safe_get(game, 'nas_path') or ''}")
+            self.info_card_layout.addWidget(row)
+        add_pair_rows("NAS", nas_version, manual=nas_version.get("manual", False))
+        if nas_version.get("dlc_count") is not None:
+            self.info_card_layout.addWidget(
+                _InfoRow("DLC on NAS", str(nas_version["dlc_count"])))
 
         if game["is_installed"]:
             try:
                 installed_version = db.get_installed_version(game_id)
             except Exception:
                 installed_version = {"dotted": None, "plain": None, "date": None}
-            installed_ver_row = _InfoRow(
-                "Installed Ver.", _format_version_dict(installed_version))
-            self.info_card_layout.addWidget(installed_ver_row)
+            add_pair_rows("Installed", installed_version)
+            try:
+                if db.nas_newer_than_installed(game_id):
+                    upd = _InfoRow("Update", "⬆ Newer on NAS", highlight=True)
+                    upd.setToolTip(f"NAS: {_format_version_dict(nas_version, platform)}\n"
+                                   f"Installed: {_format_version_dict(installed_version, platform)}")
+                    self.info_card_layout.addWidget(upd)
+            except Exception:
+                log.debug("NAS/installed comparison failed", exc_info=True)
 
+    def _load_save_backup_row(self, game_id: int) -> None:
+        """Info card: save-backup link status."""
         # ── Save Backup status ─────────────────────────────────────────────────
         # Linking happens automatically after the first play session when
         # the feature is enabled in Settings → Paths (Flow 1). On every
@@ -297,6 +374,8 @@ class GameDetailLoadMixin:
                 save_row = _InfoRow("Save Backup", "Not yet linked")
             self.info_card_layout.addWidget(save_row)
 
+    def _load_completion_row(self, game) -> None:
+        """Info card: completion status picker (always last)."""
         # ── Completion Status ──────────────────────────────────────────────────
         # Always last in the info card, per the Game Detail UI Layout spec.
         # Rebuilt every load_game() call (info_card_layout is cleared above),
@@ -332,6 +411,8 @@ class GameDetailLoadMixin:
 
         self.info_card_layout.addWidget(completion_row)
 
+    def _load_action_buttons(self, game, game_id: int) -> None:
+        """Install / play / uninstall / missing buttons."""
         # Install tag info
         try:
             raw_tag2 = game["install_tag"]
@@ -379,6 +460,14 @@ class GameDetailLoadMixin:
             self.cogwheel_btn.hide()
             self._launch_btn_available = False
 
+        # Folder/file gone from the NAS: nothing to install from (Locate Game
+        # still works for an existing install), and offer to remove it.
+        missing = bool(_safe_get(game, "missing_from_nas", 0))
+        self.install_btn.setEnabled(not missing)
+        self.install_btn.setToolTip(
+            "This game is no longer on your NAS, so it can't be installed." if missing else "")
+        self.remove_missing_btn.setVisible(missing)
+
         # Currently Playing Indicator — apply after the block above so it
         # can override "▶ Launch Game" → "Playing..." if this game happens
         # to already be running (e.g. navigating to it while it's playing,
@@ -389,6 +478,8 @@ class GameDetailLoadMixin:
         # Update library action buttons (favorite / hide)
         self._update_library_buttons(game)
 
+    def _load_media(self, game) -> None:
+        """Media gallery, hero and cover art, trailer."""
         # Media gallery — trailers + screenshots in one carousel. The title
         # is hidden outright when there's nothing to show (a game with no
         # trailer AND no screenshots), rather than leaving an empty section.
@@ -427,6 +518,8 @@ class GameDetailLoadMixin:
         # still calls _load_trailer() with the item's own URL.
         self._load_trailer(None)
 
+    def _load_notes_and_tags(self, game_id: int) -> None:
+        """Notes (reset to read-only) and the tag editor."""
         # ── Notes ─────────────────────────────────────────────────────────────
         # Always reset to read-only view mode on load — a fresh page load
         # should never land mid-edit, even if the user had it open for a
@@ -442,7 +535,6 @@ class GameDetailLoadMixin:
         # ── Tags ──────────────────────────────────────────────────────────────
         self.tag_input.clear()
         self._refresh_tags_display()
-        self._ctrl_restore_focus(_keep_focus)
 
     # ── Load wishlist item ───────────────────────────────────────────────────
 

@@ -58,6 +58,10 @@ class FilterState:
         "favorites"   only favorited games
         "recent"      recently added/scanned games (window controlled by
                       "recently_added_days" setting, default 14 days)
+        "updates"     games with an update available (LibraryView._update_ids,
+                      from db.get_game_update_ids on each library refresh)
+        "missing"     games flagged missing_from_nas by the last scan (the
+                      sidebar only shows this entry while there are any)
 
     Group B — category (folder name from NAS, e.g. "PC", "Switch"):
         None = no category filter
@@ -105,6 +109,8 @@ class FilterState:
             "uninstalled": "Not Installed",
             "favorites":   "Favorites",
             "recent":      "Recently Added",
+            "updates":     "Updates Available",
+            "missing":     "Missing from NAS",
             "hidden":      "Hidden Games",
         }
         base = titles.get(self.sidebar_key, self.sidebar_key)

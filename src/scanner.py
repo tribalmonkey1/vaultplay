@@ -23,7 +23,7 @@ import platforms
 log = logging.getLogger(__name__)
 
 SKIP_FOLDER_RE = re.compile(
-    r"^(update|updates|patch|patches|dlc|bonus|extras|extra|"
+    r"^(update|updates|upd|upds|patch|patches|dlc|bonus|extras|extra|"
     r"soundtrack|ost|manual|manuals|doc|docs|readme|redist|"
     r"redistributable|redistributables|crack|fix|nfo|sample|"
     r"subs|subtitles|subtitle|bonus.content|tool|tools)$",
@@ -67,7 +67,7 @@ TRUE_SKIP_ADDON_RE = re.compile(
     r"redistributables|nfo|sample|subs|subtitles|subtitle|tool|tools)",
     re.IGNORECASE
 )
-UPDATE_ADDON_RE = re.compile(r"\bupdate\b|\bupdates\b|\bpatch\b|\bpatches\b", re.IGNORECASE)
+UPDATE_ADDON_RE = re.compile(r"\bupdates?\b|\bupds?\b|\bpatch\b|\bpatches\b", re.IGNORECASE)
 CRACKFIX_ADDON_RE = re.compile(r"crack.?fix|\bcrack\b|\bfix\b", re.IGNORECASE)
 DLC_ADDON_RE = re.compile(
     r"\bdlc\b|\bbonus\b|\bextras?\b|soundtrack|\bost\b|artbook|"
@@ -225,6 +225,105 @@ def detect_version(text: str) -> dict:
     return result
 
 
+# ── Base game version: version + build pairs, Switch tags, DLC count ─────────
+# detect_version() above returns at most ONE of dotted/plain/date (the addon
+# pipeline depends on that). The base game's own NAS version can carry a
+# version AND a build together, and Switch dumps carry their own tags:
+#   "Game - v1.6.23508 Build 28572959.rar"        -> dotted 1.6.23508, plain 28572959
+#   "Game [0100…000] [v1966080] (1G+1U+3D).xci"   -> plain 1966080 (update no.), dlc 3
+#   "Game [0100…000] [v1.6.0].nsp"                -> dotted 1.6.0
+_ARCHIVE_EXT_RE = re.compile(
+    r"(\.part\d+)?\.(zip|rar|7z|tar|gz|iso|chd|cso|xci|xcz|nsp|nsz|r\d\d)(\.\d{3})?$",
+    re.IGNORECASE)
+_SWITCH_UPDATE_NO_RE = re.compile(r"\[v(\d+)\]", re.IGNORECASE)
+_SWITCH_DISPLAY_VER_RE = re.compile(r"\[v(\d+(?:\.\d+)+)\]", re.IGNORECASE)
+_CONTENTS_RE = re.compile(r"\(\s*(\d+\s*[GUD](?:\s*\+\s*\d+\s*[GUD])*)\s*\)", re.IGNORECASE)
+_V_PREFIXED_DOTTED_RE = re.compile(r"(?<![\w.])v(\d+(?:\.\d+)+[a-z]?)(?![\d.])", re.IGNORECASE)
+
+
+def _strip_archive_ext(name: str) -> str:
+    prev = None
+    while prev != name:
+        prev, name = name, _ARCHIVE_EXT_RE.sub("", name)
+    return name
+
+
+def _dlc_count(name: str) -> Optional[int]:
+    """DLC count from a merged-dump contents tag like "(1G+1U+3D)"."""
+    m = _CONTENTS_RE.search(name)
+    if not m:
+        return None
+    parts = dict((k.upper(), int(n)) for n, k in
+                 re.findall(r"(\d+)\s*([GUD])", m.group(1), re.IGNORECASE))
+    if "G" not in parts:
+        return None
+    return parts.get("D", 0)
+
+
+def detect_base_version(name: str) -> dict:
+    """Version info from ONE file/folder name of a base game.
+    Returns {"dotted", "plain", "date", "dlc_count"}; unlike detect_version(),
+    dotted and plain can both be set (a version and its build)."""
+    out = {"dotted": None, "plain": None, "date": None, "dlc_count": None}
+    if not name:
+        return out
+    out["dlc_count"] = _dlc_count(name)
+    s = _strip_archive_ext(name)
+    m = _SWITCH_DISPLAY_VER_RE.search(s)
+    if m:
+        out["dotted"] = m.group(1)
+        return out
+    m = _SWITCH_UPDATE_NO_RE.search(s)
+    if m:
+        out["plain"] = m.group(1)
+        return out
+    build = _BARE_BUILD_RE.search(s)
+    ver = _V_PREFIXED_DOTTED_RE.search(s)
+    if build and ver:
+        out["dotted"], out["plain"] = ver.group(1), build.group(1)
+        return out
+    single = detect_version(s)
+    out.update(dotted=single["dotted"], plain=single["plain"], date=single["date"])
+    return out
+
+
+def _version_fields(v: dict) -> int:
+    return sum(1 for k in ("dotted", "plain", "date") if v.get(k))
+
+
+def detect_base_version_from(archive_name: Optional[str], folder_name: Optional[str],
+                             exe_names: list = ()) -> dict:
+    """Best base-game version across its names: the archive/file name and
+    the folder name (a version+build pair beats a single value; on a tie the
+    archive wins), then exe names inside the archive as a last resort. The
+    DLC count comes from whichever name carries a (xG+yU+zD) tag."""
+    cands = [detect_base_version(n) for n in (archive_name, folder_name) if n]
+    best = max(cands, key=_version_fields, default=None) if cands else None
+    if not best or not _version_fields(best):
+        for exe in exe_names:
+            v = detect_base_version(exe)
+            if _version_fields(v):
+                best = v
+                break
+    best = dict(best) if best else {"dotted": None, "plain": None, "date": None,
+                                    "dlc_count": None}
+    best["dlc_count"] = next((c["dlc_count"] for c in cands
+                              if c["dlc_count"] is not None), None)
+    return best
+
+
+def record_nas_version(game_id: int, source: str, archive_name: Optional[str],
+                       folder_name: Optional[str], exe_names: list = ()) -> None:
+    """Detect and store the base game's NAS version. `source` identifies the
+    exact file/folder it came from: a manual edit is kept until it changes."""
+    v = detect_base_version_from(archive_name, folder_name, exe_names)
+    try:
+        db.record_scanned_nas_version(game_id, source, v["dotted"], v["plain"],
+                                      v["date"], v["dlc_count"])
+    except Exception as e:
+        log.error("Error storing NAS version for game_id=%d: %s", game_id, e)
+
+
 def detect_addon_version(archive_name: Optional[str], exe_names: list,
                          folder_name: Optional[str] = None) -> dict:
     """
@@ -255,6 +354,12 @@ def detect_addon_version(archive_name: Optional[str], exe_names: list,
 
 # Patterns to strip from folder names before using as display/search name
 _CLEAN_PATTERNS = [
+    # Switch dump tags: title ID "[0100152000022000]", version "[v1966080]" /
+    # "[v1.6.0]", contents "(1G+1U+48D)". The version and DLC count are read
+    # separately (detect_base_version); they don't belong in the title.
+    re.compile(r"\s*\[[0-9A-Fa-f]{16}\]"),
+    re.compile(r"\s*\[v\d+(?:\.\d+)*\]", re.IGNORECASE),
+    re.compile(r"\s*\(\s*\d+\s*G(?:\s*\+\s*\d+\s*[GUD])*\s*\)", re.IGNORECASE),
     # DODI / FitGirl style: "– [DODI Repack]" or similar
     re.compile(r"\s*[-–]\s*\[.*?Repack.*?\]\s*$", re.IGNORECASE),
     # "(v12345 + All DLCs + MULTi6)" style blocks
@@ -282,6 +387,22 @@ _CLEAN_PATTERNS = [
     re.compile(r"\s*[-–]\s*$"),
 ]
 
+# Scene-style names ("game-baldurs.gate.iii-(89470)", "game-crysis.warhead-
+# (2.0.0.5)"): a "game-" prefix, and a version in brackets that has to go
+# BEFORE dots become spaces (afterwards it's "(2 0 0 5)" and stays).
+_SCENE_PREFIX_RE = re.compile(r"^game[-_.](?P<rest>\S+)$", re.IGNORECASE)
+# No-Intro style tags: "(USA)", "(Europe)", "(En,Fr,De)", "(Rev 1)", "(v1.1)"
+_REGION_WORDS = (r"usa|europe|japan|world|asia|korea|china|taiwan|australia|"
+                 r"canada|brazil|france|germany|spain|italy|uk|eur|jpn|us|eu|jp|"
+                 r"en|fr|de|es|it|nl|pt|sv|no|da|fi|ru|ko|zh|ja|pl")
+_REGION_TAGS_RE = re.compile(
+    r"\s*\((?:(?:" + _REGION_WORDS + r")(?:\s*[,+]\s*(?:" + _REGION_WORDS + r"))*"
+    r"|rev\s*\w+|v\d+(?:\.\d+)*|proto(?:type)?|beta|demo|sample|unl|virtual console)\)",
+    re.IGNORECASE)
+
+_PAREN_VERSION_RE = re.compile(r"\s*-?\(\s*v?\d+(?:\.\d+)+\s*\)\s*$", re.IGNORECASE)
+
+
 def clean_folder_name(folder_name: str) -> str:
     """
     Convert a raw folder name into a clean display/search name.
@@ -289,8 +410,21 @@ def clean_folder_name(folder_name: str) -> str:
          "The Medium-(49745)"                  → "The Medium"
          "against the storm-(84925)"            → "against the storm"
          "Elden Ring Shadow of the Erdtree v1 12 3" → "Elden Ring Shadow of the Erdtree"
+         "game-baldurs.gate.iii-(89470)"        → "baldurs gate iii"
+         "game-crysis.warhead-(2.0.0.5)"        → "crysis warhead"
     """
-    name = folder_name.replace("_", " ").replace(".", " ")
+    name = folder_name.strip()
+    m = _SCENE_PREFIX_RE.match(name)
+    # Only a scene-style name loses "game-": no spaces, and dotted words or a
+    # "(12345)" ID — so "Game-of-Thrones" style names are left alone.
+    if m and ("." in m.group("rest") or re.search(r"\(\d+\)$", m.group("rest"))):
+        name = m.group("rest")
+    name = _PAREN_VERSION_RE.sub("", name)
+    name = _REGION_TAGS_RE.sub("", name)
+    # "PokemonHeartGold" (no spaces at all) → "Pokemon Heart Gold"
+    if not re.search(r"[\s._-]", name):
+        name = re.sub(r"(?<=[a-z])(?=[A-Z][a-z])", " ", name)
+    name = name.replace("_", " ").replace(".", " ")
     name = re.sub(r"\s+", " ", name).strip()
     # Run multiple passes since stacked suffixes need multiple strips
     for _ in range(4):
@@ -787,11 +921,14 @@ def _archive_file_type(path: Path) -> str:
 
 
 def _scan_one_addon_item(game_id: int, addon_type: str, item_path: Path,
-                         archive_path: Optional[Path], folder_name_for_version: Optional[str]):
+                         archive_path: Optional[Path], folder_name_for_version: Optional[str],
+                         console: bool = False):
     """
     Peek an addon's archive (if any) for exe names, resolve 'dlc' into
     'installable_dlc' or 'bonus' based on whether an exe was found, detect
-    its version, and upsert the game_addons row.
+    its version, and upsert the game_addons row. Console DLC (a 3DS .cia,
+    a Switch .nsp, ...) never has an exe, so on consoles 'dlc' is always
+    installable.
     """
     exe_names: list = []
     file_type = None
@@ -799,7 +936,7 @@ def _scan_one_addon_item(game_id: int, addon_type: str, item_path: Path,
     archive_name = None
 
     if archive_path is not None:
-        exe_names = _peek_archive_exes(archive_path)
+        exe_names = [] if console else _peek_archive_exes(archive_path)
         file_type = _archive_file_type(archive_path)
         archive_name = archive_path.name
         try:
@@ -817,7 +954,7 @@ def _scan_one_addon_item(game_id: int, addon_type: str, item_path: Path,
         size_bytes = get_folder_size(item_path)
 
     if addon_type == "dlc":
-        addon_type = "installable_dlc" if exe_names else "bonus"
+        addon_type = "installable_dlc" if (exe_names or console) else "bonus"
 
     version = detect_addon_version(archive_name, exe_names, folder_name_for_version)
 
@@ -841,7 +978,7 @@ def _scan_one_addon_item(game_id: int, addon_type: str, item_path: Path,
 
 
 def _scan_addons_for_game(game_folder: Path, game_id: int,
-                          base_archive_name: Optional[str]):
+                          base_archive_name: Optional[str], console: bool = False):
     """
     Scan a game's own folder for update/installable-DLC/bonus/crackfix
     content — both loose sibling archives sitting next to the base archive
@@ -873,48 +1010,33 @@ def _scan_addons_for_game(game_folder: Path, game_id: int,
             role = _addon_role(name)
             if role in (None, "skip"):
                 continue
-            _scan_one_addon_item(game_id, role, path, path, None)
+            _scan_one_addon_item(game_id, role, path, path, None, console)
 
         elif e.is_dir(follow_symlinks=False):
             role = _addon_role(name)
             if role in (None, "skip"):
+                continue
+            if console:
+                # Console DLC often comes as several packs: every archive in
+                # the folder (DLC/, UPD/, …) is an add-on of its own. A folder
+                # of loose files (.cia, .nsp, …) is one add-on, copied whole.
+                units = _console_archive_units(path)
+                for _n, first, _ft, _sz in units:
+                    _scan_one_addon_item(game_id, role, first, first, None, console)
+                if not units:
+                    _scan_one_addon_item(game_id, role, path, None, name, console)
                 continue
             # This subfolder IS the addon — find its primary archive inside
             # (reusing the same primary-archive-selection logic as the base
             # game itself), or fall back to loose exe(s) directly inside it.
             archive_path = (_find_primary_rar(path) or _find_primary_7z(path)
                             or _find_primary_zip(path))
-            _scan_one_addon_item(game_id, role, path, archive_path, name)
+            _scan_one_addon_item(game_id, role, path, archive_path, name, console)
 
     db.prune_stale_addons(game_id, scan_started_at)
 
-    # ── Base game's own NAS version — refreshed on every scan ──────────────
-    # Distinct from addon detection above: this is "what version is the
-    # base game itself, right now on the NAS" (e.g. "Darksiders III...
-    # v1.4a"), stored in metadata.current_version_* via db.set_nas_version(),
-    # NOT gated on installation the way installed_version_* is. A plain
-    # overwrite each scan (not monotonic) — if the NAS copy gets replaced
-    # with a different version, this should reflect that faithfully.
-    if base_archive_name:
-        base_archive_path = game_folder / base_archive_name
-        base_exe_names = (_peek_archive_exes(base_archive_path)
-                          if base_archive_path.exists() else [])
-        base_version = detect_addon_version(
-            base_archive_name, base_exe_names, game_folder.name)
-        if base_version["dotted"] or base_version["plain"] or base_version["date"]:
-            try:
-                db.set_nas_version(game_id, **base_version)
-                log.info("NAS version set for game_id=%d (%s): %s",
-                         game_id, game_folder.name,
-                         base_version["dotted"] or base_version["plain"]
-                         or base_version["date"])
-            except Exception as e:
-                log.error("Error setting NAS version for game_id=%d: %s", game_id, e)
-        else:
-            log.debug("NAS version: none detected for game_id=%d (%s) — "
-                      "archive_name=%r, peeked %d exe name(s): %s",
-                      game_id, game_folder.name, base_archive_name,
-                      len(base_exe_names), base_exe_names)
+    # The base game's own NAS version is recorded in _register_game_full()
+    # (record_nas_version) for every platform, not only PC games with addons.
 
 
 # ── Recursive game finder (up to 3 levels inside a category) ──────────────────
@@ -927,7 +1049,7 @@ def _scan_addons_for_game(game_folder: Path, game_id: int,
 # Fingerprints live in their own table and are written once, at the end of a
 # completed scan. A full rescan (Settings > Scan & Cache, or automatically every
 # 7 days) ignores them.
-SCAN_FP_VERSION = "1"        # bump when classification changes: forces one full re-read
+SCAN_FP_VERSION = "3"        # bump when classification changes: forces one full re-read
 _FP_FULL_EVERY_DAYS = 7
 _FP = {"old": {}, "new": {}, "full": True, "skipped": 0}
 
@@ -1209,7 +1331,9 @@ def _console_archive_units(folder_path: Path) -> list:
 
 def _register_archive_file(name: str, path: Path, ftype: str, size: int,
                            category: str, new_set: set, existing: set, counters: dict):
-    """An archive holding one console game. nas_path points at the archive."""
+    """An archive holding one console game. nas_path points at the archive.
+    Returns the game id, or None on error."""
+    game_id = None
     try:
         game_id = db.upsert_game(
             folder_name  = name,
@@ -1222,6 +1346,7 @@ def _register_archive_file(name: str, path: Path, ftype: str, size: int,
             category     = category,
         )
         new_set.add((category or "", name))
+        record_nas_version(game_id, path.name, path.name, None)
         if (category or "", name) in existing:
             counters["updated"] += 1
         else:
@@ -1231,17 +1356,56 @@ def _register_archive_file(name: str, path: Path, ftype: str, size: int,
     except Exception as e:
         log.error("Error registering %s: %s", path, e)
         counters["errors"].append(f"{name}: {e}")
+    return game_id
+
+
+_ADDON_WORDS_RE = re.compile(
+    r"\b(dlc|update|updates|patch|patches|bonus|season.?pass|content.?pack)\b",
+    re.IGNORECASE)
+
+
+def _attach_console_addons(addon_units: list, games: list) -> list:
+    """Attach DLC / update archives in a folder of console games to the game
+    whose name each one best matches ("X - DLC (USA)" → "X (USA)").
+    games: [(name, game_id)]. Returns the addon units no game matched."""
+    import gamematch
+    scan_started_at = _utcnow().isoformat(sep=" ", timespec="seconds")
+    touched, unmatched = set(), []
+    for name, first, ftype, size in addon_units:
+        base = folder_display_name(_ADDON_WORDS_RE.sub(" ", name))
+        best = max(((gamematch.title_match_score(base, folder_display_name(g)), gid)
+                    for g, gid in games if gid), default=(0.0, None))
+        if best[1] is None or best[0] < 0.5:
+            unmatched.append((name, first, ftype, size))
+            continue
+        role = _addon_role(name)
+        _scan_one_addon_item(best[1], role, first, first, None, console=True)
+        touched.add(best[1])
+    for gid in touched:
+        db.prune_stale_addons(gid, scan_started_at)
+    return unmatched
 
 
 def _register_console_folder(path: Path, category: str,
                              new_set: set, existing: set, counters: dict):
-    """A folder that directly holds game files. One archive (or none) = the
-    folder is the game, as before. Several archives = a folder of games (an
-    IP folder like 3ds/Pokemon/): each archive is its own game."""
+    """A folder that directly holds game files. One game archive (or none) =
+    the folder is the game, as before. Several game archives = a folder of
+    games (an IP folder like 3ds/Pokemon/): each archive is its own game.
+    DLC / update archives ("… - DLC (USA).7z") never count as games here:
+    beside one game they're its add-ons (scanned with the folder game), and
+    in a folder of games each is attached to the game it names."""
     if platforms.is_console(counters.get("platform")):
         units = _console_archive_units(path)
-        if len(units) >= 2:
-            for name, first, ftype, size in units:
+        addon_units = [u for u in units if _addon_role(u[0]) in ("dlc", "update")]
+        game_units = [u for u in units if u not in addon_units]
+        if len(game_units) >= 2:
+            registered = []
+            for name, first, ftype, size in game_units:
+                gid = _register_archive_file(name, first, ftype, size, category,
+                                             new_set, existing, counters)
+                registered.append((name, gid))
+            for name, first, ftype, size in _attach_console_addons(addon_units, registered):
+                # DLC that matches no game here: keep it visible as before
                 _register_archive_file(name, first, ftype, size, category,
                                        new_set, existing, counters)
             for e in sorted(_safe_scandir(path), key=lambda e: e.name.lower()):
@@ -1275,6 +1439,7 @@ def _register_rom_file(file_path: Path, category: str,
             category     = category,
         )
         new_set.add((category or "", name))
+        record_nas_version(game_id, file_path.name, file_path.name, None)
         if (category or "", name) in existing:
             counters["updated"] += 1
         else:
@@ -1351,15 +1516,32 @@ def _register_game_full(folder_path: Path, category: str,
                 "nas_path":    str(folder_path),
             })
 
+        # Base game's NAS version (version + build, Switch tags, DLC count),
+        # refreshed every time this folder is read. Exe names inside the
+        # archive are only peeked when the archive/folder names have nothing.
+        arch = info["archive_name"]
+        exe_names = []
+        if (arch and platforms.is_pc(counters.get("platform"))
+                and not _version_fields(detect_base_version_from(arch, folder_name))):
+            ap = folder_path / arch
+            try:
+                exe_names = _peek_archive_exes(ap) if ap.exists() else []
+            except Exception:
+                exe_names = []
+        record_nas_version(game_id, f"{folder_name}/{arch or ''}", arch,
+                           folder_name, exe_names)
+
         # Scan for updates/installable DLC/bonus content/crackfixes sitting
         # alongside the base game — runs on every scan pass (not just new
         # games), so newly-added updates for already-installed games are
         # caught the same way new games are, without a separate rescan.
-        if platforms.is_pc(counters.get("platform")):
-            try:
-                _scan_addons_for_game(folder_path, game_id, info["archive_name"])
-            except Exception as e:
-                log.error("Error scanning addons for %s: %s", folder_path, e)
+        # Console folders too: a 3DS game's "… - DLC (USA).7z" beside it is
+        # installed with the game (console_games.install_console_game).
+        try:
+            _scan_addons_for_game(folder_path, game_id, info["archive_name"],
+                                  console=platforms.is_console(counters.get("platform")))
+        except Exception as e:
+            log.error("Error scanning addons for %s: %s", folder_path, e)
     except Exception as e:
         log.error("Error registering %s: %s", folder_path, e)
         counters["errors"].append(f"{folder_name}: {e}")
@@ -1505,6 +1687,11 @@ def scan_nas(nas_path: str, progress_callback=None) -> dict:
         # categories ever appear in this list. If scanner.py's blacklist
         # handling ever changes, revisit this assumption.
         "new_game_ids": counters.get("new_game_ids", []),
+        # Every (category, folder_name) this scan registered or confirmed —
+        # scan_reconcile uses it to retire tiles the scan no longer produces
+        # though their file/folder still exists (e.g. a folder that used to
+        # be one game and is now split, or the other way round).
+        "seen": sorted(new_set),
         # Games found this scan whose primary archive exists but couldn't be
         # read by any peek method — see classify_folder()/_register_game()
         # above. Used by MainWindow to fire Notifications' corrupted_archive

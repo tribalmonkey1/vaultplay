@@ -33,9 +33,7 @@ from ui.gd_load import GameDetailLoadMixin
 from ui.gd_actions import GameDetailActionsMixin
 from ui.gd_launch import GameDetailLaunchMixin
 from ui.gd_controller import GameDetailControllerMixin
-from ui.detail_media import HeroBanner, ImageLoader, ImageSignals, MediaGalleryWidget, TrailerThumbnail, _GALLERY_SOURCE_LABELS, _GalleryPreview, _GalleryRing, _GalleryThumb, _HorizontalScrollArea, _WishlistArtLoader, _WishlistArtSignals, _YOUTUBE_ID_RE, _cover_crop, _open_video, _paint_play_button, _youtube_thumbnail_url  # noqa: F401  (re-exported)
-from ui.detail_widgets import _InfoRow, _TagChip, _VersionRow, _format_version_dict, _hex_rgba, _install_tag_label, _parse_wine_bin  # noqa: F401  (re-exported)
-from ui.gd_load import COMPLETION_STATUS_OPTIONS  # noqa: F401  (re-exported)
+from ui.detail_media import HeroBanner, MediaGalleryWidget, TrailerThumbnail
 
 log = logging.getLogger(__name__)
 
@@ -329,6 +327,24 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
         """)
         self.track_versions_btn.clicked.connect(self._on_track_versions_clicked)
         library_card_layout.addWidget(self.track_versions_btn)
+        self.edit_versions_btn = QPushButton("🏷  Edit Versions…")
+        self.edit_versions_btn.setFont(QFont("DM Sans", 11))
+        self.edit_versions_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {COLORS['surface2']};
+                border: 1px solid {COLORS['border']};
+                border-radius: 8px;
+                color: {COLORS['text_muted']};
+                padding: 7px 10px;
+                text-align: left;
+            }}
+            QPushButton:hover {{
+                color: {COLORS['text']};
+                background: {COLORS['surface3']};
+            }}
+        """)
+        self.edit_versions_btn.clicked.connect(self._on_edit_versions_clicked)
+        library_card_layout.addWidget(self.edit_versions_btn)
 
         self.edit_metadata_btn = QPushButton("✏️  Edit Metadata…")
         self.edit_metadata_btn.setFont(QFont("DM Sans", 11))
@@ -367,6 +383,25 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
         """)
         self.add_to_collection_btn.clicked.connect(self._on_add_to_collection_clicked)
         library_card_layout.addWidget(self.add_to_collection_btn)
+
+        # Only shown when the game's folder/file is no longer on the NAS.
+        self.remove_missing_btn = QPushButton("🗑  Remove from Library…")
+        self.remove_missing_btn.setFont(QFont("DM Sans", 11))
+        self.remove_missing_btn.setToolTip("This game is no longer on your NAS")
+        self.remove_missing_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: rgba(248,113,113,0.08);
+                border: 1px solid rgba(248,113,113,0.45);
+                border-radius: 8px;
+                color: {COLORS['danger']};
+                padding: 7px 10px;
+                text-align: left;
+            }}
+            QPushButton:hover {{ background: rgba(248,113,113,0.16); }}
+        """)
+        self.remove_missing_btn.clicked.connect(self._on_remove_missing_clicked)
+        self.remove_missing_btn.hide()
+        library_card_layout.addWidget(self.remove_missing_btn)
 
         # ── Wishlist-mode actions — same card, different buttons. Built
         # here (not lazily) so _apply_mode_visibility() can just toggle
@@ -698,6 +733,9 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
         self.fav_btn.setVisible(is_game)
         self.hide_btn.setVisible(is_game)
         self.track_versions_btn.setVisible(is_game)
+        self.edit_versions_btn.setVisible(is_game)
+        if not is_game:
+            self.remove_missing_btn.hide()
         self.edit_metadata_btn.setVisible(is_game)
         self.add_to_collection_btn.setVisible(is_game)
         self.wishlist_edit_btn.setVisible(not is_game)

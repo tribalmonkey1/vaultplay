@@ -45,6 +45,8 @@ from typing import Optional
 from urllib.parse import urlparse
 
 import requests
+
+import request_pacing
 import requests.adapters
 
 log = logging.getLogger(__name__)
@@ -59,8 +61,14 @@ SESSION.headers.update({
     "Accept":          "text/html,application/xhtml+xml,*/*;q=0.9",
     "Accept-Language": "en-US,en;q=0.5",
 })
+# One retry for connection problems only. A 429/503 comes straight back as an
+# error instead of urllib3 sleeping for the server's Retry-After (which can
+# be an hour) with the check stuck on one page.
+from urllib3.util.retry import Retry as _Retry
 _adapter = requests.adapters.HTTPAdapter(
-    pool_connections=2, pool_maxsize=4, max_retries=1
+    pool_connections=2, pool_maxsize=4,
+    max_retries=_Retry(total=1, connect=1, read=1, status=0, redirect=5,
+                       respect_retry_after_header=False, raise_on_status=False),
 )
 SESSION.mount("https://", _adapter)
 SESSION.mount("http://",  _adapter)
@@ -111,6 +119,13 @@ VERSION_PATTERNS = [
         re.IGNORECASE
     ), "dotted"),
 
+    # "Update 1.0.1" / "Patch 1.2" / "Hotfix Update 1.0.3" — Switch posts and
+    # patch titles label versions this way without a "v"
+    (re.compile(
+        r"\b(?:update|patch|hotfix)\s*[:\-#]?\s*v?(\d+\.\d+(?:\.\d+)*(?:-[a-zA-Z0-9]+)?)(?!\d)(?![.\d])",
+        re.IGNORECASE
+    ), "dotted"),
+
     # Bare "vX.Y.Z" with word-boundary — common on wikis ("v1.0.4 (2024-...)")
     (re.compile(
         r"\bv(\d+\.\d+(?:\.\d+)*(?:-[a-zA-Z0-9]+)?)(?!\d)(?![.\d])\b",
@@ -120,7 +135,10 @@ VERSION_PATTERNS = [
     # Bare "X.Y.Z" with at least two segments and word-boundary on both sides
     # Requires at least major.minor to avoid matching lone integers.
     # Negative lookahead/behind on \d prevents matching inside longer numbers.
-    (re.compile(
+    # Weak evidence: find_versions() drops these when the page also has a
+    # version written as "v2.5" / "Version 2.5" (prose like "compressed from
+    # 140.3 to 49.5~112.2 GB" otherwise outranks the real header version).
+    (_BARE_DOTTED_RE := re.compile(
         r"(?<!\d)(\d+\.\d+(?:\.\d+)*(?:-[a-zA-Z0-9]+)?)(?!\d)(?![.\d])",
     ), "dotted"),
 
@@ -130,6 +148,12 @@ VERSION_PATTERNS = [
         r"\bbuild\s*[:\-]?\s*(\d{3,})\b",
         re.IGNORECASE
     ), "plain"),
+
+    # Switch update number "v65536" (as in "Update 1.0.1 (v65536)") — the
+    # same plain bucket the NAS scan fills from "[v65536]" in filenames.
+    # find_versions() keeps only multiples of 65536, which is what Switch
+    # update numbers always are, so other "v12345"-style text is ignored.
+    (_SWITCH_UPDATE_RE := re.compile(r"\bv(\d{5,})\b", re.IGNORECASE), "plain"),
 ]
 
 # Lines containing any of these tokens (case-insensitive, word-boundary match)
@@ -165,7 +189,31 @@ EXCLUDE_KEYWORDS = [
     "visual c++",
     "vcredist",
     "patch notes",    # suppress lines that say "patch notes for version X" (list headers)
+    "firmware",       # Switch "Required Firmware: Base game – v22.1.0 | Update – v22.5.0"
 ]
+
+# Page elements removed before any text is read (CSS selectors). User
+# comments mention versions that don't exist yet ("hope v1.3 fixes this").
+EXCLUDE_SELECTORS = [
+    "div.wpd-comment-text",     # wpDiscuz comment bodies
+    "div.wpd-post-rating",      # wpDiscuz article rating ("4.7 / 3 votes")
+    "div#wpdcom",               # wpDiscuz comment section (headers, dates, replies)
+    '[class^="app-comment"]',   # "app-comments …", "app-comment", "app-comment__text", ...
+    '[class*=" app-comment"]',  # ...and the same classes when not listed first
+]
+
+# Lines mentioning firmware are removed in the HTML too, because pages often
+# put the label and the value in separate tags ("<strong>Required
+# Firmware:</strong> v22.1.0"), which come out as separate text lines.
+_FIRMWARE_RE = re.compile(r"firmware", re.IGNORECASE)
+_INLINE_TAGS = {"a", "abbr", "b", "bdi", "cite", "code", "em", "font", "i",
+                "kbd", "label", "mark", "s", "small", "span", "strong",
+                "sub", "sup", "time", "u"}
+
+# A number followed by a size or clock-speed unit is never a version:
+# "144.5 GB" (install size), "3.5 GHz". Checked right after each match, so
+# "v2.5" elsewhere on the same line still counts.
+_UNIT_AFTER_RE = re.compile(r"\s*(?:[KMGT]i?B|bytes|[KMG]Hz|[KMG]bps)\b", re.IGNORECASE)
 
 _EXCLUDE_RE = re.compile(
     "|".join(re.escape(kw) for kw in EXCLUDE_KEYWORDS),
@@ -199,6 +247,70 @@ def slugify_game_name(name: str) -> str:
     # Replace remaining non-alphanumeric runs with a single dash
     s = re.sub(r"[^a-z0-9]+", "-", s)
     return s.strip("-")
+
+
+# ── Roman / arabic numeral slug variants ──────────────────────────────────────
+# Sites disagree on sequel numbers: one uses "dawn-of-war-4" for Dawn of War
+# IV, another "final-fantasy-ix" for Final Fantasy IX. Formula sites try the
+# slug as written first, then with the numerals swapped; whichever page exists
+# becomes the tracker's stored path, and the site remembers which style
+# worked so the next game tries that one first.
+
+_MAX_SEQUEL_NUMBER = 50      # "1".."50" and I..L only — not years, not "Mix" (1009)
+
+
+def _int_to_roman(n: int) -> str:
+    out = []
+    for val, sym in ((40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")):
+        while n >= val:
+            out.append(sym)
+            n -= val
+    return "".join(out)
+
+
+def numeral_slugs(name: str) -> dict:
+    """{"as_is", "arabic", "roman"} slugs for a game name. "arabic"/"roman"
+    equal "as_is" when there's nothing to swap. The first word is never
+    swapped ("I Am Bread"), nor titles in gamematch.ROMAN_EXCEPTIONS."""
+    import gamematch
+    as_is = slugify_game_name(name)
+    words = as_is.split("-")
+    keep = {0}
+    for phrase in gamematch._exception_phrases():
+        n = len(phrase)
+        for i in range(len(words) - n + 1):
+            if tuple(words[i:i + n]) == phrase:
+                keep.update(range(i, i + n))
+    arabic, roman = [], []
+    for i, w in enumerate(words):
+        rv = 0 if (i in keep or w.isdigit()) else gamematch._roman_value(w)
+        arabic.append(str(rv) if 0 < rv <= _MAX_SEQUEL_NUMBER else w)
+        n = int(w) if (w.isdigit() and i not in keep and not w.startswith("0")) else 0
+        roman.append(_int_to_roman(n) if 0 < n <= _MAX_SEQUEL_NUMBER else w)
+    return {"as_is": as_is, "arabic": "-".join(arabic), "roman": "-".join(roman)}
+
+
+def slug_attempts(name: str, preferred: str = "") -> list:
+    """Ordered [(slug, style)] to try: the site's preferred numeral style
+    first (if it changes anything), then the name as written, then the other
+    style. style is "roman"/"arabic" when that slug is a numeral variant."""
+    v = numeral_slugs(name)
+    order = ([preferred] if preferred in ("roman", "arabic") else []) + ["as_is", "arabic", "roman"]
+    out, seen = [], set()
+    for style in order:
+        slug = v[style]
+        if slug and slug not in seen:
+            seen.add(slug)
+            if slug == v["arabic"] != v["as_is"]:
+                tag = "arabic"
+            elif slug == v["roman"] != v["as_is"]:
+                tag = "roman"
+            else:
+                # as written: remember its style only if it has numerals at all
+                tag = ("roman" if v["arabic"] != v["as_is"]
+                       else "arabic" if v["roman"] != v["as_is"] else "")
+            out.append((slug, tag))
+    return out
 
 
 # ── URL helpers ───────────────────────────────────────────────────────────────
@@ -293,10 +405,83 @@ def _strip_html(html: str) -> str:
         # Remove script and style tags entirely (their content isn't visible text)
         for tag in soup(["script", "style", "noscript"]):
             tag.decompose()
+        for sel in EXCLUDE_SELECTORS:
+            for tag in soup.select(sel):
+                tag.decompose()
+        _drop_firmware_lines(soup)
         return soup.get_text(separator="\n")
     except ImportError:
         log.debug("beautifulsoup4 not installed — falling back to regex HTML strip")
         return re.sub(r"<[^>]+>", " ", html)
+
+
+def _drop_firmware_lines(soup) -> None:
+    """Remove each visual line that mentions firmware: the text from the
+    line's start to its end, where a line ends at a <br>, a block element or
+    a newline — so "Required Firmware: Base game – v22.1.0" goes even when
+    the label is wrapped in <strong>, while the "Update 1.0.1 (v65536)" line
+    after the <br> stays."""
+    from bs4 import NavigableString
+
+    def cut_string(s, keep_before: bool) -> bool:
+        # Trim a text node to the part outside the firmware line. Returns
+        # True if the line ended inside this node (stop walking).
+        text = str(s)
+        if "\n" not in text:
+            s.extract()
+            return False
+        head, _, tail = (text.partition("\n") if not keep_before
+                         else text.rpartition("\n"))
+        s.replace_with(("\n" + tail) if not keep_before else (head + "\n"))
+        return True
+
+    for s in list(soup.find_all(string=_FIRMWARE_RE)):
+        if s.parent is None:            # already removed with an earlier line
+            continue
+        text = str(s)
+        lines = text.split("\n")
+        hit = [i for i, ln in enumerate(lines) if _FIRMWARE_RE.search(ln)]
+        first, last = hit[0], hit[-1]
+        before = "\n".join(lines[:first])
+        after = "\n".join(lines[last + 1:])
+        # Climb out of inline wrappers so siblings of <strong>Firmware:</strong>
+        # (the value text) are on the same line.
+        node = s
+        while node.parent is not None and node.parent.name in _INLINE_TAGS:
+            node = node.parent
+        starts_line = first > 0
+        ends_line = last < len(lines) - 1
+        # Walk backwards to the line start
+        if not starts_line:
+            prev = node.previous_sibling
+            while prev is not None:
+                p = prev.previous_sibling
+                if isinstance(prev, NavigableString):
+                    if cut_string(prev, keep_before=True):
+                        break
+                elif prev.name in _INLINE_TAGS:
+                    prev.extract()
+                else:
+                    break
+                prev = p
+        # ...and forwards to the line end
+        if not ends_line:
+            nxt = node.next_sibling
+            while nxt is not None:
+                n = nxt.next_sibling
+                if isinstance(nxt, NavigableString):
+                    if cut_string(nxt, keep_before=False):
+                        break
+                elif nxt.name in _INLINE_TAGS:
+                    nxt.extract()
+                else:
+                    break
+                nxt = n
+        rest = (before + "\n" if starts_line else "") + ("\n" + after if ends_line else "")
+        if node is s:
+            s.replace_with(rest) if rest else s.extract()
+        else:
+            node.replace_with(rest) if rest else node.extract()
 
 
 def _filter_lines(text: str) -> list[str]:
@@ -358,18 +543,42 @@ def find_versions(html_text: str) -> list[tuple[str, str]]:
     lines = _filter_lines(text)
     seen: set[str] = set()
     results: list[tuple[str, str]] = []
+    codes: list[str] = []
+    weak: set[str] = set()       # dotted values only ever seen as bare numbers
+    has_strong = False
 
     for line in lines:
         for pattern, fmt in VERSION_PATTERNS:
             for m in pattern.finditer(line):
                 raw = m.group(1).strip()
-                if not raw or raw in seen:
+                if not raw:
                     continue
                 if fmt == "dotted" and _looks_like_date(raw):
                     continue
+                if fmt == "dotted" and _UNIT_AFTER_RE.match(line, m.end(1)):
+                    continue
+                if fmt == "dotted" and pattern is not _BARE_DOTTED_RE:
+                    has_strong = True
+                    weak.discard(raw)    # seen bare earlier, labelled now
+                if raw in seen:
+                    continue
+                if pattern is _BARE_DOTTED_RE:
+                    weak.add(raw)
+                if pattern is _SWITCH_UPDATE_RE:
+                    # Any "v" + 5+ digits may also be a release code — some
+                    # sites write "v302256-17280" for Steam version
+                    # 1.0302256. db.resolve_version_code() matches these
+                    # against the game's SteamDB-linked versions later.
+                    if raw not in codes:
+                        codes.append(raw)
+                    if int(raw) % 65536:
+                        continue
                 seen.add(raw)
                 results.append((raw, fmt))
 
+    if has_strong and weak:
+        results = [r for r in results if not (r[1] == "dotted" and r[0] in weak)]
+    results.extend((c, "code") for c in codes)
     return results
 
 
@@ -523,6 +732,7 @@ def check_tracker(tracker_row, is_formula_site: bool = False) -> dict:
 
     # ── Fetch ─────────────────────────────────────────────────────────────────
     try:
+        request_pacing.wait_turn(source_url)     # per-website gap, all threads
         resp = SESSION.get(source_url, timeout=TIMEOUT_SECONDS, stream=True)
     except requests.exceptions.Timeout:
         log.warning("[VERSION] Timeout fetching %s", source_url)
@@ -580,16 +790,18 @@ def check_tracker(tracker_row, is_formula_site: bool = False) -> dict:
     dotted = best.get("dotted")
     plain  = best.get("plain")
     date   = best.get("date")
+    codes  = [raw for raw, fmt in matches if fmt == "code"]
 
-    if dotted or plain or date:
-        log.info("[VERSION] %s → dotted=%s plain=%s date=%s",
-                 source_url, dotted, plain, date)
+    if dotted or plain or date or codes:
+        log.info("[VERSION] %s → dotted=%s plain=%s date=%s codes=%s",
+                 source_url, dotted, plain, date, codes or "-")
         return {
             **result_base,
             "status":         "ok",
             "dotted_version": dotted,
             "plain_version":  plain,
             "date_version":   date,
+            "version_codes":  codes,
             "error_msg":      None,
         }
     else:

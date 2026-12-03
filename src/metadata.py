@@ -175,7 +175,7 @@ def _sgdb_headers(key: str) -> dict:
     return {"Authorization": f"Bearer {key}"}
 
 
-def sgdb_search(name: str, key: str) -> Optional[dict]:
+def _sgdb_autocomplete(name: str, key: str) -> list:
     try:
         resp = SESSION.get(
             f"{SGDB_BASE}/search/autocomplete/{requests.utils.quote(name)}",
@@ -185,19 +185,46 @@ def sgdb_search(name: str, key: str) -> Optional[dict]:
         data = resp.json()
         resp.close()
         if data.get("success") and data.get("data"):
-            return data["data"][0]
+            return list(data["data"])
     except Exception as e:
         log.warning("SGDB search failed for '%s': %s", name, e)
-    return None
+    return []
 
 
-def steam_search_app_id(game_title: str) -> Optional[int]:
+def sgdb_search(name: str, key: str) -> Optional[dict]:
+    """The SteamGridDB game that best fits `name` (gamematch scoring), or
+    None if nothing fits well enough. Searches the name as given, then
+    without edition words and with '&' for 'and' (gamematch.
+    search_name_variants) until a result matches exactly."""
+    import gamematch
+    seen, candidates = set(), []
+    best, score = None, 0.0
+    for q in gamematch.search_name_variants(name):
+        for r in _sgdb_autocomplete(q, key):
+            if r.get("id") not in seen:
+                seen.add(r.get("id"))
+                candidates.append(r)
+        best, score = gamematch.best_title_match(name, candidates,
+                                                 name=lambda r: r.get("name"))
+        if score >= 0.99:
+            break
+    if best is None:
+        log.info("SGDB: no good match for '%s' (best %.2f of %d results: %s)", name, score,
+                 len(candidates), ", ".join(r.get("name", "?") for r in candidates[:5]))
+    else:
+        log.debug("SGDB: '%s' → '%s' (%.2f)", name, best.get("name"), score)
+    return best
+
+
+def steam_search_app_id(game_title: str, also: Optional[str] = None) -> Optional[int]:
     """
     Search Steam's store search API to find the Steam App ID for a game.
-    No API key required. Returns the App ID integer, or None if not found.
+    No API key required. Returns the App ID integer, or None if no result
+    fits well enough.
 
     Uses: store.steampowered.com/api/storesearch/?term={name}&cc=US&l=en
-    The first result's 'id' field is the Steam App ID.
+    Each result is scored against `game_title` (and `also`, e.g. the cleaned
+    folder name) with gamematch.best_title_match; the best one wins.
     """
     try:
         resp = SESSION.get(
@@ -208,12 +235,17 @@ def steam_search_app_id(game_title: str) -> Optional[int]:
         resp.raise_for_status()
         data = resp.json()
         resp.close()
-        items = data.get("items", [])
+        items = [i for i in data.get("items", []) if "id" in i]
         if not items:
             return None
-        # Take the first result — Steam search is generally accurate for
-        # exact title matches which is what SGDB already confirmed for us
-        return int(items[0]["id"])
+        import gamematch
+        best, score = gamematch.best_title_match([game_title, also], items,
+                                                 name=lambda i: i.get("name"))
+        if best is None:
+            log.info("Steam search: no good match for '%s' (best %.2f: %s)", game_title,
+                     score, ", ".join(i.get("name", "?") for i in items[:5]))
+            return None
+        return int(best["id"])
     except Exception as e:
         log.debug("Steam store search failed for '%s': %s", game_title, e)
     return None
@@ -434,8 +466,8 @@ def igdb_search(name: str, client_id: str, client_secret: str,
     doesn't match its PC port or a different release), falling back to an
     unfiltered search if that finds nothing, so a wrong/unknown platform id
     can never make a game that used to match stop matching.
-    Among up to 5 results an exact normalised-title match wins; otherwise the
-    top-ranked result is used, same as before.
+    Among up to 5 results the best-fitting title wins (gamematch scoring);
+    if none fits well enough, no IGDB data is used.
     """
     token = _igdb_token(client_id, client_secret)
     if not token:
@@ -446,17 +478,17 @@ def igdb_search(name: str, client_id: str, client_secret: str,
         "Content-Type": "text/plain",
     }
     try:
-        results = []
-        if platform_id:
-            results = _igdb_query(name, headers, platform_id)
-        if not results:
-            results = _igdb_query(name, headers, None)
-        if not results:
-            return None
         import gamematch
-        want = gamematch.norm_title(name)
-        game = next((r for r in results
-                     if gamematch.norm_title(r.get("name")) == want), results[0])
+
+        def pick(results):
+            return gamematch.best_title_match(name, results or [],
+                                              name=lambda r: r.get("name"))[0]
+        game = pick(_igdb_query(name, headers, platform_id)) if platform_id else None
+        if game is None:
+            game = pick(_igdb_query(name, headers, None))
+        if game is None:
+            log.info("IGDB: no good match for '%s'", name)
+            return None
         developer = publisher = None
         for ic in game.get("involved_companies", []):
             cname = ic.get("company", {}).get("name", "")
@@ -543,6 +575,7 @@ def fetch_metadata_for_game(game_id: int, sgdb_key: str, igdb_id_key: str,
     if not search_name:
         search_name = game["display_name"] or game["folder_name"]
 
+    old = db.get_metadata_match(game_id)    # the previous match, if any
     metadata: dict = {}
 
     # ── SGDB ──────────────────────────────────────────────────────────────────
@@ -562,7 +595,7 @@ def fetch_metadata_for_game(game_id: int, sgdb_key: str, igdb_id_key: str,
                 # endpoint. Skipped entirely when force_steam_app_id is set —
                 # see the docstring above for why.
                 game_name = match.get("name", search_name)
-                steam_id = steam_search_app_id(game_name)
+                steam_id = steam_search_app_id(game_name, also=search_name)
                 if steam_id:
                     metadata["steam_app_id"] = steam_id
                     log.debug("Steam search: '%s' → steam_app_id=%d", game_name, steam_id)
@@ -626,8 +659,21 @@ def fetch_metadata_for_game(game_id: int, sgdb_key: str, igdb_id_key: str,
         except Exception as e:      # incl. RawgAuthError — never block a scan
             log.warning("RAWG fill failed for '%s': %s", search_name, e)
 
+    # Did this fetch land on a different game than before (or on none)? Then
+    # the old game's art, Steam ID and ProtonDB data must go, not linger on
+    # the tile — e.g. dozens of games matched to one called "GAME" before
+    # folder names were cleaned properly.
+    if old is not None:
+        key = "sgdb_id" if sgdb_key else "igdb_id"
+        changed = (old[key] or None) != (metadata.get(key) or None)
+    else:
+        changed = False
+
     if not metadata:
-        return False
+        if old is None or not changed:
+            return False
+        log.info("Refresh found no match for '%s' — clearing the old match ('%s')",
+                 search_name, old["title"])
 
     if not metadata.get("title"):
         metadata["title"] = search_name
@@ -658,7 +704,13 @@ def fetch_metadata_for_game(game_id: int, sgdb_key: str, igdb_id_key: str,
         metadata["screenshots"] = json.dumps(metadata["screenshots"])
 
     try:
-        db.upsert_metadata(game_id, metadata)
+        db.upsert_metadata(game_id, metadata, replace_art=changed)
+        if changed:
+            db.clear_match_extras(game_id)
+            log.info("Re-matched '%s': '%s' → '%s'", search_name,
+                     old["title"], metadata.get("title"))
+        if old is not None:
+            db.set_metadata_user_edited(game_id, False)
         log.info("Metadata saved for '%s'", metadata.get("title", search_name))
     except Exception as e:
         log.error("Failed to save metadata for game %d: %s", game_id, e)

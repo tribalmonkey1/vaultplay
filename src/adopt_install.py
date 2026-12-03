@@ -363,14 +363,16 @@ def adopt(game_id: int, plan: dict, progress_cb: Optional[Callable] = None) -> d
     except Exception as e:
         return fail(f"Could not save the install record: {e}")
 
-    # Installed version: best effort from the archive/exe name (no addons known).
+    # Installed version: the NAS version if known, else best effort from the
+    # archive/exe name (no addons known).
     try:
-        import scanner
-        v = scanner.detect_addon_version(
-            _g(game, "archive_name", "") or "", [Path(exe_path).name],
-            _g(game, "folder_name", ""))
-        if v.get("dotted") or v.get("plain") or v.get("date"):
-            db.set_installed_version(game_id, **v)
+        if not db.seed_installed_from_nas(game_id):
+            import scanner
+            v = scanner.detect_addon_version(
+                _g(game, "archive_name", "") or "", [Path(exe_path).name],
+                _g(game, "folder_name", ""))
+            if v.get("dotted") or v.get("plain") or v.get("date"):
+                db.set_installed_version(game_id, **v)
     except Exception as e:
         log.debug("installed-version seed skipped: %s", e)
 

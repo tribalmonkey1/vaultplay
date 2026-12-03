@@ -28,7 +28,7 @@ _BASE = "background: transparent; border: none;"
 
 class UninstallDialog(QDialog):
     def __init__(self, title: str, install_path: str, wine_prefix: str,
-                 has_shortcuts: bool = True, show_prefix: bool = True,
+                 show_prefix: bool = True,
                  files_block: str = None, prefix_block: str = None,
                  parent=None):
         super().__init__(parent)

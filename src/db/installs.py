@@ -54,8 +54,12 @@ def record_install(game_id: int, install_path: str, wine_prefix: str,
 
 
 def remove_install(game_id: int):
+    """Forget a game's install. Its add-ons (DLC, updates, crackfixes) went
+    with it, so they're marked not installed too."""
     with get_connection() as conn:
         conn.execute("DELETE FROM installs WHERE game_id=?", (game_id,))
+        conn.execute("UPDATE game_addons SET installed=0, installed_at=NULL WHERE game_id=?",
+                     (game_id,))
 
 
 # ── Cogwheel Menu helpers ─────────────────────────────────────────────────────

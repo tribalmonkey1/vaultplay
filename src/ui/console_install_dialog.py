@@ -163,7 +163,9 @@ class ConsoleInstallDialog(QDialog):
         if res.get("assist"):
             from ui.emulator_assist_dialog import EmulatorAssistDialog
             dlg = EmulatorAssistDialog(self._gid, res["assist"], res["install_path"], self)
-            if dlg.exec():
+            # The game itself is already recorded when only its DLC needs the
+            # emulator, so "Not now" still finishes the install.
+            if dlg.exec() or res["assist"].get("launch_file"):
                 self.install_finished.emit(self._gid)
                 self.accept()
             return

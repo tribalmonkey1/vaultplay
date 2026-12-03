@@ -2,7 +2,7 @@
 (split from game_detail.py, code unchanged)."""
 from utils import utcnow as _utcnow
 from ui.widgets import scope_transparent
-from PyQt6.QtWidgets import (
+from PyQt6.QtWidgets import (QSizePolicy,
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFrame
 )
@@ -56,20 +56,12 @@ class _TagChip(QFrame):
         layout.addWidget(remove_btn)
 
 
-def _format_version_dict(v: dict) -> str:
-    """
-    Return whichever of dotted/plain/date is populated in a version dict
-    (db.get_nas_version() / db.get_installed_version()'s return shape), or
-    "Unknown" if none are — per decision: show whichever field is set, hide
-    the fact that the others are null, never show a blank row.
-    """
-    if v.get("dotted"):
-        return v["dotted"]
-    if v.get("plain"):
-        return v["plain"]
-    if v.get("date"):
-        return v["date"]
-    return "Unknown"
+def _format_version_dict(v: dict, platform: str = "pc") -> str:
+    """A version dict (db.get_nas_version() / get_installed_version() shape)
+    for display: "v1.6.23508 · Build 28572959" (Switch: "Update v1966080"),
+    a date version, or "Unknown" — never a blank row."""
+    from ui.version_edit_dialog import format_version
+    return format_version(v, platform)
 
 
 def _parse_wine_bin(launch_cmd: str) -> str:
@@ -114,7 +106,7 @@ def _install_tag_label(tag: str) -> tuple[str, str, str]:
 
 class _InfoRow(QWidget):
     def __init__(self, label: str, value: str, mono: bool = False,
-                warn: bool = False, parent=None):
+                warn: bool = False, highlight: bool = False, parent=None):
         super().__init__(parent)
         # Single outer layout to avoid double-parenting issues
         outer = QVBoxLayout(self)
@@ -130,13 +122,19 @@ class _InfoRow(QWidget):
         lbl = QLabel(label)
         lbl.setFont(QFont("DM Sans", 11))
         lbl.setStyleSheet(f"color: {COLORS['text_muted']}; background: transparent;")
-        lbl.setFixedWidth(95)
+        # At least 95px so short labels line up; longer ones ("Installed
+        # Build") grow to fit instead of being cut off.
+        lbl.setMinimumWidth(95)
+        lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
 
         val = QLabel(value)
         val.setFont(QFont("DM Mono" if mono else "DM Sans", 10 if mono else 11))
         if warn:
             val.setStyleSheet(
                 f"color: {COLORS['danger']}; font-weight: 500; background: transparent;")
+        elif highlight:
+            val.setStyleSheet(
+                f"color: {COLORS['accent']}; font-weight: 600; background: transparent;")
         else:
             val.setStyleSheet(
                 f"color: {COLORS['accent2']}; background: transparent;" if mono
@@ -179,7 +177,8 @@ class _VersionRow(QWidget):
         lbl = QLabel(label)
         lbl.setFont(QFont("DM Sans", 11))
         lbl.setStyleSheet(f"color: {COLORS['text_muted']}; background: transparent;")
-        lbl.setFixedWidth(95)
+        lbl.setMinimumWidth(95)
+        lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
         row.addWidget(lbl)
 
         val_col = QVBoxLayout()

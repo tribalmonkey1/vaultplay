@@ -4,7 +4,6 @@ from utils import utcnow as _utcnow
 import logging
 import db
 import version_checker as vc_mod
-import version_check
 import update_check
 from ui.mw_workers import UpdateCheckWorker
 log = logging.getLogger(__name__)
@@ -45,6 +44,14 @@ class MainWindowUpdatesMixin:
         self._version_worker_running = False
         self._version_worker = None
 
+        # New tracker results / SteamDB links can change which games have an
+        # update — refresh the library so "Updates Available" is current.
+        if checked > 0:
+            try:
+                self._load_library(reset_scroll=False)
+            except Exception:
+                log.debug("_on_version_worker_done: library refresh failed", exc_info=True)
+
         if checked > 0:
             msg = f"✓ Version check done — {found} updated"
             if errors:
@@ -69,41 +76,17 @@ class MainWindowUpdatesMixin:
 
     def _compute_games_with_version_updates(self) -> list:
         """
-        Notifications — version_update: "tracker_version > nas_version for
-        any game." Compares each tracked game's best-known tracker version
-        (db.get_best_versions_for_game — the highest value across all of
-        that game's trackers) against the base game's own NAS-detected
-        version (db.get_nas_version), per format bucket (dotted/plain/date
-        are never compared cross-bucket — same rule version_check.py and
-        db.py already follow everywhere else). A game only counts if both
-        sides have a value in the SAME bucket to compare — an unknown NAS
-        version isn't treated as "behind".
-        Returns a sorted list of game_ids with a genuine update available.
+        Notifications — version_update: games where a tracker reports a
+        newer version than the NAS copy (db.get_game_update_ids, the same
+        check as the Updates Available filter), excluding games in
+        blacklisted categories. Sorted list of game_ids.
         """
-        game_ids = set()
         try:
-            tracked_game_ids = {t["game_id"] for t in db.get_all_trackers()}
+            tracked = {t["game_id"] for t in db.get_all_trackers()}
+            return sorted(db.get_game_update_ids()["tracker"] & tracked)
         except Exception:
+            log.warning("version_update: computing updates failed", exc_info=True)
             return []
-        for game_id in tracked_game_ids:
-            try:
-                best = db.get_best_versions_for_game(game_id)
-                nas  = db.get_nas_version(game_id)
-                if best.get("dotted") and nas.get("dotted") and \
-                        version_check.sort_key(best["dotted"]) > version_check.sort_key(nas["dotted"]):
-                    game_ids.add(game_id)
-                    continue
-                if best.get("plain") and nas.get("plain") and \
-                        version_check.sort_key(best["plain"]) > version_check.sort_key(nas["plain"]):
-                    game_ids.add(game_id)
-                    continue
-                if best.get("date") and nas.get("date") and \
-                        version_check.date_sort_key(best["date"]) > version_check.date_sort_key(nas["date"]):
-                    game_ids.add(game_id)
-                    continue
-            except Exception:
-                continue
-        return sorted(game_ids)
 
     def _start_auto_track(self, game_ids: list = None):
         """

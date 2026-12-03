@@ -145,6 +145,16 @@ class ScanCachePageMixin:
         layout.addWidget(meta_row)
         layout.addWidget(self.meta_status_lbl)
 
+        review_row = SettingsRow(
+            "Find Mismatched Games",
+            "Lists games whose title doesn't fit their folder name (e.g. matched to "
+            "the wrong game) so you can re-match them from the folder name."
+        )
+        review_btn = ActionButton("Review…")
+        review_btn.clicked.connect(self._open_match_review)
+        review_row.add_control(review_btn)
+        layout.addWidget(review_row)
+
         # ── Trailers (Automatic Trailer Detection & Media Gallery) ────────────
         # Spec: Notion → Features → Fully Planned → Automatic Trailer
         # Detection & Media Gallery. Mirrors the ProtonDB/Redistributables
@@ -384,6 +394,12 @@ class ScanCachePageMixin:
         self.meta_status_lbl.setText("Starting metadata fetch…")
         self.meta_status_lbl.setStyleSheet(f"color: {COLORS['text_muted']};")
         self.rescan_requested.emit("__metadata__")
+
+    def _open_match_review(self):
+        from ui.match_review_dialog import MatchReviewDialog
+        dlg = MatchReviewDialog(self)
+        dlg.refresh_requested.connect(self.bulk_metadata_refresh_requested)
+        dlg.exec()
 
     # ── Trailer backfill ──────────────────────────────────────────────────────
 

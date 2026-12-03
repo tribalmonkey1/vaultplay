@@ -24,15 +24,7 @@ from ui.style import COLORS
 
 log = logging.getLogger(__name__)
 
-from ui.settings_widgets import (
-    SettingsRow,
-    PathEdit,
-    SectionHeader,
-    FilePathEdit,
-    ActionButton,
-    InstallPathList,
-    _ReclassifyWorker,
-)  # noqa: F401  (re-exported for existing imports)
+from ui.settings_widgets import SettingsRow
 from ui.settings_p_nas import NasPathsPageMixin
 from ui.settings_p_categories import CategoriesPageMixin
 from ui.settings_p_emulation import EmulationPageMixin
@@ -95,6 +87,7 @@ class SettingsView(
     nas_path_changed  = pyqtSignal(str)   # new NAS path → clear DB + rescan
     rescan_requested  = pyqtSignal(str)   # same path → rescan only, no clear
     reload_requested  = pyqtSignal()      # just refresh library display, no scan
+    bulk_metadata_refresh_requested = pyqtSignal(list)   # game ids to re-match
 
     def __init__(self, parent=None):
         super().__init__(parent)

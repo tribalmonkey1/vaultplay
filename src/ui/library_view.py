@@ -47,10 +47,10 @@ from ui.lib_collections import LibraryCollectionsMixin
 from ui.lib_grid import LibraryGridMixin
 from ui.lib_selection import LibrarySelectionMixin
 from ui.lib_controller import LibraryControllerMixin
-from ui.game_tile import GameTile, ImageLoader, ImageSignals, TILE_WIDTHS, _GAME_DRAG_MIME, _build_cover_pixmap, _group_key  # noqa: F401  (re-exported)
-from ui.lib_filter import COMPLETION_FILTER_OPTIONS, FilterState, SORT_OPTIONS_STANDARD, _default_sort, _filter_recent  # noqa: F401  (re-exported)
-from ui.lib_notifications import NotificationBell, NotificationPanel, _NOTIF_TYPE_ICONS, _NotificationRow, _relative_time  # noqa: F401  (re-exported)
-from ui.lib_widgets import SpinButton, _CollectionTitleLabel, _HeaderRing  # noqa: F401  (re-exported)
+from ui.game_tile import GameTile, TILE_WIDTHS
+from ui.lib_filter import FilterState
+from ui.lib_notifications import NotificationBell, NotificationPanel
+from ui.lib_widgets import SpinButton, _CollectionTitleLabel, _HeaderRing
 
 log = logging.getLogger(__name__)
 
@@ -283,6 +283,27 @@ class LibraryView(LibrarySortFilterMixin, LibraryCollectionsMixin, LibraryGridMi
         self.collection_lock_btn.hide()
         header_layout.addWidget(self.collection_lock_btn)
 
+        # Missing from NAS view only: remove every listed game in one go.
+        self.remove_missing_btn = QPushButton("Remove All from Library")
+        self.remove_missing_btn.setFont(QFont("DM Sans", 10))
+        self.remove_missing_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.remove_missing_btn.setToolTip(
+            "Remove every game listed here from your library — they're no "
+            "longer on your NAS")
+        self.remove_missing_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {COLORS['surface2']};
+                border: 1px solid rgba(248,113,113,0.35);
+                border-radius: 6px;
+                color: {COLORS['danger']};
+                padding: 4px 10px;
+            }}
+            QPushButton:hover {{ background: rgba(248,113,113,0.12); }}
+        """)
+        self.remove_missing_btn.clicked.connect(self._on_remove_all_missing)
+        self.remove_missing_btn.hide()
+        header_layout.addWidget(self.remove_missing_btn)
+
         header_layout.addStretch()
 
         # Sort Library — sits left of the completion filter and search box.
@@ -438,8 +459,13 @@ class LibraryView(LibrarySortFilterMixin, LibraryCollectionsMixin, LibraryGridMi
 
     # ── Public API ────────────────────────────────────────────────────────────
 
-    def load_games(self, games: list, reset_scroll: bool = True):
+    def load_games(self, games: list, reset_scroll: bool = True,
+                   update_ids: frozenset = None):
+        """update_ids: games with an update available (the "Updates
+        Available" filter); None keeps the previous set."""
         self._all_games = games
+        if update_ids is not None:
+            self._update_ids = frozenset(update_ids)
         self._cat_label_cache = None
         self._rebuild(reset_scroll=reset_scroll)
 

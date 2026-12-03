@@ -14,25 +14,27 @@ Only one of these four workers should ever be in-flight at a time.
 MainWindow owns a single `_version_worker_running: bool` flag and checks it
 before starting any of the four. This module's workers set it to False when done.
 
-Delay between individual checks: 0.5 seconds (same spirit as metadata.py's 0.4s).
+Request spacing: request_pacing — every tracker page and SteamDB feed waits
+its turn per website, and batches rotate between websites.
 """
 
 
 from utils import utcnow as _utcnow
 from utils import safe_get as _safe_get
 import logging
-import time
 import datetime
 from typing import Optional
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
 import db
+import request_pacing
 import version_check as vc
 
 log = logging.getLogger(__name__)
 
-CHECK_DELAY_SECONDS = 0.5   # between individual HTTP checks in any batch
+# Spacing between requests lives in request_pacing (per website + overall).
+CHECK_DELAY_SECONDS = request_pacing.GLOBAL_GAP_SECONDS
 
 
 # ── Shared progress/result signal shapes ─────────────────────────────────────
@@ -44,6 +46,33 @@ CHECK_DELAY_SECONDS = 0.5   # between individual HTTP checks in any batch
 
 
 # ── VersionAutoTrackWorker ────────────────────────────────────────────────────
+
+
+def _numeral_pref_key(site_id) -> str:
+    return f"version_site_numerals.{site_id}"
+
+
+def check_formula_site(name: str, site) -> tuple:
+    """Check a formula site for one game, trying the name's roman/arabic
+    numeral variants (see version_check.slug_attempts) until a page exists.
+    Returns (result, path) for the attempt that decided it: the first "ok",
+    the first "error" (retried next run), or the last "no_match". A working
+    variant's numeral style is remembered for this site and tried first next
+    time; the path that worked is what the tracker stores."""
+    pref = db.get_setting(_numeral_pref_key(site["id"]), "")
+    attempts = vc.slug_attempts(name, pref)
+    result, path = None, None
+    for slug, style in attempts:            # each request is paced per website
+        path = f"/{slug}"
+        url = vc.build_url(site["base_url"], path, site["suffix"] or "")
+        result = vc.check_tracker({"id": None, "source_url": url}, is_formula_site=True)
+        if result["status"] == "ok":
+            if style and style != pref:
+                db.set_setting(_numeral_pref_key(site["id"]), style)
+            break
+        if result["status"] == "error":
+            break
+    return result, path
 
 class VersionAutoTrackWorker(QThread):
     """
@@ -90,21 +119,17 @@ class VersionAutoTrackWorker(QThread):
         log.info("VersionAutoTrackWorker: %d new games × %d formula sites = %d ops",
                  len(self._new_game_ids), len(formula_sites), total)
 
-        for i, (game, site) in enumerate(ops):
+        rot = request_pacing.Rotation(
+            ops, host=lambda op: request_pacing.host_of(op[1]["base_url"]))
+        for i, (game, site) in enumerate(rot):
             title = game["title"] or game["display_name"] or game["folder_name"]
             self.progress.emit(
                 i + 1, total,
                 f"Auto-track {i+1}/{total} — {title} @ {site['label']}"
             )
 
-            # Build URL from slug
-            slug = vc.slugify_game_name(
-                game["display_name"] or game["folder_name"])
-            path    = f"/{slug}"
-            url     = vc.build_url(site["base_url"], path, site["suffix"] or "")
-            fake_row = {"id": None, "source_url": url}
-
-            result  = vc.check_tracker(fake_row, is_formula_site=True)
+            result, path = check_formula_site(
+                game["display_name"] or game["folder_name"], site)
             checked += 1
             status   = result["status"]
 
@@ -117,6 +142,7 @@ class VersionAutoTrackWorker(QThread):
                     dotted_version = result["dotted_version"],
                     plain_version  = result["plain_version"],
                     date_version   = result["date_version"],
+                    version_codes  = result.get("version_codes"),
                 )
                 found += 1
                 log.info("Auto-track OK: %s @ %s → dotted=%s plain=%s date=%s",
@@ -132,9 +158,6 @@ class VersionAutoTrackWorker(QThread):
                 errors += 1
                 log.warning("Auto-track error: %s @ %s — %s",
                             title, site["label"], result.get("error_msg"))
-
-            if i < total - 1:
-                time.sleep(CHECK_DELAY_SECONDS)
 
         log.info("VersionAutoTrackWorker done: found=%d checked=%d errors=%d",
                  found, checked, errors)
@@ -154,63 +177,101 @@ class VersionCheckWorker(QThread):
     no_match results — an existing tracker that returns no_match on recheck just
     updates last_status/last_error while preserving stored version values.
 
-    Monotonic rule: dotted_version/plain_version only advance, never regress.
-    Enforced inside db.update_version_tracker_result().
+    A successful check stores what the page shows now (see
+    db.update_version_tracker_result()).
     """
     progress = pyqtSignal(int, int, str)    # current, total, message
     finished = pyqtSignal(int, int, int)    # found (updated), checked, errors
 
     def run(self):
+        import steamdb_patches as sdb
+        try:
+            feeds = sdb.plan_feeds()
+        except Exception:
+            log.exception("VersionCheckWorker: planning SteamDB feeds failed")
+            feeds = []
         trackers = db.get_all_trackers()
-        total    = len(trackers)
-
+        total = len(feeds) + len(trackers)
         if total == 0:
-            log.info("VersionCheckWorker: no trackers to check")
+            log.info("VersionCheckWorker: nothing to check")
             self.finished.emit(0, 0, 0)
             return
+        log.info("VersionCheckWorker: %d trackers, %d SteamDB feeds", len(trackers), len(feeds))
 
-        log.info("VersionCheckWorker: checking %d trackers", total)
+        # One rotation over every website, SteamDB included, so consecutive
+        # requests go to different sites (request_pacing). A game's trackers
+        # wait until its SteamDB feed has been read, so release codes and
+        # build/version links are in place when their results are saved.
+        steamdb_host = request_pacing.host_of(sdb.FEED_URL)
+        feed_pending: dict = {}                 # game_id -> pending feed count
+        for _, games in feeds:
+            for c in games:
+                feed_pending[c["game_id"]] = feed_pending.get(c["game_id"], 0) + 1
 
-        found   = 0
-        checked = 0
-        errors  = 0
+        def release(games):
+            for c in games:
+                feed_pending[c["game_id"]] -= 1
 
-        for i, tracker in enumerate(trackers):
+        jobs = [("feed", f) for f in feeds] + [("tracker", t) for t in trackers]
+        rot = request_pacing.Rotation(
+            jobs,
+            host=lambda j: steamdb_host if j[0] == "feed"
+                           else request_pacing.host_of(j[1]["source_url"]),
+            ready=lambda j: j[0] == "feed" or feed_pending.get(j[1]["game_id"], 0) <= 0)
+
+        found = checked = errors = 0
+        fetched = linked = 0
+        for i, (kind, item) in enumerate(rot):
+            if kind == "feed":
+                appid, games = item
+                self.progress.emit(i + 1, total,
+                                   f"Checking {i+1}/{total} — SteamDB builds: {games[0]['title']}")
+                try:
+                    n = sdb.process_feed(appid, games)
+                    if n is not None:
+                        fetched += 1
+                        linked += n
+                except sdb.RateLimited:
+                    # leave SteamDB alone for the rest of the run
+                    skipped = rot.drop_host(steamdb_host)
+                    total -= len(skipped)
+                    for _, (_, g) in skipped:
+                        release(g)
+                except Exception:
+                    log.exception("SteamDB feed for app %s failed", appid)
+                release(games)
+                continue
+
+            tracker = item
             title = _safe_get(tracker, "title") or _safe_get(tracker, "display_name") or ""
             site_label = _safe_get(tracker, "label") or ""
-            self.progress.emit(
-                i + 1, total,
-                f"Checking {i+1}/{total} — {title} @ {site_label}"
-            )
-
+            self.progress.emit(i + 1, total,
+                               f"Checking {i+1}/{total} — {title} @ {site_label}")
             result  = vc.check_tracker(tracker, is_formula_site=False)
             checked += 1
             status   = result["status"]
-
             db.update_version_tracker_result(
                 tracker_id     = tracker["id"],
                 status         = status,
                 dotted_version = result["dotted_version"],
                 plain_version  = result["plain_version"],
                 date_version   = result["date_version"],
+                version_codes  = result.get("version_codes"),
                 error_msg      = result.get("error_msg"),
             )
-
             if status == "ok":
                 found += 1
             elif status == "error":
                 errors += 1
 
-            if i < total - 1:
-                time.sleep(CHECK_DELAY_SECONDS)
-
-        # Stamp last_run_at
-        db.set_setting("version_check_last_run_at",
-                       _utcnow().isoformat())
-
+        if fetched:
+            log.info("VersionCheckWorker: SteamDB feeds %d, new links %d", fetched, linked)
+        db.set_setting("version_check_last_run_at", _utcnow().isoformat())
         log.info("VersionCheckWorker done: found=%d checked=%d errors=%d",
                  found, checked, errors)
-        self.finished.emit(found, checked, errors)
+        # SteamDB links can change which games have updates even when no
+        # tracker was checked, so count feeds as "checked" for the refresh.
+        self.finished.emit(found, checked or fetched, errors)
 
 
 # ── VersionBackfillWorker ─────────────────────────────────────────────────────
@@ -268,12 +329,8 @@ class VersionBackfillWorker(QThread):
                 f"Backfill {i+1}/{total} — {title}"
             )
 
-            slug    = vc.slugify_game_name(game["display_name"] or game["folder_name"])
-            path    = f"/{slug}"
-            url     = vc.build_url(site["base_url"], path, site["suffix"] or "")
-            fake_row = {"id": None, "source_url": url}
-
-            result  = vc.check_tracker(fake_row, is_formula_site=True)
+            result, path = check_formula_site(
+                game["display_name"] or game["folder_name"], site)
             checked += 1
             status   = result["status"]
 
@@ -285,6 +342,7 @@ class VersionBackfillWorker(QThread):
                     dotted_version = result["dotted_version"],
                     plain_version  = result["plain_version"],
                     date_version   = result["date_version"],
+                    version_codes  = result.get("version_codes"),
                 )
                 found += 1
                 log.info("Backfill OK: %s → dotted=%s plain=%s date=%s",
@@ -297,9 +355,6 @@ class VersionBackfillWorker(QThread):
                 errors += 1
                 log.warning("Backfill error: %s — %s",
                             title, result.get("error_msg"))
-
-            if i < total - 1:
-                time.sleep(CHECK_DELAY_SECONDS)
 
         log.info("VersionBackfillWorker done: found=%d checked=%d errors=%d",
                  found, checked, errors)

@@ -142,6 +142,16 @@ QToolTip {{
 """
 
 
+def tooltip_css() -> str:
+    """QToolTip block to append to a widget's own stylesheet. Qt styles a
+    tooltip with the hovered widget's stylesheet, so an unscoped
+    "background: transparent" there gives the tooltip no fill and the app-wide
+    QToolTip rule above never applies."""
+    return (f"QToolTip {{ background: {COLORS['surface2']}; color: {COLORS['text']};"
+            f" border: 1px solid {COLORS['border']}; padding: 4px 8px;"
+            f" border-radius: 4px; }}")
+
+
 def accent_button_style(danger=False) -> str:
     color = COLORS["danger"] if danger else COLORS["accent"]
     text  = "#000000" if not danger else "#ffffff"
