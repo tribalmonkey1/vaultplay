@@ -1701,6 +1701,50 @@ def _install_pending_addons(game_id: int, prefix_path: Path, wine_bin: str,
     return {"failed": failed, "installed_version": installed_version}
 
 
+class _InstallCtx:
+    """Everything the install flows share, resolved once by run_install()."""
+
+    def __init__(self, game_id: int, game, options: dict, progress_cb):
+        self.game_id      = game_id
+        self.game         = game
+        self.options      = options
+        self.progress_cb  = progress_cb
+        self.title        = game["title"] or game["display_name"] or game["folder_name"]
+        self.nas_path     = game["nas_path"]
+        self.file_type    = game["file_type"]
+        self.archive_name = game["archive_name"] or ""
+        self.install_tag  = options.get("install_tag") or game["install_tag"]
+        self.prefix_name  = (options.get("wine_prefix_name")
+                             or make_prefix_name(game["folder_name"]))
+        self.prefix_path  = _wine_prefix_root() / self.prefix_name
+        self.tmp_base     = Path(db.get_setting("tmp_path",
+                                                str(Path.home() / "Games" / ".tmp")))
+        self.tmp_path     = self.tmp_base / game["folder_name"]
+        install_paths     = db.get_install_paths()
+        game_path         = Path(options.get("game_path") or
+                                 (install_paths[0] if install_paths else
+                                  str(Path.home() / "Games")))
+        self.game_dest    = game_path / game["folder_name"]
+        self.portable_direct = (self.install_tag == "portable"
+                                and self.file_type in ("rar", "7zip", "zip"))
+        self.proton_value = ""
+        self.wine_bin     = "wine"
+        self.source_path  = None
+
+    def prog(self, stage, pct, msg):
+        if self.progress_cb:
+            self.progress_cb(stage, pct, msg)
+        log.info("[%s] %d%% — %s", stage, pct, msg)
+
+    def fail(self, error, cancelled=False, tmp_path=None):
+        return {
+            "success":   False,
+            "error":     error,
+            "tmp_path":  str(self.tmp_path if tmp_path is None else tmp_path),
+            "cancelled": cancelled,
+        }
+
+
 def run_install(game_id: int, options: dict, progress_cb: Callable = None) -> dict:
     """
     Full install pipeline.
@@ -1718,31 +1762,12 @@ def run_install(game_id: int, options: dict, progress_cb: Callable = None) -> di
     All result dicts include 'tmp_path' so the caller can offer cleanup on
     failure, and 'cancelled' flag when Wine exited without installing anything.
     """
-
-    def prog(stage, pct, msg):
-        if progress_cb:
-            progress_cb(stage, pct, msg)
-        log.info("[%s] %d%% — %s", stage, pct, msg)
-
-    def fail(error, cancelled=False):
-        return {
-            "success":   False,
-            "error":     error,
-            "tmp_path":  str(tmp_path) if 'tmp_path' in dir() else "",
-            "cancelled": cancelled,
-        }
-
     game = db.get_game(game_id)
     if not game:
         return {"success": False, "error": "Game not found",
                 "tmp_path": "", "cancelled": False}
 
-    title        = game["title"] or game["display_name"] or game["folder_name"]
-    nas_path     = game["nas_path"]
-    file_type    = game["file_type"]
-    archive_name = game["archive_name"] or ""
-    install_tag  = options.get("install_tag") or game["install_tag"]
-
+    install_tag = options.get("install_tag") or game["install_tag"]
     if install_tag == "emulator":
         import console_games
         _res = console_games.install_console_game(
@@ -1751,383 +1776,283 @@ def run_install(game_id: int, options: dict, progress_cb: Callable = None) -> di
         _res.setdefault("cancelled", False)
         return _res
 
-    # ── Paths ─────────────────────────────────────────────────────────────────
-    prefix_name = options.get("wine_prefix_name") or make_prefix_name(game["folder_name"])
-    prefix_path = _wine_prefix_root() / prefix_name
-    tmp_base    = Path(db.get_setting("tmp_path",
-                                      str(Path.home() / "Games" / ".tmp")))
-    tmp_path    = tmp_base / game["folder_name"]
-    game_path   = Path(options.get("game_path") or
-                       (db.get_install_paths()[0] if db.get_install_paths() else
-                        str(Path.home() / "Games")))
-    game_dest   = game_path / game["folder_name"]
+    ctx = _InstallCtx(game_id, game, options, progress_cb)
+    _resolve_install_wine(ctx)
 
-    # ── Resolve Wine/Proton binary ────────────────────────────────────────────
+    err = _extract_install_source(ctx)
+    if err:
+        return err
+
+    flow = {"iso": _install_iso_flow,
+            "installer": _install_installer_flow,
+            "portable": _install_portable_flow}.get(ctx.install_tag)
+    if flow is None:
+        return ctx.fail(f"Unknown install_tag: {ctx.install_tag}")
+    return flow(ctx)
+
+
+# ── run_install() steps ───────────────────────────────────────────────────────
+
+def _resolve_install_wine(ctx: _InstallCtx):
     import protondb as protondb_mod
-    proton_value = options.get("proton_version", "")
-    _version_path = protondb_mod.get_version_path(proton_value)
-    wine_bin = _resolve_wine_bin(_version_path) if _version_path else "wine"
-    log.info("Using Wine/Proton binary: %s (version key: %s)", wine_bin, proton_value)
+    ctx.proton_value = ctx.options.get("proton_version", "")
+    version_path = protondb_mod.get_version_path(ctx.proton_value)
+    ctx.wine_bin = _resolve_wine_bin(version_path) if version_path else "wine"
+    log.info("Using Wine/Proton binary: %s (version key: %s)",
+             ctx.wine_bin, ctx.proton_value)
 
-    # ── Extract ───────────────────────────────────────────────────────────────
-    # Portable archives extract straight into the final install folder (no
-    # .tmp round trip). Other flows extract to tmp (skipped if already
-    # populated from a previous attempt).
-    portable_direct = (install_tag == "portable"
-                       and file_type in ("rar", "7zip", "zip"))
-    source_path = None
-    if portable_direct:
-        prog("Extracting", 0, f"Extracting {archive_name} to {game_dest}…")
+
+def _extract_install_source(ctx: _InstallCtx) -> Optional[dict]:
+    """Sets ctx.source_path. Portable archives extract straight into the final
+    install folder (no .tmp round trip); other archives extract to tmp
+    (skipped if already populated from a previous attempt); loose folders
+    install from the NAS directly. Returns a failure dict, or None."""
+    if ctx.portable_direct:
+        ctx.prog("Extracting", 0, f"Extracting {ctx.archive_name} to {ctx.game_dest}…")
         try:
-            if game_dest.exists():
-                shutil.rmtree(game_dest)
+            if ctx.game_dest.exists():
+                shutil.rmtree(ctx.game_dest)
         except Exception as e:
-            return fail(f"Could not clear {game_dest}: {e}")
-        if not extract_archive(nas_path, archive_name, file_type, game_dest, prog):
-            return {"success": False,
-                    "error": f"Extraction failed for {archive_name}",
-                    "tmp_path": str(game_dest), "cancelled": False}
-        source_path = game_dest
-    elif file_type in ("rar", "7zip", "zip"):
-        if tmp_has_contents(tmp_path, archive_name):
-            prog("Extracting", 100,
-                 f"Using existing extracted files in {tmp_path.name} — skipping extraction.")
-            log.info("Skipping extraction — tmp already populated: %s", tmp_path)
+            return ctx.fail(f"Could not clear {ctx.game_dest}: {e}")
+        if not extract_archive(ctx.nas_path, ctx.archive_name, ctx.file_type,
+                               ctx.game_dest, ctx.prog):
+            return ctx.fail(f"Extraction failed for {ctx.archive_name}",
+                            tmp_path=ctx.game_dest)
+        ctx.source_path = ctx.game_dest
+    elif ctx.file_type in ("rar", "7zip", "zip"):
+        if tmp_has_contents(ctx.tmp_path, ctx.archive_name):
+            ctx.prog("Extracting", 100,
+                     f"Using existing extracted files in {ctx.tmp_path.name} — skipping extraction.")
+            log.info("Skipping extraction — tmp already populated: %s", ctx.tmp_path)
         else:
-            prog("Extracting", 0, f"Extracting {archive_name}…")
-            ok = extract_archive(nas_path, archive_name, file_type, tmp_path, prog)
-            if not ok:
-                return fail(f"Extraction failed for {archive_name}")
-        source_path = tmp_path
+            ctx.prog("Extracting", 0, f"Extracting {ctx.archive_name}…")
+            if not extract_archive(ctx.nas_path, ctx.archive_name, ctx.file_type,
+                                   ctx.tmp_path, ctx.prog):
+                return ctx.fail(f"Extraction failed for {ctx.archive_name}")
+        ctx.source_path = ctx.tmp_path
     else:
-        source_path = Path(nas_path)
+        ctx.source_path = Path(ctx.nas_path)
+    return None
 
-    # ── ISO flow ──────────────────────────────────────────────────────────────
-    if install_tag == "iso":
-        prog("Finding ISO", 10, "Locating .iso file…")
-        iso_file = _find_iso(source_path)
-        if not iso_file:
-            return fail("No .iso file found after extraction")
 
-        # Forcibly detach any stale loop device from a previous failed attempt
-        force_unmount_iso(iso_file)
+def _map_drives_if_auto(ctx: _InstallCtx, report_pct: Optional[int] = None):
+    """Map external mounts as Wine drives unless the user chose to keep Wine's
+    defaults (wine_drive_mapping = winetricks_default)."""
+    if db.get_setting("wine_drive_mapping", "auto") != "auto":
+        return
+    mapped = map_all_drives(_resolve_actual_prefix(ctx.prefix_path, ctx.wine_bin))
+    if report_pct is None:
+        return
+    if mapped:
+        letters = ", ".join(f"{l.upper()}: → {p.name}" for l, p in mapped.items())
+        ctx.prog("Mapping drives", report_pct, f"Mapped: {letters}")
+    else:
+        log.info("No external mount points found to map")
 
-        prog("Mounting ISO", 20, f"Mounting {iso_file.name}…")
-        mount_point, mount_method, loop_dev = mount_iso(iso_file)
-        if not mount_point:
-            return fail("Could not mount ISO. Make sure udisksctl is available.")
 
-        prog("Finding setup", 30, "Looking for installer in ISO…")
-        installer_exe = find_installer_exe(mount_point)
-        if not installer_exe:
-            unmount_iso(mount_point, mount_method, loop_dev)
-            return fail("No installer .exe found in ISO")
+def _install_redists_if_any(ctx: _InstallCtx) -> list:
+    if not ctx.options.get("redists"):
+        return []
+    return install_redists(ctx.prefix_path, ctx.options["redists"], ctx.prog,
+                           force=ctx.options.get("force_redists", False),
+                           wine_bin=ctx.wine_bin)
 
-        prog("Creating Wine prefix", 40, f"Prefix: {prefix_name}")
-        _prepare_prefix_baseline(prefix_path, wine_bin, prefix_name, prog)
 
-        # Map drives based on user preference
-        if db.get_setting("wine_drive_mapping", "auto") == "auto":
-            actual_prefix = _resolve_actual_prefix(prefix_path, wine_bin)
-            mapped = map_all_drives(actual_prefix)
-            if mapped:
-                letters = ", ".join(
-                    f"{l.upper()}: → {p.name}" for l, p in mapped.items()
-                )
-                prog("Mapping drives", 42, f"Mapped: {letters}")
-            else:
-                log.info("No external mount points found to map")
-        # else: winetricks_default — leave dosdevices as Wine created it
+def _run_setup_exe(ctx: _InstallCtx, installer_exe: Path, pct: int):
+    """Run a setup .exe under Wine, snapshotting every install path first so
+    the new game folder can be found afterwards. Returns
+    (before_snapshots, error_message_or_None)."""
+    ctx.prog("Installing", pct, f"Running {installer_exe.name} via Wine…")
+    env = _build_wine_env(ctx.wine_bin, ctx.prefix_path)
+    all_install_paths = [Path(p) for p in db.get_install_paths()]
+    before = {p: _snapshot_dir(p) for p in all_install_paths}
+    log.info("Pre-install snapshot: watching %d install paths", len(all_install_paths))
+    cmd = ([ctx.wine_bin, "run", str(installer_exe)]
+           if Path(ctx.wine_bin).name == "proton"
+           else [ctx.wine_bin, str(installer_exe)])
+    try:
+        subprocess.run(cmd, env=env, timeout=1800)
+    except subprocess.TimeoutExpired:
+        return before, "Installer timed out"
+    except FileNotFoundError:
+        return before, "wine not found"
+    return before, None
 
-        failed_redists = []
-        if options.get("redists"):
-            failed_redists = install_redists(prefix_path, options["redists"], prog,
-                            force=options.get("force_redists", False),
-                            wine_bin=wine_bin)
 
-        prog("Installing", 60, f"Running {installer_exe.name} via Wine…")
-        env = _build_wine_env(wine_bin, prefix_path)
+def _resolve_install_icon(ctx: _InstallCtx, exe_path, fresh_game) -> str:
+    """Icon priority: extracted from the exe (right aspect ratio, authentic),
+    else the cached cover art."""
+    icon_path = ""
+    try:
+        if exe_path and Path(str(exe_path)).exists():
+            icon_cache = Path.home() / ".config" / "vaultplay" / "icons"
+            safe = re.sub(r"[/\x00]", "_", ctx.title).strip()
+            extracted = extract_exe_icon(Path(str(exe_path)), icon_cache / safe)
+            if extracted:
+                icon_path = extracted
+        if not icon_path:
+            icon_url = fresh_game["cover_url"] or ""
+            if icon_url:
+                cached = db.get_cached_art(icon_url)
+                if cached:
+                    icon_path = cached
+    except Exception:
+        log.debug("icon art cache lookup failed", exc_info=True)
+    return icon_path
 
-        # Snapshot ALL configured install paths before Wine runs
-        all_install_paths = [Path(p) for p in db.get_install_paths()]
-        before_snapshots = {p: _snapshot_dir(p) for p in all_install_paths}
-        log.info("Pre-install snapshot: watching %d install paths", len(all_install_paths))
 
-        try:
-            cmd = ([wine_bin, "run", str(installer_exe)]
-                   if Path(wine_bin).name == "proton"
-                   else [wine_bin, str(installer_exe)])
-            subprocess.run(cmd, env=env, timeout=1800)
-        except subprocess.TimeoutExpired:
-            unmount_iso(mount_point, mount_method, loop_dev)
-            return fail("Installer timed out")
-        except FileNotFoundError:
-            unmount_iso(mount_point, mount_method, loop_dev)
-            return fail("wine not found")
+def _finish_install(ctx: _InstallCtx, exe_path, failed_redists: list,
+                    record: dict, result: dict) -> dict:
+    """Shared tail of every flow: tmp cleanup, the installs row, redist
+    result, pending add-ons, installed version, and the success dict."""
+    if ctx.options.get("cleanup_tmp", True):
+        _cleanup(ctx.tmp_path, True, ctx.prog)
+    db.record_install(game_id=ctx.game_id, wine_prefix=str(ctx.prefix_path),
+                      proton_version=ctx.proton_value, **record)
+    _store_redist_result(ctx.game_id, ctx.options.get("redists"), failed_redists)
 
-        _wait_for_prefix_idle(prefix_path, wine_bin, prog)
-        prog("Unmounting ISO", 90, "Cleaning up ISO mount…")
-        unmount_iso(mount_point, mount_method, loop_dev)
+    # Update & DLC Install Support — apply pending updates/DLC/crackfix
+    addon_result = _install_pending_addons(
+        ctx.game_id, ctx.prefix_path, ctx.wine_bin,
+        ctx.options.get("selected_addon_ids"), ctx.tmp_base, ctx.prog)
+    _record_installed_version(ctx.game_id, addon_result, ctx.archive_name, exe_path,
+                              ctx.game["folder_name"])
 
-        exe_path, actual_install_path, exe_candidates = _detect_installed_exe(
-            prefix_path, wine_bin, prefix_name, before_snapshots, prog,
-            wait=False)
+    ctx.prog("Done", 100, f"'{ctx.title}' installed!")
+    out = {"success": True, "error": None,
+           "tmp_path": str(ctx.tmp_path), "cancelled": False,
+           "failed_redists": failed_redists,
+           "failed_addons": addon_result["failed"]}
+    out.update(result)
+    return out
 
-        # Re-fetch game row here — metadata may have arrived since install started
-        fresh_game = db.get_game(game_id) or game
-        icon_path  = ""
-        try:
-            # Icon priority: exe extraction first (correct aspect ratio + authentic),
-            # fall back to SGDB cover art if extraction fails or exe not found yet
-            if exe_path and Path(str(exe_path)).exists():
-                icon_cache = Path.home() / ".config" / "vaultplay" / "icons"
-                safe = re.sub(r"[/\x00]", "_", title).strip()
-                extracted = extract_exe_icon(Path(str(exe_path)), icon_cache / safe)
-                if extracted:
-                    icon_path = extracted
-            if not icon_path:
-                icon_url = fresh_game["cover_url"] or ""
-                if icon_url:
-                    cached = db.get_cached_art(icon_url)
-                    if cached:
-                        icon_path = cached
-        except Exception:
-            log.debug("icon art cache lookup failed", exc_info=True)
 
-        launch_cmd = launch_cwd = launch_icon = ""
-        if exe_path:
-            game_dir   = str(actual_install_path) if actual_install_path else ""
-            launch_cmd, launch_cwd, _ = _extract_launch_info(
-                title, prefix_path, str(exe_path), wine_bin, game_dir,
-                game_id=game_id, engine=_game_engine(fresh_game))
-            launch_icon = icon_path   # use our resolved icon, not _extract_launch_info's
+def _finish_setup_exe_install(ctx: _InstallCtx, before_snapshots, failed_redists,
+                              wait: bool) -> dict:
+    """After a setup .exe ran (ISO or installer flow): find what it installed,
+    make the launcher, record it."""
+    exe_path, actual_install_path, exe_candidates = _detect_installed_exe(
+        ctx.prefix_path, ctx.wine_bin, ctx.prefix_name, before_snapshots, ctx.prog,
+        wait=wait)
 
-        desktop_path = create_direct_desktop(title, launch_cmd, launch_cwd, launch_icon)
+    # Re-fetch game row here — metadata may have arrived since install started
+    fresh_game = db.get_game(ctx.game_id) or ctx.game
+    icon_path = _resolve_install_icon(ctx, exe_path, fresh_game)
 
-        if options.get("cleanup_tmp", True):
-            _cleanup(tmp_path, True, prog)
-
-        db.record_install(
-            game_id=game_id,
-            install_path=actual_install_path or str(prefix_path),
-            wine_prefix=str(prefix_path),
-            exe_path=str(exe_path) if exe_path else "",
-            desktop_path=desktop_path,
-            launch_cmd=launch_cmd,
-            launch_cwd=launch_cwd,
-            launch_icon=launch_icon,
-            proton_version=proton_value,
-        )
-        _store_redist_result(game_id, options.get("redists"), failed_redists)
-
-        # ── Update & DLC Install Support — apply pending updates/DLC/crackfix ──
-        addon_result = _install_pending_addons(
-            game_id, prefix_path, wine_bin,
-            options.get("selected_addon_ids"), tmp_base, prog)
-        _record_installed_version(game_id, addon_result, archive_name, exe_path,
-                                  game["folder_name"])
-
-        prog("Done", 100, f"'{title}' installed!")
-        return {"success": True, "error": None,
-                "exe_path": str(exe_path) if exe_path else "",
-                "desktop_path": desktop_path,
-                "tmp_path": str(tmp_path),
-                "cancelled": False,
-                "failed_redists": failed_redists,
-                "exe_candidates": [str(c) for c in exe_candidates],
-                "failed_addons": addon_result["failed"]}
-
-    # ── Installer flow ────────────────────────────────────────────────────────
-    elif install_tag == "installer":
-        prog("Finding installer", 10, "Locating setup .exe…")
-        installer_exe = find_installer_exe(source_path)
-        if not installer_exe:
-            return fail("No installer .exe found")
-
-        prog("Creating Wine prefix", 20, f"Prefix: {prefix_name}")
-        _prepare_prefix_baseline(prefix_path, wine_bin, prefix_name, prog)
-
-        if db.get_setting("wine_drive_mapping", "auto") == "auto":
-            map_all_drives(_resolve_actual_prefix(prefix_path, wine_bin))
-
-        failed_redists = []
-        if options.get("redists"):
-            failed_redists = install_redists(prefix_path, options["redists"], prog, force=options.get("force_redists", False), wine_bin=wine_bin)
-
-        prog("Installing", 50, f"Running {installer_exe.name} via Wine…")
-        env = _build_wine_env(wine_bin, prefix_path)
-        all_install_paths = [Path(p) for p in db.get_install_paths()]
-        before_snapshots = {p: _snapshot_dir(p) for p in all_install_paths}
-        log.info("Pre-install snapshot: watching %d install paths", len(all_install_paths))
-        try:
-            cmd = ([wine_bin, "run", str(installer_exe)]
-                   if Path(wine_bin).name == "proton"
-                   else [wine_bin, str(installer_exe)])
-            subprocess.run(cmd, env=env, timeout=1800)
-        except subprocess.TimeoutExpired:
-            return fail("Installer timed out")
-        except FileNotFoundError:
-            return fail("wine not found")
-
-        exe_path, actual_install_path, exe_candidates = _detect_installed_exe(
-            prefix_path, wine_bin, prefix_name, before_snapshots, prog,
-            wait=True)
-
-        fresh_game = db.get_game(game_id) or game
-        icon_path  = ""
-        try:
-            if exe_path and Path(str(exe_path)).exists():
-                icon_cache = Path.home() / ".config" / "vaultplay" / "icons"
-                safe = re.sub(r"[/\x00]", "_", title).strip()
-                extracted = extract_exe_icon(Path(str(exe_path)), icon_cache / safe)
-                if extracted:
-                    icon_path = extracted
-            if not icon_path:
-                icon_url = fresh_game["cover_url"] or ""
-                if icon_url:
-                    cached = db.get_cached_art(icon_url)
-                    if cached:
-                        icon_path = cached
-        except Exception:
-            log.debug("icon art cache lookup failed", exc_info=True)
-
-        launch_cmd = launch_cwd = launch_icon = ""
-        if exe_path:
-            game_dir   = str(actual_install_path) if actual_install_path else ""
-            launch_cmd, launch_cwd, _ = _extract_launch_info(
-                title, prefix_path, str(exe_path), wine_bin, game_dir,
-                game_id=game_id, engine=_game_engine(fresh_game))
-            launch_icon = icon_path
-
-        desktop_path = create_direct_desktop(title, launch_cmd, launch_cwd, launch_icon)
-
-        if options.get("cleanup_tmp", True):
-            _cleanup(tmp_path, True, prog)
-        db.record_install(
-            game_id=game_id,
-            install_path=actual_install_path or str(prefix_path),
-            wine_prefix=str(prefix_path),
-            exe_path=str(exe_path) if exe_path else "",
-            desktop_path=desktop_path,
-            launch_cmd=launch_cmd,
-            launch_cwd=launch_cwd,
-            launch_icon=launch_icon,
-            proton_version=proton_value,
-        )
-        _store_redist_result(game_id, options.get("redists"), failed_redists)
-
-        # ── Update & DLC Install Support — apply pending updates/DLC/crackfix ──
-        addon_result = _install_pending_addons(
-            game_id, prefix_path, wine_bin,
-            options.get("selected_addon_ids"), tmp_base, prog)
-        _record_installed_version(game_id, addon_result, archive_name, exe_path,
-                                  game["folder_name"])
-
-        prog("Done", 100, f"'{title}' installed!")
-        return {"success": True, "error": None,
-                "exe_path": str(exe_path) if exe_path else "",
-                "desktop_path": desktop_path,
-                "tmp_path": str(tmp_path),
-                "cancelled": False,
-                "failed_redists": failed_redists,
-                "exe_candidates": [str(c) for c in exe_candidates],
-                "failed_addons": addon_result["failed"]}
-
-    # ── Portable flow ─────────────────────────────────────────────────────────
-    elif install_tag == "portable":
-        prog("Creating Wine prefix", 10, f"Prefix: {prefix_name}")
-        create_wine_prefix(prefix_path, prog, wine_bin=wine_bin)
-
-        if db.get_setting("wine_drive_mapping", "auto") == "auto":
-            map_all_drives(_resolve_actual_prefix(prefix_path, wine_bin))
-
-        failed_redists = []
-        if options.get("redists"):
-            failed_redists = install_redists(prefix_path, options["redists"], prog, force=options.get("force_redists", False), wine_bin=wine_bin)
-
-        if not portable_direct:
-            prog("Copying files", 40, f"Copying to {game_dest}…")
-            try:
-                if game_dest.exists():
-                    shutil.rmtree(game_dest)
-                shutil.copytree(str(source_path), str(game_dest))
-            except Exception as e:
-                return fail(f"Copy failed: {e}")
-
-        prog("Finding game exe", 70, "Locating launch executable…")
-        exe_path = find_game_exe(game_dest)
-        if not exe_path:
-            return fail("No game executable found in game files")
-
-        launcher_type = "direct"
-        script_path   = ""
-        desktop_path  = ""
-
-        fresh_game = db.get_game(game_id) or game
-        icon_path  = ""
-        try:
-            if exe_path and Path(str(exe_path)).exists():
-                icon_cache = Path.home() / ".config" / "vaultplay" / "icons"
-                safe = re.sub(r"[/\x00]", "_", title).strip()
-                extracted = extract_exe_icon(Path(str(exe_path)), icon_cache / safe)
-                if extracted:
-                    icon_path = extracted
-            if not icon_path:
-                icon_url = fresh_game["cover_url"] or ""
-                if icon_url:
-                    cached = db.get_cached_art(icon_url)
-                    if cached:
-                        icon_path = cached
-        except Exception:
-            log.debug("icon art cache lookup failed", exc_info=True)
-
-        prog("Creating launcher", 85, "Generating .desktop launcher…")
+    launch_cmd = launch_cwd = launch_icon = ""
+    if exe_path:
+        game_dir = str(actual_install_path) if actual_install_path else ""
         launch_cmd, launch_cwd, _ = _extract_launch_info(
-            title, prefix_path, str(exe_path), wine_bin, str(game_dest),
-            game_id=game_id, engine=_game_engine(fresh_game))
-        launch_icon  = icon_path
-        desktop_path = create_direct_desktop(title, launch_cmd, launch_cwd, launch_icon)
+            ctx.title, ctx.prefix_path, str(exe_path), ctx.wine_bin, game_dir,
+            game_id=ctx.game_id, engine=_game_engine(fresh_game))
+        launch_icon = icon_path   # our resolved icon, not _extract_launch_info's
 
-        if options.get("cleanup_tmp", True):
-            _cleanup(tmp_path, True, prog)
+    desktop_path = create_direct_desktop(ctx.title, launch_cmd, launch_cwd, launch_icon)
+    return _finish_install(
+        ctx, exe_path, failed_redists,
+        record=dict(install_path=actual_install_path or str(ctx.prefix_path),
+                    exe_path=str(exe_path) if exe_path else "",
+                    desktop_path=desktop_path, launch_cmd=launch_cmd,
+                    launch_cwd=launch_cwd, launch_icon=launch_icon),
+        result={"exe_path": str(exe_path) if exe_path else "",
+                "desktop_path": desktop_path,
+                "exe_candidates": [str(c) for c in exe_candidates]})
 
-        db.record_install(
-            game_id=game_id,
-            install_path=str(game_dest),
-            wine_prefix=str(prefix_path),
-            exe_path=str(exe_path),
-            game_path=str(game_dest),
-            launcher_type=launcher_type,
-            desktop_path=desktop_path,
-            script_path=script_path,
-            launch_cmd=launch_cmd,
-            launch_cwd=launch_cwd,
-            launch_icon=launch_icon,
-            proton_version=proton_value,
-        )
-        _store_redist_result(game_id, options.get("redists"), failed_redists)
 
-        # ── Update & DLC Install Support — apply pending updates/DLC/crackfix ──
-        addon_result = _install_pending_addons(
-            game_id, prefix_path, wine_bin,
-            options.get("selected_addon_ids"), tmp_base, prog)
-        _record_installed_version(game_id, addon_result, archive_name, exe_path,
-                                  game["folder_name"])
+# ── The three install flows ───────────────────────────────────────────────────
 
-        prog("Done", 100, f"'{title}' installed!")
-        return {
-            "success":      True,
-            "error":        None,
-            "exe_path":     str(exe_path),
-            "desktop_path": desktop_path,
-            "script_path":  script_path,
-            "tmp_path":     str(tmp_path),
-            "cancelled":    False,
-            "failed_redists": failed_redists,
-            "failed_addons": addon_result["failed"],
-        }
+def _install_iso_flow(ctx: _InstallCtx) -> dict:
+    ctx.prog("Finding ISO", 10, "Locating .iso file…")
+    iso_file = _find_iso(ctx.source_path)
+    if not iso_file:
+        return ctx.fail("No .iso file found after extraction")
 
-    return fail(f"Unknown install_tag: {install_tag}")
+    # Forcibly detach any stale loop device from a previous failed attempt
+    force_unmount_iso(iso_file)
+
+    ctx.prog("Mounting ISO", 20, f"Mounting {iso_file.name}…")
+    mount_point, mount_method, loop_dev = mount_iso(iso_file)
+    if not mount_point:
+        return ctx.fail("Could not mount ISO. Make sure udisksctl is available.")
+
+    ctx.prog("Finding setup", 30, "Looking for installer in ISO…")
+    installer_exe = find_installer_exe(mount_point)
+    if not installer_exe:
+        unmount_iso(mount_point, mount_method, loop_dev)
+        return ctx.fail("No installer .exe found in ISO")
+
+    ctx.prog("Creating Wine prefix", 40, f"Prefix: {ctx.prefix_name}")
+    _prepare_prefix_baseline(ctx.prefix_path, ctx.wine_bin, ctx.prefix_name, ctx.prog)
+    _map_drives_if_auto(ctx, report_pct=42)
+    failed_redists = _install_redists_if_any(ctx)
+
+    before, err = _run_setup_exe(ctx, installer_exe, 60)
+    if err:
+        unmount_iso(mount_point, mount_method, loop_dev)
+        return ctx.fail(err)
+
+    _wait_for_prefix_idle(ctx.prefix_path, ctx.wine_bin, ctx.prog)
+    ctx.prog("Unmounting ISO", 90, "Cleaning up ISO mount…")
+    unmount_iso(mount_point, mount_method, loop_dev)
+    return _finish_setup_exe_install(ctx, before, failed_redists, wait=False)
+
+
+def _install_installer_flow(ctx: _InstallCtx) -> dict:
+    ctx.prog("Finding installer", 10, "Locating setup .exe…")
+    installer_exe = find_installer_exe(ctx.source_path)
+    if not installer_exe:
+        return ctx.fail("No installer .exe found")
+
+    ctx.prog("Creating Wine prefix", 20, f"Prefix: {ctx.prefix_name}")
+    _prepare_prefix_baseline(ctx.prefix_path, ctx.wine_bin, ctx.prefix_name, ctx.prog)
+    _map_drives_if_auto(ctx)
+    failed_redists = _install_redists_if_any(ctx)
+
+    before, err = _run_setup_exe(ctx, installer_exe, 50)
+    if err:
+        return ctx.fail(err)
+    return _finish_setup_exe_install(ctx, before, failed_redists, wait=True)
+
+
+def _install_portable_flow(ctx: _InstallCtx) -> dict:
+    ctx.prog("Creating Wine prefix", 10, f"Prefix: {ctx.prefix_name}")
+    create_wine_prefix(ctx.prefix_path, ctx.prog, wine_bin=ctx.wine_bin)
+    _map_drives_if_auto(ctx)
+    failed_redists = _install_redists_if_any(ctx)
+
+    if not ctx.portable_direct:
+        ctx.prog("Copying files", 40, f"Copying to {ctx.game_dest}…")
+        try:
+            if ctx.game_dest.exists():
+                shutil.rmtree(ctx.game_dest)
+            shutil.copytree(str(ctx.source_path), str(ctx.game_dest))
+        except Exception as e:
+            return ctx.fail(f"Copy failed: {e}")
+
+    ctx.prog("Finding game exe", 70, "Locating launch executable…")
+    exe_path = find_game_exe(ctx.game_dest)
+    if not exe_path:
+        return ctx.fail("No game executable found in game files")
+
+    fresh_game = db.get_game(ctx.game_id) or ctx.game
+    icon_path = _resolve_install_icon(ctx, exe_path, fresh_game)
+
+    ctx.prog("Creating launcher", 85, "Generating .desktop launcher…")
+    launch_cmd, launch_cwd, _ = _extract_launch_info(
+        ctx.title, ctx.prefix_path, str(exe_path), ctx.wine_bin, str(ctx.game_dest),
+        game_id=ctx.game_id, engine=_game_engine(fresh_game))
+    launch_icon = icon_path
+    desktop_path = create_direct_desktop(ctx.title, launch_cmd, launch_cwd, launch_icon)
+
+    return _finish_install(
+        ctx, exe_path, failed_redists,
+        record=dict(install_path=str(ctx.game_dest), exe_path=str(exe_path),
+                    game_path=str(ctx.game_dest), launcher_type="direct",
+                    desktop_path=desktop_path, script_path="",
+                    launch_cmd=launch_cmd, launch_cwd=launch_cwd,
+                    launch_icon=launch_icon),
+        result={"exe_path": str(exe_path), "desktop_path": desktop_path,
+                "script_path": ""})
 
 
 # ── Cogwheel Menu actions ──────────────────────────────────────────────────

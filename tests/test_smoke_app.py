@@ -104,7 +104,7 @@ try:
         for name in ("_show_context_menu","_on_tile_context_menu","_open_tile_menu","show_context_menu"):
             f = getattr(lv, name, None)
             if f:
-                try: f(t.game_id, QPoint(0,0)) 
+                try: f(t.game_id, QPoint(0,0))
                 except TypeError:
                     try: f(t, QPoint(0,0))
                     except Exception: errors.append(traceback.format_exc())
