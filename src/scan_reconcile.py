@@ -128,11 +128,44 @@ def _title_key(folder_name: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", t).strip()
 
 
+def _renames_by_contents(gone: dict, fresh: dict, taken_old: set, taken_new: set) -> list:
+    """Vanished/new pairs in the same category whose CONTENTS are unchanged:
+      - the same main archive name and the same total size, or
+      - (no archive, e.g. a single ROM / .xci) the same size and a similar
+        name (≥ 0.5) — sizes alone repeat too often (cartridge ROMs).
+    A pair counts only when each side has exactly one such partner."""
+    import gamematch
+    olds = [g for gs in gone.values() for g in gs if id(g) not in taken_old]
+    news = [g for gs in fresh.values() for g in gs if g["id"] not in taken_new]
+
+    def same_contents(o, n):
+        if (o["category"] or "") != (n["category"] or ""):
+            return False
+        size = o["size_bytes"] or 0
+        if size <= 0 or size != (n["size_bytes"] or 0):
+            return False
+        oa, na = (o["archive_name"] or "").lower(), (n["archive_name"] or "").lower()
+        if oa and na:
+            return oa == na
+        return gamematch.title_match_score(
+            scanner.folder_display_name(o["folder_name"]),
+            scanner.folder_display_name(n["folder_name"])) >= 0.5
+
+    cands = {o["id"]: [n for n in news if same_contents(o, n)] for o in olds}
+    partners_of_new = defaultdict(int)
+    for ns in cands.values():
+        for n in ns:
+            partners_of_new[n["id"]] += 1
+    return [(o, cands[o["id"]][0]) for o in olds
+            if len(cands[o["id"]]) == 1 and partners_of_new[cands[o["id"]][0]["id"]] == 1]
+
+
 def _merge_renames(result: dict) -> tuple:
     """
     A renamed folder/file looks to the scan like one game vanishing and a new
     one appearing. When exactly one vanished game and exactly one new game in
-    the same category share a title, it's a rename: the original row (and all
+    the same category share a title — or, for a name that changed, have the
+    same contents (_renames_by_contents) — it's a rename: the original row (and all
     the user's data on it) takes over the new name/path and the duplicate is
     dropped. Ambiguous cases are left alone.
 
@@ -164,12 +197,17 @@ def _merge_renames(result: dict) -> tuple:
         else:
             here[key].append(g)
 
-    renamed = 0
+    pairs = []
     for key, olds in gone.items():
         news = fresh.get(key, [])
-        if len(olds) != 1 or len(news) != 1:
-            continue
-        old, new = olds[0], news[0]
+        if len(olds) == 1 and len(news) == 1:
+            pairs.append((olds[0], news[0]))
+    # A rename that changed the name itself (a typo fixed, a title written
+    # differently): recognised by its unchanged contents instead.
+    pairs += _renames_by_contents(gone, fresh, {id(o) for o, _n in pairs},
+                                  {n["id"] for _o, n in pairs})
+
+    def merge(old, new, why):
         nas = db.get_nas_version_info(new["id"])
         with db.get_connection() as conn:
             row = conn.execute("SELECT nas_version_source FROM metadata WHERE game_id=?",
@@ -183,9 +221,32 @@ def _merge_renames(result: dict) -> tuple:
         if new["id"] in (result.get("new_game_ids") or []):
             result["new_game_ids"].remove(new["id"])
             result["new"] = max(0, result.get("new", 0) - 1)
-        olds.clear()
-        log.info("[SCAN] rename: '%s' -> '%s' (kept game id %d)",
-                 old["folder_name"], new["folder_name"], old["id"])
+        for olds in gone.values():
+            if old in olds:
+                olds.remove(old)
+        for hs in here.values():
+            if new in hs:
+                hs.remove(new)
+        log.info("[SCAN] %s: '%s' -> '%s' (kept game id %d)",
+                 why, old["folder_name"], new["folder_name"], old["id"])
+
+    renamed = 0
+    for old, new in pairs:
+        merge(old, new, "rename")
+        renamed += 1
+
+    # Duplicates left by earlier renames that changed the name (before
+    # contents were compared): the old tile is flagged missing, the new one
+    # is present but no longer "new". Same contents → fold the new tile into
+    # the old one, but only when the new tile has no user data of its own
+    # (it's the old tile that holds the playtime, favorites, …).
+    gone_sizes = {(g["category"] or "", g["size_bytes"] or 0)
+                  for gs in gone.values() for g in gs if (g["size_bytes"] or 0) > 0}
+    spare = [h for hs in here.values() for h in hs
+             if ((h["category"] or ""), h["size_bytes"] or 0) in gone_sizes
+             and not db.game_has_user_data(h["id"])]
+    for old, new in _renames_by_contents(gone, {"": spare}, set(), set()):
+        merge(old, new, "rename (earlier duplicate)")
         renamed += 1
 
     ghosts = 0
