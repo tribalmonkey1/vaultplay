@@ -5,7 +5,7 @@ from PyQt6.QtCore import (
     Qt
 )
 import db
-from ui.style import COLORS, menu_style, preselect_first_action
+from ui.style import menu_style, preselect_first_action
 from ui.lib_filter import COMPLETION_FILTER_OPTIONS
 
 
@@ -150,7 +150,7 @@ class LibrarySelectionMixin:
     # ── Bulk actions ──────────────────────────────────────────────────────
 
     def _show_bulk_menu(self, global_pos, controller: bool = False):
-        from PyQt6.QtWidgets import QMenu, QInputDialog
+        from PyQt6.QtWidgets import QMenu
 
         game_ids = set(self._selected_game_ids)
         if not game_ids:
@@ -158,46 +158,75 @@ class LibrarySelectionMixin:
         games = [g for g in self._all_games if g["id"] in game_ids]
         n = len(game_ids)
 
+        menu = QMenu(self)
+        header_action = menu.addAction(f"{n} game{'s' if n != 1 else ''} selected")
+        header_action.setEnabled(False)
+        menu.addSeparator()
+
+        # action -> what clicking it does
+        handlers = {}
+        self._bulk_menu_flags(menu, games, game_ids, handlers)
+        self._bulk_menu_collections(menu, game_ids, handlers)
+        menu.addSeparator()
+        self._bulk_menu_status(menu, game_ids, handlers)
+        menu.addSeparator()
+        handlers[menu.addAction("🔄  Refresh Metadata")] = lambda: (
+            self.bulk_metadata_refresh_requested.emit(list(game_ids)),
+            self._clear_selection())
+
+        menu.setStyleSheet(menu_style())
+        if controller:
+            preselect_first_action(menu)
+        chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
+        handler = handlers.get(chosen)
+        if handler is not None:
+            handler()
+
+    # ── bulk menu sections ────────────────────────────────────────────────────
+
+    def _bulk_menu_flags(self, menu, games, game_ids, handlers):
+        """Favorite / Hide — each offered only when some selected game can
+        change that way."""
+        def then_finish(fn):
+            def run():
+                fn()
+                self._finish_bulk_action()
+            return run
+
         any_not_fav    = any(not _safe_get(g, "is_favorite", 0) for g in games)
         any_fav        = any(_safe_get(g, "is_favorite", 0) for g in games)
         any_not_hidden = any(not _safe_get(g, "is_hidden", 0) for g in games)
         any_hidden     = any(_safe_get(g, "is_hidden", 0) for g in games)
 
-        menu = QMenu(self)
-        menu.setStyleSheet(f"""
-            QMenu {{
-                background: {COLORS['surface2']};
-                border: 1px solid {COLORS['border']};
-                border-radius: 8px;
-                padding: 4px 0;
-                color: {COLORS['text']};
-            }}
-            QMenu::item {{ padding: 7px 20px 7px 14px; font-size: 12px; }}
-            QMenu::item:selected {{ background: {COLORS['surface3']}; border-radius: 4px; }}
-            QMenu::item:disabled {{ color: {COLORS['text_muted']}; }}
-            QMenu::separator {{ height: 1px; background: {COLORS['border']}; margin: 3px 8px; }}
-        """)
-
-        header_action = menu.addAction(f"{n} game{'s' if n != 1 else ''} selected")
-        header_action.setEnabled(False)
-        menu.addSeparator()
-
-        fav_add_action    = menu.addAction("☆  Add to Favorites")    if any_not_fav    else None
-        fav_remove_action = menu.addAction("★  Remove from Favorites") if any_fav       else None
-        if fav_add_action or fav_remove_action:
+        if any_not_fav:
+            handlers[menu.addAction("☆  Add to Favorites")] = \
+                lambda: self._bulk_add_favorites(game_ids)
+        if any_fav:
+            handlers[menu.addAction("★  Remove from Favorites")] = \
+                then_finish(lambda: self._bulk_set_favorite(game_ids, False))
+        if any_not_fav or any_fav:
             menu.addSeparator()
 
-        hide_action   = menu.addAction("⊘  Hide")   if any_not_hidden else None
-        unhide_action = menu.addAction("👁  Unhide") if any_hidden     else None
-        if hide_action or unhide_action:
+        if any_not_hidden:
+            handlers[menu.addAction("⊘  Hide")] = \
+                then_finish(lambda: self._bulk_set_hidden(game_ids, True))
+        if any_hidden:
+            handlers[menu.addAction("👁  Unhide")] = \
+                then_finish(lambda: self._bulk_set_hidden(game_ids, False))
+        if any_not_hidden or any_hidden:
             menu.addSeparator()
 
+    def _bulk_menu_collections(self, menu, game_ids, handlers):
+        """Add to Collection (tri-state labels), New Collection…, and Remove
+        from the collection being viewed."""
+        n = len(game_ids)
         add_coll_menu = menu.addMenu("➕  Add to Collection")
         collections = db.get_collections_for_tile_menu()
         # One membership lookup per selected game (not per game × per
-        # collection) — see the module's tri-state note below.
+        # collection).
         membership_by_game = {gid: db.get_collection_ids_for_game(gid) for gid in game_ids}
-        coll_actions = {}
         for c in collections:
             count = sum(1 for gid in game_ids if c["id"] in membership_by_game[gid])
             if count == 0:
@@ -211,74 +240,53 @@ class LibrarySelectionMixin:
                 # the same convention a tri-state checkbox usually follows.
                 label = f"◐  {c['name']}  ({count}/{n})"
             act = add_coll_menu.addAction(label)
-            coll_actions[act] = c["id"]
+            handlers[act] = (lambda cid=c["id"], all_in=(count == n):
+                             self._bulk_toggle_collection(game_ids, cid, all_in))
         add_coll_menu.addSeparator()
-        new_coll_action = add_coll_menu.addAction("+ New Collection…")
+        handlers[add_coll_menu.addAction("+ New Collection…")] = \
+            lambda: self._bulk_new_collection(game_ids)
 
-        remove_from_active_action = None
         if self._filter_state.collection is not None:
-            remove_from_active_action = menu.addAction(
-                f"➖  Remove from {self.page_title.text()}")
+            act = menu.addAction(f"➖  Remove from {self.page_title.text()}")
+            handlers[act] = lambda: self._bulk_remove_from_collection(
+                game_ids, self._filter_state.collection)
 
-        menu.addSeparator()
+    def _bulk_menu_status(self, menu, game_ids, handlers):
         status_menu = menu.addMenu("✓  Set Completion Status")
-        status_actions = {}
         for label, value in COMPLETION_FILTER_OPTIONS[1:]:   # skip "All Statuses"
-            act = status_menu.addAction(label)
-            status_actions[act] = value
+            handlers[status_menu.addAction(label)] = \
+                lambda v=value: self._bulk_set_status(game_ids, v)
 
-        menu.addSeparator()
-        refresh_meta_action = menu.addAction("🔄  Refresh Metadata")
+    # ── bulk actions ──────────────────────────────────────────────────────────
 
-        menu.setStyleSheet(menu_style())
-        if controller:
-            preselect_first_action(menu)
-        chosen = menu.exec(global_pos)
-        if chosen is None:
-            return
-
-        if chosen == fav_add_action:
-            self._bulk_add_favorites(game_ids)
-        elif chosen == fav_remove_action:
-            self._bulk_set_favorite(game_ids, False)
-            self._finish_bulk_action()
-        elif chosen == hide_action:
-            self._bulk_set_hidden(game_ids, True)
-            self._finish_bulk_action()
-        elif chosen == unhide_action:
-            self._bulk_set_hidden(game_ids, False)
-            self._finish_bulk_action()
-        elif chosen == new_coll_action:
-            name, ok = QInputDialog.getText(self, "New Collection", "Collection name:")
-            name = name.strip()
-            if ok and name:
-                cid = db.create_collection(name)
-                for gid in game_ids:
-                    db.add_game_to_collection(cid, gid)
-                self._finish_bulk_action(collections_touched=True)
-        elif chosen in coll_actions:
-            cid = coll_actions[chosen]
-            count = sum(1 for gid in game_ids if cid in membership_by_game[gid])
-            if count == n:
-                for gid in game_ids:
-                    db.remove_game_from_collection(cid, gid)
-            else:
-                for gid in game_ids:
-                    db.add_game_to_collection(cid, gid)
-            self._finish_bulk_action(collections_touched=True)
-        elif remove_from_active_action is not None and chosen == remove_from_active_action:
-            cid = self._filter_state.collection
-            for gid in game_ids:
+    def _bulk_toggle_collection(self, game_ids, cid, all_in: bool):
+        """All already in → take them all out; otherwise put them all in."""
+        for gid in game_ids:
+            if all_in:
                 db.remove_game_from_collection(cid, gid)
-            self._finish_bulk_action(collections_touched=True)
-        elif chosen in status_actions:
-            status = status_actions[chosen]
+            else:
+                db.add_game_to_collection(cid, gid)
+        self._finish_bulk_action(collections_touched=True)
+
+    def _bulk_new_collection(self, game_ids):
+        from PyQt6.QtWidgets import QInputDialog
+        name, ok = QInputDialog.getText(self, "New Collection", "Collection name:")
+        name = name.strip()
+        if ok and name:
+            cid = db.create_collection(name)
             for gid in game_ids:
-                db.set_completion_status(gid, status)
-            self._finish_bulk_action()
-        elif chosen == refresh_meta_action:
-            self.bulk_metadata_refresh_requested.emit(list(game_ids))
-            self._clear_selection()
+                db.add_game_to_collection(cid, gid)
+            self._finish_bulk_action(collections_touched=True)
+
+    def _bulk_remove_from_collection(self, game_ids, cid):
+        for gid in game_ids:
+            db.remove_game_from_collection(cid, gid)
+        self._finish_bulk_action(collections_touched=True)
+
+    def _bulk_set_status(self, game_ids, status):
+        for gid in game_ids:
+            db.set_completion_status(gid, status)
+        self._finish_bulk_action()
 
     def _bulk_add_favorites(self, game_ids: set):
         """

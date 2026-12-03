@@ -1,0 +1,1037 @@
+diff --git a/src/console_games.py b/src/console_games.py
+index 9380b13..aa11810 100644
+--- a/src/console_games.py
++++ b/src/console_games.py
+@@ -350,85 +350,146 @@ def _addon_warning(failed: list) -> str:
+             if failed else "")
+ 
+ 
++def _console_fail(msg: str) -> dict:
++    return {"success": False, "error": msg, "install_path": "",
++            "exe_path": "", "warning": ""}
++
++
+ def install_console_game(game_id: int, game_path: str = "",
+                          progress_cb: Optional[Callable] = None) -> dict:
+     """Put a console game on this computer and mark it installed.
+-    Returns {"success", "error", "install_path", "exe_path", "warning"}."""
++    Returns {"success", "error", "install_path", "exe_path", "warning"}.
++
++    Steps: work out where it goes → refuse unsafe folders → clear the
++    destination → extract / copy → DLC and updates → (3DS rename) → either
++    hand over to the emulator (Azahar .cia, Vita3K .vpk) or record the
++    launch file."""
+     def prog(stage, pct, msg):
+         if progress_cb:
+             progress_cb(stage, pct, msg)
+         log.info("[%s] %d%% - %s", stage, pct, msg)
+ 
+-    def fail(msg):
+-        return {"success": False, "error": msg, "install_path": "",
+-                "exe_path": "", "warning": ""}
+-
+     game = db.get_game(game_id)
+     if not game:
+-        return fail("Game not found")
++        return _console_fail("Game not found")
+     plat = db.get_game_platform(game_id)
+     if platforms.is_pc(plat):
+-        return fail("This game's category is set to PC, not a console.")
++        return _console_fail("This game's category is set to PC, not a console.")
+ 
+     title = game["title"] or game["display_name"] or game["folder_name"]
+-    root_dir = game_path or default_install_root(plat)
+-    nas = Path(game["nas_path"])
+-    arch_file = _is_archive_file(nas)    # one archive = one game
+-    single = nas.is_file() and not arch_file   # a lone .xci / .nsp / .nsz / .iso ...
++    t = _console_target(game, plat, game_path)
++
++    err = _check_console_dest(t)
++    if err:
++        return _console_fail(err)
++    if not t.nas.exists():
++        return _console_fail(f"The game isn't reachable on the NAS:\n{t.nas}\n"
++                             "Check that the NAS is mounted.")
++    err = (_clear_console_dest(t, prog)
++           or _put_console_files(t, game["file_type"], game["archive_name"] or "", prog))
++    if err:
++        return _console_fail(err)
++
++    # DLC / updates sitting beside the game on the NAS go with it.
++    dest = t.dest
++    addon_failed = _install_console_addons(game_id, dest, prog) if dest.is_dir() else []
++    if plat == "3ds":
++        dest = _rename_3ds(dest)
++
++    cfg = db.get_emulator_config(plat) or {}
++    res = _finish_via_emulator(game_id, plat, dest, cfg, title, addon_failed, prog)
++    if res is not None:
++        return res
++
++    launch = find_launch_file(dest, plat, cfg.get("rom_extensions"))
++    warning = _addon_warning(addon_failed)
++    if launch is None:
++        warning = ("Installed, but no game file was found to launch "
++                   "(check the ROM file types in Settings → Emulation)."
++                   + ("\n\n" + warning if warning else ""))
++    _record_console_install(game_id, dest, launch)
++    prog("Done", 100, f"'{title}' installed.")
++    return {"success": True, "error": None, "install_path": str(dest),
++            "exe_path": str(launch) if launch else "", "warning": warning}
++
++
++# ── install_console_game() steps ──────────────────────────────────────────────
++
++class _ConsoleTarget:
++    """Where a console install comes from and goes to."""
++    __slots__ = ("root_dir", "nas", "arch_file", "single", "dest", "marker",
++                 "staging", "work")
++
++
++def _console_target(game, plat: str, game_path: str) -> _ConsoleTarget:
++    t = _ConsoleTarget()
++    t.root_dir = game_path or default_install_root(plat)
++    t.nas = Path(game["nas_path"])
++    t.arch_file = _is_archive_file(t.nas)                 # one archive = one game
++    t.single = t.nas.is_file() and not t.arch_file        # a lone .xci / .nsp / .iso ...
+     # A single-file game is copied straight into the install folder (no
+     # per-game subfolder); anything else gets <install folder>/<game name>/.
+-    dest = (Path(os.path.expanduser(str(root_dir))) / nas.name) if single \
+-        else install_dest(game, root_dir)
+-    marker = _GAME_ROOT_MARKER.get(plat)
+-    staging = None
+-    if marker and not single:
+-        staging = dest.parent / (".vaultplay-staging-" + dest.name)
+-    work = staging if staging is not None else dest
+-    ftype = game["file_type"]
+-    archive = game["archive_name"] or ""
+-
++    t.dest = ((Path(os.path.expanduser(str(t.root_dir))) / t.nas.name) if t.single
++              else install_dest(game, t.root_dir))
++    t.marker = _GAME_ROOT_MARKER.get(plat)
++    t.staging = None
++    if t.marker and not t.single:
++        t.staging = t.dest.parent / (".vaultplay-staging-" + t.dest.name)
++    t.work = t.staging if t.staging is not None else t.dest
++    return t
++
++
++def _check_console_dest(t: _ConsoleTarget) -> Optional[str]:
++    """Refuse install folders that would wipe something important: home, /,
++    the NAS itself, or the game's own NAS folder."""
++    dest, nas = t.dest, t.nas
+     try:
+-        root_res = Path(os.path.expanduser(str(root_dir))).resolve()
+-        if not single and dest.resolve() in (root_res, Path.home().resolve(), Path("/")):
+-            return fail(f"Refusing to use {dest} as an install folder.")
++        root_res = Path(os.path.expanduser(str(t.root_dir))).resolve()
++        if not t.single and dest.resolve() in (root_res, Path.home().resolve(), Path("/")):
++            return f"Refusing to use {dest} as an install folder."
+         if root_res in (Path.home().resolve(), Path("/")):
+-            return fail(f"Refusing to use {root_res} as an install folder.")
++            return f"Refusing to use {root_res} as an install folder."
+         if nas.exists() and (dest.resolve() == nas.resolve()
+                              or nas.resolve() in dest.resolve().parents):
+-            return fail("The install folder can't be inside the NAS game folder, "
+-                        "or the same folder the game is already in.")
++            return ("The install folder can't be inside the NAS game folder, "
++                    "or the same folder the game is already in.")
+         nas_root = (db.get_setting("nas_path", "") or "").strip()
+         if nas_root:
+             nr = Path(nas_root).resolve()
+             if root_res == nr or nr in root_res.parents:
+-                return fail("The install folder can't be on the NAS "
+-                            f"({nas_root}). Pick a folder on this computer.")
++                return ("The install folder can't be on the NAS "
++                        f"({nas_root}). Pick a folder on this computer.")
+     except OSError as e:
+-        return fail(f"Bad install location: {e}")
++        return f"Bad install location: {e}"
++    return None
+ 
+-    if not nas.exists():
+-        return fail(f"The game isn't reachable on the NAS:\n{nas}\n"
+-                    "Check that the NAS is mounted.")
+ 
++def _clear_console_dest(t: _ConsoleTarget, prog) -> Optional[str]:
+     try:
+-        if dest.exists() and not single:
+-            prog("Preparing", 0, f"Replacing existing files in {dest}…")
+-            shutil.rmtree(dest)
+-        dest.parent.mkdir(parents=True, exist_ok=True)
+-        if staging is not None and staging.exists():
+-            shutil.rmtree(staging)
++        if t.dest.exists() and not t.single:
++            prog("Preparing", 0, f"Replacing existing files in {t.dest}…")
++            shutil.rmtree(t.dest)
++        t.dest.parent.mkdir(parents=True, exist_ok=True)
++        if t.staging is not None and t.staging.exists():
++            shutil.rmtree(t.staging)
+     except OSError as e:
+-        return fail(f"Could not prepare {dest}: {e}")
++        return f"Could not prepare {t.dest}: {e}"
++    return None
+ 
+-    if ftype in ("rar", "7zip", "zip") and archive and (nas.is_dir() or arch_file):
++
++def _put_console_files(t: _ConsoleTarget, ftype: str, archive: str, prog) -> Optional[str]:
++    """Extract the archive / copy the file or folder into place (via the
++    staging folder for consoles whose game root must be found first, PS3)."""
++    nas, dest, work, staging = t.nas, t.dest, t.work, t.staging
++    if ftype in ("rar", "7zip", "zip") and archive and (nas.is_dir() or t.arch_file):
+         import installer
+         prog("Extracting", 0, f"Extracting {archive}…")
+         if not installer.extract_archive(str(nas if nas.is_dir() else nas.parent),
+                                          archive, ftype, work, prog):
+             if staging is not None:
+                 shutil.rmtree(staging, ignore_errors=True)
+-            return fail(f"Extraction failed for {archive}.\n"
+-                        "7z / unrar may be missing, or the archive is damaged.")
++            return (f"Extraction failed for {archive}.\n"
++                    "7z / unrar may be missing, or the archive is damaged.")
+     elif nas.is_file():
+         # Not an archive: copy it straight over (Switch .xci / .nsp / .nsz, a
+         # single .iso, ...). Only this one file - never its neighbours.
+@@ -436,63 +497,26 @@ def install_console_game(game_id: int, game_path: str = "",
+         try:
+             _copy_single_file(nas, dest, prog)
+         except OSError as e:
+-            return fail(f"Copy failed: {e}")
++            return f"Copy failed: {e}"
+     else:
+         prog("Copying", 0, f"Copying {nas.name} to {dest}…")
+         try:
+             _copy_tree(nas, work, prog)
+         except OSError as e:
+             shutil.rmtree(work, ignore_errors=True)
+-            return fail(f"Copy failed: {e}")
++            return f"Copy failed: {e}"
+ 
+     if staging is not None:
+         prog("Finishing", 99, "Arranging the game folder…")
+         try:
+-            _settle_game_folder(staging, dest, marker)
++            _settle_game_folder(staging, dest, t.marker)
+         except OSError as e:
+             shutil.rmtree(staging, ignore_errors=True)
+-            return fail(f"Could not arrange the game folder: {e}")
++            return f"Could not arrange the game folder: {e}"
++    return None
+ 
+-    # DLC / updates sitting beside the game on the NAS go with it.
+-    addon_failed = _install_console_addons(game_id, dest, prog) if dest.is_dir() else []
+-
+-    if plat == "3ds":
+-        dest = _rename_3ds(dest)
+-    # Azahar .cia / Vita3K .vpk: the game is installed INTO the emulator, not launched from a file.
+-    try:
+-        import console_assist
+-        _assist = console_assist.prepare(plat, dest)
+-    except Exception as _e:
+-        log.warning("emulator-side install check failed: %s", _e)
+-        _assist = None
+-    cfg = db.get_emulator_config(plat) or {}
+-    if _assist:
+-        _main = console_assist.main_item(_assist)
+-        if _main is None:
+-            # Only extras need the emulator (a 3DS DLC .cia next to a .3ds/
+-            # .cci game): the game itself launches from its file, so record
+-            # it now and let the assist window walk through the DLC.
+-            _launch = find_launch_file(dest, plat, cfg.get("rom_extensions"))
+-            if _launch is not None and not console_assist.is_assist_file(plat, _launch):
+-                _assist["launch_file"] = str(_launch)
+-                db.record_install(game_id=game_id, install_path=str(dest), wine_prefix="",
+-                                  install_method=EMULATOR_TAG, exe_path=str(_launch),
+-                                  game_path=str(dest), launcher_type=EMULATOR_TAG)
+-                db.seed_installed_from_nas(game_id)
+-        elif _main.get("target"):
+-            res = console_assist.complete(game_id, _assist, dest)
+-            prog("Done", 100, f"'{title}' is already installed in the emulator.")
+-            return res
+-        prog("Done", 100, "Copied. Finish the install in the emulator.")
+-        return {"success": True, "error": None, "install_path": str(dest), "exe_path": "",
+-                "warning": _addon_warning(addon_failed), "assist": _assist}
+-    launch = find_launch_file(dest, plat, cfg.get("rom_extensions"))
+-    warning = _addon_warning(addon_failed)
+-    if launch is None:
+-        warning = ("Installed, but no game file was found to launch "
+-                   "(check the ROM file types in Settings → Emulation)."
+-                   + ("\n\n" + warning if warning else ""))
+ 
++def _record_console_install(game_id: int, dest: Path, launch):
+     db.record_install(
+         game_id=game_id,
+         install_path=str(dest),
+@@ -503,9 +527,37 @@ def install_console_game(game_id: int, game_path: str = "",
+         launcher_type=EMULATOR_TAG,
+     )
+     db.seed_installed_from_nas(game_id)   # installed version = the NAS copy's
+-    prog("Done", 100, f"'{title}' installed.")
+-    return {"success": True, "error": None, "install_path": str(dest),
+-            "exe_path": str(launch) if launch else "", "warning": warning}
++
++
++def _finish_via_emulator(game_id: int, plat: str, dest: Path, cfg: dict, title: str,
++                         addon_failed: list, prog) -> Optional[dict]:
++    """Azahar .cia / Vita3K .vpk: the game is installed INTO the emulator, not
++    launched from a file. Returns the result for that case, or None when the
++    normal launch-file install applies."""
++    try:
++        import console_assist
++        assist = console_assist.prepare(plat, dest)
++    except Exception as e:
++        log.warning("emulator-side install check failed: %s", e)
++        assist = None
++    if not assist:
++        return None
++    main = console_assist.main_item(assist)
++    if main is None:
++        # Only extras need the emulator (a 3DS DLC .cia next to a .3ds/.cci
++        # game): the game itself launches from its file, so record it now and
++        # let the assist window walk through the DLC.
++        launch = find_launch_file(dest, plat, cfg.get("rom_extensions"))
++        if launch is not None and not console_assist.is_assist_file(plat, launch):
++            assist["launch_file"] = str(launch)
++            _record_console_install(game_id, dest, launch)
++    elif main.get("target"):
++        res = console_assist.complete(game_id, assist, dest)
++        prog("Done", 100, f"'{title}' is already installed in the emulator.")
++        return res
++    prog("Done", 100, "Copied. Finish the install in the emulator.")
++    return {"success": True, "error": None, "install_path": str(dest), "exe_path": "",
++            "warning": _addon_warning(addon_failed), "assist": assist}
+ 
+ 
+ def picks_folder(platform: str) -> bool:
+diff --git a/src/ui/lib_selection.py b/src/ui/lib_selection.py
+index 54921c1..b963c43 100644
+--- a/src/ui/lib_selection.py
++++ b/src/ui/lib_selection.py
+@@ -5,7 +5,7 @@ from PyQt6.QtCore import (
+     Qt
+ )
+ import db
+-from ui.style import COLORS, menu_style, preselect_first_action
++from ui.style import menu_style, preselect_first_action
+ from ui.lib_filter import COMPLETION_FILTER_OPTIONS
+ 
+ 
+@@ -150,7 +150,7 @@ class LibrarySelectionMixin:
+     # ── Bulk actions ──────────────────────────────────────────────────────
+ 
+     def _show_bulk_menu(self, global_pos, controller: bool = False):
+-        from PyQt6.QtWidgets import QMenu, QInputDialog
++        from PyQt6.QtWidgets import QMenu
+ 
+         game_ids = set(self._selected_game_ids)
+         if not game_ids:
+@@ -158,46 +158,75 @@ class LibrarySelectionMixin:
+         games = [g for g in self._all_games if g["id"] in game_ids]
+         n = len(game_ids)
+ 
+-        any_not_fav    = any(not _safe_get(g, "is_favorite", 0) for g in games)
+-        any_fav        = any(_safe_get(g, "is_favorite", 0) for g in games)
+-        any_not_hidden = any(not _safe_get(g, "is_hidden", 0) for g in games)
+-        any_hidden     = any(_safe_get(g, "is_hidden", 0) for g in games)
+-
+         menu = QMenu(self)
+-        menu.setStyleSheet(f"""
+-            QMenu {{
+-                background: {COLORS['surface2']};
+-                border: 1px solid {COLORS['border']};
+-                border-radius: 8px;
+-                padding: 4px 0;
+-                color: {COLORS['text']};
+-            }}
+-            QMenu::item {{ padding: 7px 20px 7px 14px; font-size: 12px; }}
+-            QMenu::item:selected {{ background: {COLORS['surface3']}; border-radius: 4px; }}
+-            QMenu::item:disabled {{ color: {COLORS['text_muted']}; }}
+-            QMenu::separator {{ height: 1px; background: {COLORS['border']}; margin: 3px 8px; }}
+-        """)
+-
+         header_action = menu.addAction(f"{n} game{'s' if n != 1 else ''} selected")
+         header_action.setEnabled(False)
+         menu.addSeparator()
+ 
+-        fav_add_action    = menu.addAction("☆  Add to Favorites")    if any_not_fav    else None
+-        fav_remove_action = menu.addAction("★  Remove from Favorites") if any_fav       else None
+-        if fav_add_action or fav_remove_action:
++        # action -> what clicking it does
++        handlers = {}
++        self._bulk_menu_flags(menu, games, game_ids, handlers)
++        self._bulk_menu_collections(menu, game_ids, handlers)
++        menu.addSeparator()
++        self._bulk_menu_status(menu, game_ids, handlers)
++        menu.addSeparator()
++        handlers[menu.addAction("🔄  Refresh Metadata")] = lambda: (
++            self.bulk_metadata_refresh_requested.emit(list(game_ids)),
++            self._clear_selection())
++
++        menu.setStyleSheet(menu_style())
++        if controller:
++            preselect_first_action(menu)
++        chosen = menu.exec(global_pos)
++        if chosen is None:
++            return
++        handler = handlers.get(chosen)
++        if handler is not None:
++            handler()
++
++    # ── bulk menu sections ────────────────────────────────────────────────────
++
++    def _bulk_menu_flags(self, menu, games, game_ids, handlers):
++        """Favorite / Hide — each offered only when some selected game can
++        change that way."""
++        def then_finish(fn):
++            def run():
++                fn()
++                self._finish_bulk_action()
++            return run
++
++        any_not_fav    = any(not _safe_get(g, "is_favorite", 0) for g in games)
++        any_fav        = any(_safe_get(g, "is_favorite", 0) for g in games)
++        any_not_hidden = any(not _safe_get(g, "is_hidden", 0) for g in games)
++        any_hidden     = any(_safe_get(g, "is_hidden", 0) for g in games)
++
++        if any_not_fav:
++            handlers[menu.addAction("☆  Add to Favorites")] = \
++                lambda: self._bulk_add_favorites(game_ids)
++        if any_fav:
++            handlers[menu.addAction("★  Remove from Favorites")] = \
++                then_finish(lambda: self._bulk_set_favorite(game_ids, False))
++        if any_not_fav or any_fav:
+             menu.addSeparator()
+ 
+-        hide_action   = menu.addAction("⊘  Hide")   if any_not_hidden else None
+-        unhide_action = menu.addAction("👁  Unhide") if any_hidden     else None
+-        if hide_action or unhide_action:
++        if any_not_hidden:
++            handlers[menu.addAction("⊘  Hide")] = \
++                then_finish(lambda: self._bulk_set_hidden(game_ids, True))
++        if any_hidden:
++            handlers[menu.addAction("👁  Unhide")] = \
++                then_finish(lambda: self._bulk_set_hidden(game_ids, False))
++        if any_not_hidden or any_hidden:
+             menu.addSeparator()
+ 
++    def _bulk_menu_collections(self, menu, game_ids, handlers):
++        """Add to Collection (tri-state labels), New Collection…, and Remove
++        from the collection being viewed."""
++        n = len(game_ids)
+         add_coll_menu = menu.addMenu("➕  Add to Collection")
+         collections = db.get_collections_for_tile_menu()
+         # One membership lookup per selected game (not per game × per
+-        # collection) — see the module's tri-state note below.
++        # collection).
+         membership_by_game = {gid: db.get_collection_ids_for_game(gid) for gid in game_ids}
+-        coll_actions = {}
+         for c in collections:
+             count = sum(1 for gid in game_ids if c["id"] in membership_by_game[gid])
+             if count == 0:
+@@ -211,74 +240,53 @@ class LibrarySelectionMixin:
+                 # the same convention a tri-state checkbox usually follows.
+                 label = f"◐  {c['name']}  ({count}/{n})"
+             act = add_coll_menu.addAction(label)
+-            coll_actions[act] = c["id"]
++            handlers[act] = (lambda cid=c["id"], all_in=(count == n):
++                             self._bulk_toggle_collection(game_ids, cid, all_in))
+         add_coll_menu.addSeparator()
+-        new_coll_action = add_coll_menu.addAction("+ New Collection…")
++        handlers[add_coll_menu.addAction("+ New Collection…")] = \
++            lambda: self._bulk_new_collection(game_ids)
+ 
+-        remove_from_active_action = None
+         if self._filter_state.collection is not None:
+-            remove_from_active_action = menu.addAction(
+-                f"➖  Remove from {self.page_title.text()}")
++            act = menu.addAction(f"➖  Remove from {self.page_title.text()}")
++            handlers[act] = lambda: self._bulk_remove_from_collection(
++                game_ids, self._filter_state.collection)
+ 
+-        menu.addSeparator()
++    def _bulk_menu_status(self, menu, game_ids, handlers):
+         status_menu = menu.addMenu("✓  Set Completion Status")
+-        status_actions = {}
+         for label, value in COMPLETION_FILTER_OPTIONS[1:]:   # skip "All Statuses"
+-            act = status_menu.addAction(label)
+-            status_actions[act] = value
++            handlers[status_menu.addAction(label)] = \
++                lambda v=value: self._bulk_set_status(game_ids, v)
+ 
+-        menu.addSeparator()
+-        refresh_meta_action = menu.addAction("🔄  Refresh Metadata")
+-
+-        menu.setStyleSheet(menu_style())
+-        if controller:
+-            preselect_first_action(menu)
+-        chosen = menu.exec(global_pos)
+-        if chosen is None:
+-            return
++    # ── bulk actions ──────────────────────────────────────────────────────────
+ 
+-        if chosen == fav_add_action:
+-            self._bulk_add_favorites(game_ids)
+-        elif chosen == fav_remove_action:
+-            self._bulk_set_favorite(game_ids, False)
+-            self._finish_bulk_action()
+-        elif chosen == hide_action:
+-            self._bulk_set_hidden(game_ids, True)
+-            self._finish_bulk_action()
+-        elif chosen == unhide_action:
+-            self._bulk_set_hidden(game_ids, False)
+-            self._finish_bulk_action()
+-        elif chosen == new_coll_action:
+-            name, ok = QInputDialog.getText(self, "New Collection", "Collection name:")
+-            name = name.strip()
+-            if ok and name:
+-                cid = db.create_collection(name)
+-                for gid in game_ids:
+-                    db.add_game_to_collection(cid, gid)
+-                self._finish_bulk_action(collections_touched=True)
+-        elif chosen in coll_actions:
+-            cid = coll_actions[chosen]
+-            count = sum(1 for gid in game_ids if cid in membership_by_game[gid])
+-            if count == n:
+-                for gid in game_ids:
+-                    db.remove_game_from_collection(cid, gid)
++    def _bulk_toggle_collection(self, game_ids, cid, all_in: bool):
++        """All already in → take them all out; otherwise put them all in."""
++        for gid in game_ids:
++            if all_in:
++                db.remove_game_from_collection(cid, gid)
+             else:
+-                for gid in game_ids:
+-                    db.add_game_to_collection(cid, gid)
+-            self._finish_bulk_action(collections_touched=True)
+-        elif remove_from_active_action is not None and chosen == remove_from_active_action:
+-            cid = self._filter_state.collection
++                db.add_game_to_collection(cid, gid)
++        self._finish_bulk_action(collections_touched=True)
++
++    def _bulk_new_collection(self, game_ids):
++        from PyQt6.QtWidgets import QInputDialog
++        name, ok = QInputDialog.getText(self, "New Collection", "Collection name:")
++        name = name.strip()
++        if ok and name:
++            cid = db.create_collection(name)
+             for gid in game_ids:
+-                db.remove_game_from_collection(cid, gid)
++                db.add_game_to_collection(cid, gid)
+             self._finish_bulk_action(collections_touched=True)
+-        elif chosen in status_actions:
+-            status = status_actions[chosen]
+-            for gid in game_ids:
+-                db.set_completion_status(gid, status)
+-            self._finish_bulk_action()
+-        elif chosen == refresh_meta_action:
+-            self.bulk_metadata_refresh_requested.emit(list(game_ids))
+-            self._clear_selection()
++
++    def _bulk_remove_from_collection(self, game_ids, cid):
++        for gid in game_ids:
++            db.remove_game_from_collection(cid, gid)
++        self._finish_bulk_action(collections_touched=True)
++
++    def _bulk_set_status(self, game_ids, status):
++        for gid in game_ids:
++            db.set_completion_status(gid, status)
++        self._finish_bulk_action()
+ 
+     def _bulk_add_favorites(self, game_ids: set):
+         """
+diff --git a/tests/data/bulk_menu_snapshot.json b/tests/data/bulk_menu_snapshot.json
+new file mode 100644
+index 0000000..d244b16
+--- /dev/null
++++ b/tests/data/bulk_menu_snapshot.json
+@@ -0,0 +1,110 @@
++[
++"3d71c04018376099e3dc5d8c3aecd024a868c190",
++"6c3e28a4c621a24aa726fa8b815efbcdd6a2ff92",
++"832776c6c14f590bb51a4af4bfaa679b133ac8e5",
++"c6aa517e6fd6830bd68b518e475f9797d20029a1",
++"3233f12856bf1cea708c39b27ba38949e7fdfc42",
++"e657ef84428b1b15e99dc52132f645e6626bf907",
++"1e6d5e44fbae88fe760f5a6429be39538d8fe0c2",
++"9ab25fe25a58ebc6a617b9b6bc526c136c7011af",
++"d930ae6da1a24027d5dc46b8355d2b40f3fc14e2",
++"dc52530519dc824fd9caf291b5f35c51e5e1bd45",
++"b87112d0ee4dc87d8f1223afd6656df5d21463f0",
++"3d78c76d3ba25c3c953dcae9244c01d39d429ca9",
++"3d71c04018376099e3dc5d8c3aecd024a868c190",
++"6c3e28a4c621a24aa726fa8b815efbcdd6a2ff92",
++"832776c6c14f590bb51a4af4bfaa679b133ac8e5",
++"c6aa517e6fd6830bd68b518e475f9797d20029a1",
++"3233f12856bf1cea708c39b27ba38949e7fdfc42",
++"e657ef84428b1b15e99dc52132f645e6626bf907",
++"b2dcbb1069aa59219d58ec784e76c40bf264f5b6",
++"17727de0d42b3657fd3fd13042abfdd12d1669e3",
++"0c2954d5be951470bd0d4549633bcf664bf289ca",
++"763758082fe6cef3884a215e622f86a8477a5520",
++"63836e3ae12228685fa977fa03d9650894f85dc2",
++"99961e75a1b1676c1de2e1012a276e5b8de6799d",
++"f5c25f984fb9b324bc47df829ae96812e1bf727d",
++"7e4a88ddf33eb22764160a99af70b7b218103b97",
++"1ad6aedb7a18943b52850ec59547ec5fdcc23f6e",
++"a8810df494422d103397eeb0b6223abb27665674",
++"7dc62653c8357b71648d9467c33c500e290b0a60",
++"ab2aa5525b0e4448c8378ba053168977bd31a1fe",
++"b2dcbb1069aa59219d58ec784e76c40bf264f5b6",
++"17727de0d42b3657fd3fd13042abfdd12d1669e3",
++"0c2954d5be951470bd0d4549633bcf664bf289ca",
++"763758082fe6cef3884a215e622f86a8477a5520",
++"63836e3ae12228685fa977fa03d9650894f85dc2",
++"99961e75a1b1676c1de2e1012a276e5b8de6799d",
++"b2dcbb1069aa59219d58ec784e76c40bf264f5b6",
++"17727de0d42b3657fd3fd13042abfdd12d1669e3",
++"0c2954d5be951470bd0d4549633bcf664bf289ca",
++"763758082fe6cef3884a215e622f86a8477a5520",
++"63836e3ae12228685fa977fa03d9650894f85dc2",
++"99961e75a1b1676c1de2e1012a276e5b8de6799d",
++"f5c25f984fb9b324bc47df829ae96812e1bf727d",
++"7e4a88ddf33eb22764160a99af70b7b218103b97",
++"1ad6aedb7a18943b52850ec59547ec5fdcc23f6e",
++"a8810df494422d103397eeb0b6223abb27665674",
++"7dc62653c8357b71648d9467c33c500e290b0a60",
++"ab2aa5525b0e4448c8378ba053168977bd31a1fe",
++"b2dcbb1069aa59219d58ec784e76c40bf264f5b6",
++"17727de0d42b3657fd3fd13042abfdd12d1669e3",
++"0c2954d5be951470bd0d4549633bcf664bf289ca",
++"763758082fe6cef3884a215e622f86a8477a5520",
++"63836e3ae12228685fa977fa03d9650894f85dc2",
++"99961e75a1b1676c1de2e1012a276e5b8de6799d",
++"7dfe1e3ba4f1338726063eace272c566da95ffd7",
++"de71e392c17334f21360bbc826c86a5eaecf7af8",
++"e51352deefc5e2e517910087d0c6d2920a46bd3f",
++"2ea8a8e0297d4981edc19a2130600bbef7a28fbe",
++"0abb3361709262c61439457adbb134422c8f9ca9",
++"b2676af56997bc05dc3386e522754f9c73a73343",
++"28a0227a136cf4f2123ec3b817d6c9cfa384bc04",
++"6c1cf0115b0c6e7b0f5c017e04909aab93ac5a83",
++"e74e4d618a8410e4fd8c0008effb79530c04eda5",
++"73f9ca15f0a1699891d18118d67d8ef7d370f9a8",
++"3305dba29a6e118bafe2f737de122d68598ac195",
++"388326d076678e02680b38574c9b1da4b5a7ca22",
++"ee5e83a71efadde883e3e63a0ed1a5909e08a564",
++"4f444aa75d9a842f193450467606eff60feb1053",
++"ab76c2044832249c928eccfe55ff2e54f3011aa2",
++"d5369497bd1098f7804d2a3b22125f82957b6e84",
++"2d8970c542a968d0687b90a7b87e132ea1c1b7d0",
++"1a9c288573ad8efd32d92a8d2e86a528f77bde73",
++"2457104f055ad18bd1de22f468d1729319aaee43",
++"7905d9ca56335d6277b8e5a123a7bdd0429ff4f7",
++"8c5a438311ccd062c0d63139352c61c3fc15cafa",
++"9318fcf48fb8b8843f50fb502a810e86117acce3",
++"7b53ae2e56758bd2329b6906f9bf04af8491cf48",
++"70f69f84791332e6f5b5a00b294457d69c4970f7",
++"80539bcfbb713ea50a41a019e46b91de6e1077eb",
++"13e714972684e8123e856516a1e8ea1c49eacd2d",
++"849be1382d2d08d7311a0e64319406b415f97b5d",
++"9d7f143ca6422364cd0af200a917fca95d550b19",
++"19901672a595d0e7971acf848d00b9c54002b24e",
++"89bf7c6acac00f86d3d7565833e65507ea1c0615",
++"82ce3fba6a9e0028f2704a2cc0cb84d5376ce2ca",
++"a3155d958c29f417a774f78d6a8e5fcfee50a530",
++"6d7743170028be566f5f74db0b36ba3c92176dff",
++"aef11b2aa2ec4801061795e56861c5df64e07b82",
++"7aa9ae560f24615f95af5bd240b1f9156fc4fb92",
++"e361b528eec0fdf22298ac443766889091b6fadb",
++"1eb3b21d1578c41e1b4b86d9926b9df9d6c84bfa",
++"c3a75b8877588ced48c56461027916466d855b00",
++"1b7ab390d6cd7636806ab05c3067b12cba8b7353",
++"ee157e9d53dbbc253d4e37027b187e0b8a720fdb",
++"cc47dedfa6589c96f67d8251e4194f1860d7c596",
++"fe95e0c79b2b24037d7ba5fe7c5b17b511b2cdc3",
++"14099a6e42087b84b4f3b9bdfc99c0d8690b1ec4",
++"14ca957425c15f6641e787eed95961f4b86e5bdf",
++"f8232fb7c250db2f829935858701de8c55a89c6a",
++"de8cedc399bbcd9eee96aca28e6c433380f03a99",
++"0d600234fe0e3b2aea0ceff1e440191846f47cfb",
++"c35e34dd8bdf90bcebef6bc4f895f26ccf7a4155",
++"6554a62ce09e76e48c1b36b1ad3460e035a1e866",
++"7791ec17d2379e76b0c83560b07dd3ccee3df824",
++"24e054472683b4e4721e5541b105b559b4b96c09",
++"07a18910a925795ef4d864bf7f99c296b7284d0b",
++"35f0ed537417066f69fe69f334716364e54a08e6",
++"c3e182ac18fb4d5d664a96fe25b8f866a3042e7b"
++]
+\ No newline at end of file
+diff --git a/tests/data/console_install_snapshot.json b/tests/data/console_install_snapshot.json
+new file mode 100644
+index 0000000..e378f97
+--- /dev/null
++++ b/tests/data/console_install_snapshot.json
+@@ -0,0 +1,163 @@
++[
++"077f9b867cd5ea3c1f4bc095f6f8f054584cb611",
++"0ea82a33a2c7c6edef0dac50945e2fd8cac92713",
++"ef5856385c1aa210d5645d47b2b07d7a52d9d201",
++"2cb317b875f14d9c4d515e60cae9a2ba5ac2645a",
++"a0d4f560dc31166b373100bdc13d861a22c5db01",
++"8fc25b772bdf6555fe14f95454ef9cb3ad273390",
++"b48c13f5049bed6e20577c005b870090cf457d9b",
++"5c1f06be2b828e4ecdb6b8dc2bb1518aac17a0bb",
++"d3bee73c33a0f662889cbb66f921a00855fec484",
++"8027be0d9a5c9bba7b9fd3449b73cbc356fd2a42",
++"78163d9974cdd0077863776dcc277ee1c9fffd2d",
++"080422450fac2063076b2169769530dc52f00be2",
++"f597d0c0bf6f9a37b71a5dd460092c1f3cfae5c3",
++"e3bf965a4bd86719f9de51e7413360b057247250",
++"88501725e6b012884acccd29297f31ed5412df72",
++"e78f14b6feabb7bde34d2eefa82fea7f1f37b93f",
++"469b60f30a17e241148b02305b5bc7985cd4fe3c",
++"1d2b58be517ed9f9483bc7f66141b09c2ec0485b",
++"44681fcc415744cc91ea6240b7c35648b5836e6b",
++"d6033db99390333898034673df6fa67e18986f28",
++"a3e028de324339ddd36b150c67c651121010236d",
++"05ca5f728ff6db415e9fa6d50d92cc703c8fc574",
++"8d64632f983de6188985bda55813e6e733aa064a",
++"860befae1165c91b3eaa1da26cd19ee725714f95",
++"b6a4c1285922d7da0e81b33f67fe2320485e4c72",
++"1958df04058544ce42bbf3de7532680b5092f392",
++"c49194f8382bedf89b0809eb90a1b0b3270565dd",
++"b4a26369ed4020db6798ec8ff8b8e6f85f07b091",
++"0639b91c98667e0568c8ad7726a1b01decb24b73",
++"ea770e6e31d80067264d5d9c9aaf7beacc202ab0",
++"8a69b05323985c7aa808f39d727e7679fcd7ade3",
++"c6827352ca4ba3c50b2288c198c6bf299902a991",
++"322c52e250c51c715ab608093de49284b33fc310",
++"c2c2ee4c83bc4732350e33470539f572e30a52b2",
++"9d6d191b4dcfd56de54290e76687e29b01829cf4",
++"271987015f2cea351aed5e1b60ebaf7c5e556261",
++"1c0947f103a22a709945a7acee3f2ab488488a09",
++"18167bbb6b4e704d5712744c83652f59109c0723",
++"0a9635d0660eb84eb0e3617d1b86b42c0d0e20b5",
++"1429c465ab5832a53ec5d792d63c8fc335c0260d",
++"59721035186ce193774f87e7eac932c7b809fa32",
++"f573c124f0aedc3d935cdc8a871278c532ff7a06",
++"9a10a23bcd2ecd6925173c6d4e944a10d4d2f9b6",
++"085dd2b639b9b286fa998413f2ac51c28d01dab6",
++"782884885f4a0674282f246871cc6469024d1d5b",
++"0ff02a7ea07e52a3bb24590456cf68ce8b35fee0",
++"0cdf140312e7749e2fc8bfee8e525aa6899fbc82",
++"c84a2bc0bc0014a5fcd5ff0cd9c30f9115bed73f",
++"ba5baa7be9d963518dcff8c65f9823dece98bf11",
++"72cba8244508d26216f8dbec15716e3283cfc22b",
++"c54342bb6e63d51855aca39998af94829c436bff",
++"ced2dbe0714977aab796f87cdc1c2689ab9491bf",
++"6e481c1f8127c8a49593d247c3515be5da61e8c1",
++"31fd1732e53adf894d2e1015e779679567e4daca",
++"e59e96fa041fddeacc88b99e0e3d59a6907937d5",
++"4bd22fe3023bbbffc6fff698dc34688955d6714c",
++"b13556ea0338529bc047cf38b9122ff852dd812f",
++"03df7b7e7f595f3cc015667707c8bb306e487a73",
++"851acb6856ed996775ec5197d40079b580165be1",
++"439379b98fa041e3e70dab52c88694b8d37aa5d5",
++"a471bbfc1de480d61ab4ebc67ed1d181de880502",
++"adbc369177bd58f945fa50fffc14a1ec4c364ea5",
++"e642bd4c1758ccc551f073663a006d84a5fff5bb",
++"baa8a15366257fab1cf36f91da2aaa39a1b72a37",
++"9a17a8afeba9e6a280ef1b5cdfc9dc1349b2f1dd",
++"0462c4c3a096319c998a7dd747083522f7aae210",
++"139ddfe6097ea56b85b266e6bd731acd9ce245eb",
++"42f5cd673f53be8b6d3b926a914f1ed799d22ed2",
++"ed421e51e435f3c24745eff84df2a9da6c9f5962",
++"1622f6aa1a728151c2cea4287fd7b9e9d5ffd983",
++"a94080ef861dbdade9a40427f51246c16f210bcc",
++"4b6c9592f5de131ee1809c8a01698843894c5ecb",
++"b0aad5059b7b57fe44d6e6543001765a38544d57",
++"9fd7800f6b028803c400384ee681c379492cf8f6",
++"2215948ee672180cf65f344068a1f27cfec72eb1",
++"cde2c9e9f3999bcfc86d316481c974476ea28fda",
++"e6c5788aada54d75f3d671478a62cd34606fba15",
++"3785993207ed7b3897f004c6f1ace6fe1dae0a99",
++"61cd70ff8cdfc1683bb30612b59ebe50f7a74692",
++"b4fe91315652b8879111039dc005d09792c30f9a",
++"55bee8539f3051abbf934d0e042ee512af4bdce3",
++"ff1d9cbd2016f3d940cfad69a0c2a90c17688693",
++"95e7e6eba8395a752e277e4294d2a53d6fb7751a",
++"9030f0835991ae19274d69a28ddfbea4a4678504",
++"34638694e38a339c6c0f9c0accf7af6e9acc6971",
++"1612af5b0d88d297175cd1a63887fcb56387fe56",
++"df378cec978bfd35db090def81cd1078f5e9e6cd",
++"6157227897cf5b5d3e5d921dc7451ca08fd79ceb",
++"0a7b07b9b60daaeb63c2deb3ab8dc58bb96e0b49",
++"52637e08af7010a7478c8412f6b3fb65b25fe268",
++"ffbef3087c7a8245d53971409fb814bf10a93960",
++"2e27f1f05535ddc577f872754938fa5cd00472d1",
++"1f7e385250a3db795e4795d46ea65d02f41301aa",
++"58baa3e1fbb3cb84ef24ce218a61bb598e04822d",
++"23ea186dfcd292b73a2db2aa2d3670b6f1bbbc61",
++"fae78ab5c92eca724ff8fba94d7e9f9775178737",
++"2025e8bd0c0137854bc4d35192d2a8d41cf7a225",
++"473737d3690529f6712343a6e87ac7856699c4c0",
++"f8eecf180c06ba7b05bbd42df5a2ad841d489972",
++"c056acde3edb83e3959c1da0828f1fe5d52ceb5f",
++"3f22307d8641c16a3cdc61addc36d0853c47b0f0",
++"e1f5f260db78859f658deced5733f5abd0974409",
++"d0b641a33621307b3f5d5c275ffef03213c23fda",
++"a82ee6dc07a8c93e708b2078f5625371f0fb2ee9",
++"f02bc0891d4533a9837895f7b13f3ec544220d5a",
++"824c740a177fbf9a2c358ea0968ad2ea541ccd33",
++"34b42960685d03388c8df153f9ec14371bb16112",
++"ed5571d9a64fe4bef02fe16ff733b3892bf6c057",
++"b5894aace227fd84c243425b6e953cda6af17f0b",
++"39664035c85d9290d9f970a4929b35e946e4f291",
++"e2a9361a3b8973ce2599af04eb8c3b19580c9f17",
++"69c1ffa19bdebe8b2a3027837a4e3f35917d5577",
++"63f2e271e21515a104ad1b27486d28d23ba81635",
++"3b0f619012c939bdb6e34c4e9ae7e5bed0c1382e",
++"150effe0e27c89adc71cf4311af41c621245d03a",
++"c31721155c6c263e6fb72a3373f17fa4c3aa1487",
++"6f90410a8108f778d0b05e3c132d6a2baff64d36",
++"0d2625dd2ff6062878611b8aeead98b002330c52",
++"979c9a8a7fa90844e6eb77d08182a93774e36566",
++"bda6a9004e3e9dc99d7281e4bec9c235a2db7a8f",
++"93f73c8fc21030896c7d8e823259f079d2689384",
++"8c11c68d52baffdbec1c83a0ba076a96c2cd5405",
++"6b15ba714bde187228cb6ab7f89ade24f6c08542",
++"23f4b583fa79d19c3f7d6a750a2391fcfd69c3d3",
++"88f64f819619888f75cfa566955646bb70cb05e2",
++"799cf87c31f19d766a5a106301d95f17e7fbe418",
++"c669a5666d33d921e09da658a3b7f4aea4a45b56",
++"31e6ff5f2486c1b75fabe6151ee50e9a5626d897",
++"bfac239b948f2823cd56ea77d1469ab38caf6cfb",
++"b817402b5c5e1aae0cd64574ac16f89721395091",
++"35e183714b24779a78539068051eaea982aed8d9",
++"0526c1441e8c0606ec546baf5964b124c9629f0b",
++"70b19c746d64f43de4db4b1a61d8e5f80b6813b6",
++"0526c1441e8c0606ec546baf5964b124c9629f0b",
++"e80adb2b9a278d3f8c823432fbaa113aa393e017",
++"507923dd2488d5ee9eae9c08a91ab59cc4165eff",
++"e5245cef97b48deb88f422a2c0635d3e29365f83",
++"9339951bf471621e6da0d63e652c22bc61a57059",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"ece05f532afe23aa0a400035733963202ef93846",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"6af46697defbd39dd75f7af677c720a4c20abb04",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad",
++"6af46697defbd39dd75f7af677c720a4c20abb04",
++"50eeca8985c3477c4685d3c5f9ffd691b19c67ad"
++]
+\ No newline at end of file
+diff --git a/tests/test_bulk_menu.py b/tests/test_bulk_menu.py
+new file mode 100644
+index 0000000..0e59548
+--- /dev/null
++++ b/tests/test_bulk_menu.py
+@@ -0,0 +1,90 @@
++"""Library bulk-selection menu: for each mix of selected games (favorites,
++hidden, collections, viewing a collection) the menu shows the same items,
++and every item does the same thing, as the snapshot in
++data/bulk_menu_snapshot.json. Regenerate only on purpose:
++    python3 tests/test_bulk_menu.py --update"""
++import os as _os
++_HERE = _os.path.dirname(_os.path.abspath(__file__))
++exec(open(_os.path.join(_HERE, "_app_harness.py")).read())
++import json, hashlib
++from PyQt6.QtWidgets import QMenu, QInputDialog
++lv = w.library_view
++ids = [g["id"] for g in db.get_games_for_library()][:4]
++LOG = []
++def rec(name, orig=None):
++    def f(*a, **k):
++        LOG.append((name, [str(x) for x in a], sorted((kk, str(v)) for kk, v in k.items())))
++    return f
++for fn in ("add_game_to_collection", "remove_game_from_collection", "set_completion_status"):
++    setattr(db, fn, rec(fn))
++db.create_collection = lambda name: (LOG.append(("create_collection", [name], [])), 777)[1]
++QInputDialog.getText = staticmethod(lambda *a, **k: ("  Road Trip  ", True))
++lv._finish_bulk_action = rec("finish")
++lv._bulk_add_favorites = rec("bulk_add_favorites")
++lv._bulk_set_favorite = rec("bulk_set_favorite")
++lv._bulk_set_hidden = rec("bulk_set_hidden")
++lv._clear_selection = rec("clear_selection")
++lv.bulk_metadata_refresh_requested.connect(lambda l: LOG.append(("refresh_emit", [str(sorted(l))], [])))
++
++def structure(menu, depth=0):
++    out = []
++    for a in menu.actions():
++        if a.isSeparator(): out.append("  " * depth + "---")
++        else:
++            out.append("  " * depth + a.text() + ("" if a.isEnabled() else " [disabled]"))
++            if a.menu(): out += structure(a.menu(), depth + 1)
++    return out
++def leaves(menu):
++    for a in menu.actions():
++        if a.isSeparator(): continue
++        if a.menu(): yield from leaves(a.menu())
++        else: yield a
++
++def run_case(case):
++    out = []
++    games = []
++    for i, gid in enumerate(ids[:case["n"]]):
++        games.append({"id": gid, "is_favorite": case["fav"][i], "is_hidden": case["hid"][i]})
++    lv._all_games = games
++    lv._selected_game_ids = set(g["id"] for g in games)
++    member = case["member"]
++    db.get_collections_for_tile_menu = lambda: [{"id": 1, "name": "RPGs"}, {"id": 2, "name": "Couch"}, {"id": 3, "name": "Empty"}]
++    db.get_collection_ids_for_game = lambda gid: member.get(ids.index(gid), set())
++    lv._filter_state.collection = case["viewing"]
++    lv.page_title.setText("RPGs" if case["viewing"] else "Library")
++    # 1. menu structure
++    seen = {}
++    def exec_capture(self, *a, **k):
++        seen["s"] = structure(self); seen["n"] = len(list(leaves(self))); return None
++    QMenu.exec = exec_capture
++    lv._show_bulk_menu(None)
++    out.append(seen.get("s"))
++    # 2. click every item, one at a time
++    for i in range(seen.get("n", 0)):
++        LOG.clear()
++        def exec_pick(self, *a, i=i, **k):
++            return list(leaves(self))[i]
++        QMenu.exec = exec_pick
++        lv._selected_game_ids = set(g["id"] for g in games)
++        lv._show_bulk_menu(None)
++        out.append(list(LOG))
++    return out
++
++cases = []
++for n in (1, 3):
++    for fav in ([0, 0, 0], [1, 1, 1], [1, 0, 0]):
++        for hid in ([0, 0, 0], [1, 1, 1], [0, 1, 0]):
++            for member in ({}, {0: {1}, 1: {1}, 2: {1}}, {0: {1, 2}}):
++                for viewing in (None, 1):
++                    cases.append(dict(n=n, fav=fav, hid=hid, member=member, viewing=viewing))
++got = [hashlib.sha1(json.dumps(run_case(c), default=str).replace(str(tmp), "<TMP>").encode()).hexdigest() for c in cases]
++snap = _os.path.join(_HERE, "data", "bulk_menu_snapshot.json")
++if "--update" in sys.argv:
++    json.dump(got, open(snap, "w"), indent=0); print("snapshot written:", len(got)); sys.exit(0)
++want = json.load(open(snap))
++bad = [i for i, (a, b) in enumerate(zip(got, want)) if a != b] + (["count"] if len(got) != len(want) else [])
++for i in bad[:5]:
++    print("FAIL case", i, cases[i] if isinstance(i, int) else "")
++print(f"{len(cases)} cases, {len(bad)} differ from snapshot", "ERRORS:", len(errors))
++print("ALL PASS" if not bad and not errors else "SOME FAILED")
++sys.exit(1 if bad or errors else 0)
+diff --git a/tests/test_console_install.py b/tests/test_console_install.py
+new file mode 100644
+index 0000000..73d7b95
+--- /dev/null
++++ b/tests/test_console_install.py
+@@ -0,0 +1,107 @@
++"""install_console_game: every platform shape (single file, folder, archive,
++PS3 game root, emulator-installed .cia/.vpk) and every refusal / failure
++gives the same result, files on disk, progress and recorded install as the
++snapshot in data/console_install_snapshot.json. Regenerate only on purpose:
++    python3 tests/test_console_install.py --update"""
++import os, sys, tempfile, json, hashlib, shutil
++from pathlib import Path
++t = tempfile.mkdtemp(); os.environ.update(VAULTPLAY_CONFIG_DIR=t, VAULTPLAY_DB_PATH=t + '/v.db', HOME=t)
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, os.path.normpath(os.path.join(HERE, '..', 'src')))
++import db; db.init_db()
++import console_games as cg, installer, console_assist
++
++CATS = {"switch": "switch", "ps1": "ps1", "3ds": "3ds", "ps3": "ps3", "vita": "vita", "PC": "pc"}
++for folder, plat in CATS.items():
++    db.upsert_category(folder, folder); db.set_category_platform(folder, plat)
++
++def build(root, shape):
++    nas = root / "nas"
++    if shape == "switch_file":
++        p = nas / "switch" / "Zelda [0100][v0].xci"; p.parent.mkdir(parents=True); p.write_bytes(b"x" * 10)
++        return "switch", p, "Zelda [0100][v0]", None, None
++    if shape == "ps1_folder":
++        p = nas / "ps1" / "Crash"; p.mkdir(parents=True); (p / "Crash.chd").write_bytes(b"c"); (p / "notes.txt").write_text("n")
++        return "ps1", p, "Crash", "folder", None
++    if shape == "3ds_archive":
++        p = nas / "3ds" / "Pokemon X (USA).7z"; p.parent.mkdir(parents=True); p.write_bytes(b"7z")
++        return "3ds", p, "Pokemon X (USA)", "7zip", p.name
++    if shape == "3ds_folder_archive":
++        p = nas / "3ds" / "Mario"; p.mkdir(parents=True); (p / "Mario (USA).7z").write_bytes(b"7z")
++        return "3ds", p, "Mario", "7zip", "Mario (USA).7z"
++    if shape == "ps3_nested":
++        p = nas / "ps3" / "Demons Souls"; (p / "BLUS30443" / "PS3_GAME" / "USRDIR").mkdir(parents=True)
++        (p / "BLUS30443" / "PS3_GAME" / "USRDIR" / "EBOOT.BIN").write_bytes(b"e"); (p / "BLUS30443" / "PS3_DISC.SFB").write_bytes(b"s")
++        return "ps3", p, "Demons Souls", "folder", None
++    if shape == "vita_vpk":
++        p = nas / "vita" / "Persona 4"; p.mkdir(parents=True); (p / "Persona 4.vpk").write_bytes(b"v")
++        return "vita", p, "Persona 4", "folder", None
++    if shape == "pc":
++        p = nas / "PC" / "HL2"; p.mkdir(parents=True); (p / "setup.exe").write_bytes(b"x")
++        return "PC", p, "HL2", "folder", None
++
++def run(sc, out):
++    root = Path(tempfile.mkdtemp(dir=t))
++    cat, nas, folder, ftype, arch = build(root, sc["shape"])
++    with db.get_connection() as c:
++        c.execute("DELETE FROM games")
++    gid = db.upsert_game(folder, str(nas), folder, ftype, arch, 10, "emulator", cat)
++    calls, progs = [], []
++    db.set_setting("nas_path", str(root / "nas") if sc["nasroot"] else "")
++    db.record_install = lambda **k: calls.append(("record_install", sorted(k.items())))
++    db.seed_installed_from_nas = lambda g: calls.append(("seed",))
++    def extract(src, a, ft, work, prog):
++        calls.append(("extract", src, a, ft, str(work)))
++        if sc["extractfail"]: return False
++        Path(work).mkdir(parents=True, exist_ok=True)
++        (Path(work) / (Path(a).stem + ".3ds")).write_bytes(b"rom")
++        (Path(work) / "extra.cia").write_bytes(b"dlc") if sc["cia"] else None
++        return True
++    installer.extract_archive = extract
++    cg._install_console_addons = lambda g, d, p: calls.append(("addons", str(d))) or sc["addonfail"]
++    mode = sc["assist"]
++    console_assist.prepare = (lambda plat, dest: None) if mode == "none" else \
++        ((lambda plat, dest: (_ for _ in ()).throw(RuntimeError("boom"))) if mode == "raise" else
++         (lambda plat, dest: {"items": [{"path": str(dest), "target": mode == "done"}]}))
++    console_assist.main_item = lambda a: None if mode == "extras" else a["items"][0]
++    console_assist.complete = lambda g, a, d: calls.append(("complete", str(d))) or {"success": True, "done": "emu"}
++    install_root = {"normal": str(root / "games"), "home": t, "nas": str(root / "nas" / "x"),
++                    "inside": str(nas) if nas.is_dir() else str(root / "games")}[sc["dest"]]
++    if sc["preexist"]:
++        (Path(install_root) / folder / "old.bin").parent.mkdir(parents=True, exist_ok=True)
++        (Path(install_root) / folder / "old.bin").write_bytes(b"o")
++    if sc["nasgone"]:
++        shutil.rmtree(root / "nas")
++    res = cg.install_console_game(gid, install_root, lambda s, p, m: progs.append((s, p, m)))
++    files = sorted(str(p.relative_to(root)) for p in root.rglob("*")) if root.exists() else []
++    blob = json.dumps([res, calls, progs, files], default=str, sort_keys=True)
++    blob = blob.replace(str(root), "<ROOT>").replace(t, "<HOME>")
++    out.append(blob)
++
++base = dict(shape="switch_file", dest="normal", nasroot=0, nasgone=0, preexist=0, extractfail=0,
++            addonfail=[], assist="none", cia=0)
++axes = dict(shape=["switch_file", "ps1_folder", "3ds_archive", "3ds_folder_archive", "ps3_nested", "vita_vpk", "pc"],
++            dest=["normal", "home", "nas", "inside"], nasroot=[0, 1], nasgone=[0, 1], preexist=[0, 1],
++            extractfail=[0, 1], addonfail=[[], ["DLC 1"]], assist=["none", "raise", "extras", "done", "pending"], cia=[0, 1])
++scen = []
++for shape in axes["shape"]:
++    for k, vals in axes.items():
++        if k == "shape": continue
++        for v in vals:
++            scen.append({**base, "shape": shape, k: v})
++    scen.append({**base, "shape": shape, "assist": "extras", "cia": 1, "addonfail": ["U"], "preexist": 1})
++    scen.append({**base, "shape": shape, "dest": "nas", "nasroot": 1})
++got = []
++for s in scen:
++    run(s, got)
++got = [hashlib.sha1(b.encode()).hexdigest() for b in got]
++snap = os.path.join(HERE, "data", "console_install_snapshot.json")
++if "--update" in sys.argv:
++    json.dump(got, open(snap, "w"), indent=0); print("snapshot written:", len(got)); sys.exit(0)
++want = json.load(open(snap))
++bad = [i for i, (a, b) in enumerate(zip(got, want)) if a != b] + (["count"] if len(got) != len(want) else [])
++for i in bad[:5]:
++    print("FAIL scenario", i, scen[i] if isinstance(i, int) else "")
++print(f"{len(scen)} scenarios, {len(bad)} differ from snapshot")
++print("ALL PASS" if not bad else "SOME FAILED")
++sys.exit(1 if bad else 0)

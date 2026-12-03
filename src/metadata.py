@@ -650,6 +650,9 @@ def fetch_metadata_for_game(game_id: int, sgdb_key: str, igdb_id_key: str,
     choice. None (the default) preserves the original scan-time behavior
     used by fetch_all_missing().
 
+    Pipeline: SGDB (art, Steam ID) → IGDB (details) → Steam store and RAWG
+    (fill gaps only) → save → tags → ProtonDB → trailer and media gallery.
+
     Returns True if metadata was saved.
     """
     from scanner import clean_folder_name
@@ -665,101 +668,18 @@ def fetch_metadata_for_game(game_id: int, sgdb_key: str, igdb_id_key: str,
     search_name = clean_folder_name(game["folder_name"])
     if not search_name:
         search_name = game["display_name"] or game["folder_name"]
+    category = game["category"] if "category" in game.keys() else None
 
     old = db.get_metadata_match(game_id)    # the previous match, if any
     metadata: dict = {}
-
-    # ── SGDB ──────────────────────────────────────────────────────────────────
     if sgdb_key:
-        match = sgdb_search(search_name, sgdb_key)
-        if match:
-            sgdb_id = match["id"]
-            metadata["sgdb_id"] = sgdb_id
-            if not metadata.get("title"):
-                metadata["title"] = match.get("name", search_name)
-            art = sgdb_get_art(sgdb_id, sgdb_key, style_pref)
-            metadata.update(art)
-
-            if not force_steam_app_id:
-                # Look up the actual Steam App ID using Steam's store search
-                # API. SGDB's API does not expose the Steam App ID in any
-                # endpoint. Skipped entirely when force_steam_app_id is set —
-                # see the docstring above for why.
-                game_name = match.get("name", search_name)
-                steam_id = steam_search_app_id(game_name, also=search_name)
-                if steam_id:
-                    metadata["steam_app_id"] = steam_id
-                    log.debug("Steam search: '%s' → steam_app_id=%d", game_name, steam_id)
-                else:
-                    log.debug("Steam search: no App ID found for '%s'", game_name)
-        else:
-            log.info("No SGDB match for '%s'", search_name)
-
-    # ── IGDB ──────────────────────────────────────────────────────────────────
+        _meta_from_sgdb(metadata, search_name, sgdb_key, style_pref, force_steam_app_id)
     if igdb_id_key and igdb_secret:
-        _platform_id = None
-        try:
-            if db.get_setting("igdb_platform_filter", "true") == "true":
-                import gamematch
-                _platform_id = gamematch.igdb_platform_id(
-                    game["category"] if "category" in game.keys() else None)
-        except Exception as e:
-            log.debug("IGDB platform lookup failed: %s", e)
-        igdb_data = igdb_search(search_name, igdb_id_key, igdb_secret, _platform_id)
-        if igdb_data:
-            for k, v in igdb_data.items():
-                if v is not None and k not in ("cover_url", "hero_url", "logo_url"):
-                    # Don't overwrite steam_app_id if SGDB already found it,
-                    # or if it's pinned by force_steam_app_id (handled below
-                    # regardless, but skip here too so the intent is clear).
-                    if k == "steam_app_id" and (force_steam_app_id or metadata.get("steam_app_id")):
-                        continue
-                    metadata[k] = v
-        else:
-            log.info("No IGDB match for '%s'", search_name)
+        _meta_from_igdb(metadata, search_name, category, igdb_id_key, igdb_secret,
+                        force_steam_app_id)
+    _meta_fill_gaps(metadata, search_name, category, force_steam_app_id)
 
-    # ── Steam store data (fills gaps only) ────────────────────────────────────
-    # IGDB is the primary source; Steam's own store page fills whatever it
-    # left empty (description / developer / publisher / release date /
-    # genres) — never overwrites a value that's already there. Runs for
-    # any game with a Steam App ID, however it was discovered (SGDB search,
-    # IGDB external_games, or pinned via force_steam_app_id).
-    _steam_id_now = force_steam_app_id or metadata.get("steam_app_id")
-    if _steam_id_now and db.get_setting("steam_store_auto_fill", "true") == "true":
-        try:
-            import steam_store
-            _filled = steam_store.fill_gaps(metadata, _steam_id_now)
-            if _filled:
-                log.info("Steam store data filled %s for '%s'",
-                         ", ".join(_filled), search_name)
-        except Exception as e:
-            log.warning("Steam store fill failed for '%s': %s", search_name, e)
-
-    # ── RAWG (fills remaining gaps, only if a key is configured) ──────────────
-    # Runs last, after IGDB and Steam, and — like Steam — only fills fields
-    # that are still empty. No key / toggle off = no network call at all.
-    _rawg_key = db.get_setting("rawg_api_key", "").strip()
-    if _rawg_key and db.get_setting("rawg_auto_fill", "true") == "true":
-        try:
-            import rawg
-            _cat = game["category"] if "category" in game.keys() else None
-            _filled = rawg.fill_gaps(
-                metadata, metadata.get("title") or search_name, _rawg_key, _cat)
-            if _filled:
-                log.info("RAWG filled %s for '%s'", ", ".join(_filled), search_name)
-        except Exception as e:      # incl. RawgAuthError — never block a scan
-            log.warning("RAWG fill failed for '%s': %s", search_name, e)
-
-    # Did this fetch land on a different game than before (or on none)? Then
-    # the old game's art, Steam ID and ProtonDB data must go, not linger on
-    # the tile — e.g. dozens of games matched to one called "GAME" before
-    # folder names were cleaned properly.
-    if old is not None:
-        key = "sgdb_id" if sgdb_key else "igdb_id"
-        changed = (old[key] or None) != (metadata.get(key) or None)
-    else:
-        changed = False
-
+    changed = _match_changed(old, metadata, sgdb_key)
     if not metadata:
         if old is None or not changed:
             return False
@@ -768,7 +688,6 @@ def fetch_metadata_for_game(game_id: int, sgdb_key: str, igdb_id_key: str,
 
     if not metadata.get("title"):
         metadata["title"] = search_name
-
     if force_steam_app_id:
         # Always wins, regardless of anything SGDB/IGDB discovered above —
         # this is the one field the user explicitly told us via Edit
@@ -776,19 +695,117 @@ def fetch_metadata_for_game(game_id: int, sgdb_key: str, igdb_id_key: str,
         # guess.
         metadata["steam_app_id"] = force_steam_app_id
 
+    saved = _save_fetched_metadata(game_id, metadata, old, changed, search_name)
+    if saved is None:
+        return False
+    genres_for_tags, screenshots_for_gallery = saved
+
+    # Tags — auto-import IGDB genres
+    sync_tags_from_genres(game_id, genres_for_tags)
+
+    steam_app_id = metadata.get("steam_app_id")
+    _fetch_protondb_if_auto(game_id, steam_app_id)
+    _detect_trailer_and_gallery(game_id, steam_app_id, metadata, search_name,
+                                screenshots_for_gallery)
+    return True
+
+
+# ── fetch_metadata_for_game() steps ───────────────────────────────────────────
+
+def _meta_from_sgdb(metadata: dict, search_name: str, sgdb_key: str,
+                    style_pref: str, force_steam_app_id):
+    """SteamGridDB: id, name, art; plus the Steam App ID via Steam's store
+    search (SGDB's API doesn't expose it)."""
+    match = sgdb_search(search_name, sgdb_key)
+    if not match:
+        log.info("No SGDB match for '%s'", search_name)
+        return
+    sgdb_id = match["id"]
+    metadata["sgdb_id"] = sgdb_id
+    if not metadata.get("title"):
+        metadata["title"] = match.get("name", search_name)
+    metadata.update(sgdb_get_art(sgdb_id, sgdb_key, style_pref))
+
+    if force_steam_app_id:
+        return      # the user pinned the App ID — never guess one
+    game_name = match.get("name", search_name)
+    steam_id = steam_search_app_id(game_name, also=search_name)
+    if steam_id:
+        metadata["steam_app_id"] = steam_id
+        log.debug("Steam search: '%s' → steam_app_id=%d", game_name, steam_id)
+    else:
+        log.debug("Steam search: no App ID found for '%s'", game_name)
+
+
+def _meta_from_igdb(metadata: dict, search_name: str, category, igdb_id_key: str,
+                    igdb_secret: str, force_steam_app_id):
+    """IGDB: description, developer, genres, … (never art). Doesn't replace a
+    Steam App ID SGDB already found or the user pinned."""
+    platform_id = None
+    try:
+        if db.get_setting("igdb_platform_filter", "true") == "true":
+            import gamematch
+            platform_id = gamematch.igdb_platform_id(category)
+    except Exception as e:
+        log.debug("IGDB platform lookup failed: %s", e)
+    igdb_data = igdb_search(search_name, igdb_id_key, igdb_secret, platform_id)
+    if not igdb_data:
+        log.info("No IGDB match for '%s'", search_name)
+        return
+    for k, v in igdb_data.items():
+        if v is None or k in ("cover_url", "hero_url", "logo_url"):
+            continue
+        if k == "steam_app_id" and (force_steam_app_id or metadata.get("steam_app_id")):
+            continue
+        metadata[k] = v
+
+
+def _meta_fill_gaps(metadata: dict, search_name: str, category, force_steam_app_id):
+    """Steam store page, then RAWG — each only fills fields still empty,
+    never overwrites. RAWG needs a key; no key / toggle off = no call."""
+    steam_id_now = force_steam_app_id or metadata.get("steam_app_id")
+    if steam_id_now and db.get_setting("steam_store_auto_fill", "true") == "true":
+        try:
+            import steam_store
+            filled = steam_store.fill_gaps(metadata, steam_id_now)
+            if filled:
+                log.info("Steam store data filled %s for '%s'",
+                         ", ".join(filled), search_name)
+        except Exception as e:
+            log.warning("Steam store fill failed for '%s': %s", search_name, e)
+
+    rawg_key = db.get_setting("rawg_api_key", "").strip()
+    if rawg_key and db.get_setting("rawg_auto_fill", "true") == "true":
+        try:
+            import rawg
+            filled = rawg.fill_gaps(
+                metadata, metadata.get("title") or search_name, rawg_key, category)
+            if filled:
+                log.info("RAWG filled %s for '%s'", ", ".join(filled), search_name)
+        except Exception as e:      # incl. RawgAuthError — never block a scan
+            log.warning("RAWG fill failed for '%s': %s", search_name, e)
+
+
+def _match_changed(old, metadata: dict, sgdb_key: str) -> bool:
+    """Did this fetch land on a different game than before (or on none)?
+    Then the old game's art, Steam ID and ProtonDB data must go, not linger
+    on the tile — e.g. dozens of games once matched to one called "GAME"."""
+    if old is None:
+        return False
+    key = "sgdb_id" if sgdb_key else "igdb_id"
+    return (old[key] or None) != (metadata.get(key) or None)
+
+
+def _save_fetched_metadata(game_id: int, metadata: dict, old, changed: bool,
+                           search_name: str):
+    """Store it (lists as JSON). Returns (genres, screenshots) as lists for
+    the tag sync and media gallery, or None if saving failed."""
     import json
     metadata.setdefault("genres", [])
     metadata.setdefault("screenshots", [])
-
-    # Captured before the json.dumps below overwrites metadata["genres"]
-    # with a serialized string — sync_tags_from_genres() needs the list.
-    genres_for_tags = metadata["genres"] if isinstance(metadata["genres"], list) else []
-    # Same reason for screenshots — the media gallery's IGDB fallback needs
-    # the raw URL list, not the JSON string metadata["screenshots"] becomes.
-    screenshots_for_gallery = (metadata["screenshots"]
-                               if isinstance(metadata["screenshots"], list) else [])
-
-    # Convert lists to JSON strings for storage
+    genres = metadata["genres"] if isinstance(metadata["genres"], list) else []
+    screenshots = (metadata["screenshots"]
+                   if isinstance(metadata["screenshots"], list) else [])
     if isinstance(metadata.get("genres"), list):
         metadata["genres"] = json.dumps(metadata["genres"])
     if isinstance(metadata.get("screenshots"), list):
@@ -805,74 +822,60 @@ def fetch_metadata_for_game(game_id: int, sgdb_key: str, igdb_id_key: str,
         log.info("Metadata saved for '%s'", metadata.get("title", search_name))
     except Exception as e:
         log.error("Failed to save metadata for game %d: %s", game_id, e)
-        return False
+        return None
+    return genres, screenshots
 
-    # ── Tags — auto-import IGDB genres ──────────────────────────────────────
-    sync_tags_from_genres(game_id, genres_for_tags)
 
-    # ── ProtonDB ──────────────────────────────────────────────────────────────
-    # Only fetch if we have a real Steam App ID — sgdb_id is SteamGridDB's
-    # internal ID and is NOT the same as a Steam App ID.
-    steam_app_id = metadata.get("steam_app_id")
-    if steam_app_id:
+def _fetch_protondb_if_auto(game_id: int, steam_app_id):
+    """Only with a real Steam App ID — sgdb_id is SteamGridDB's own ID, not
+    Steam's."""
+    if not steam_app_id:
+        return
+    try:
+        auto = db.get_setting("protondb_auto_fetch", "true") == "true"
+    except Exception:
+        auto = True
+    if auto:
         try:
-            auto = db.get_setting("protondb_auto_fetch", "true") == "true"
-        except Exception:
-            auto = True
-        if auto:
-            try:
-                protondb_mod.fetch_and_store(game_id)
-            except Exception as e:
-                log.warning("ProtonDB fetch failed for game %d: %s", game_id, e)
-
-    # ── Automatic Trailer Detection ──────────────────────────────────────────
-    # See trailers.py / Notion → Features → Fully Planned → Automatic
-    # Trailer Detection & Media Gallery. Chained in right after ProtonDB —
-    # same "per-game, once the rest of metadata is in hand" spot that
-    # fetch was already chained into, so this runs automatically on the
-    # existing Scan → Metadata → ProtonDB pipeline with no separate trigger.
-    # steam_app_id may be None here (unlike ProtonDB, GOG/YouTube detection
-    # can still work from title alone) — detect_trailer_for_game() handles
-    # that itself.
-    #
-    # Manual overrides are respected here, not inside trailers.py: this is
-    # the one and only place in the normal pipeline that could clobber a
-    # user's explicit pick, so the check belongs at this call site — same
-    # division of responsibility db.set_trailer()'s docstring describes.
-    if db.get_setting("trailer_auto_fetch", "true") == "true":
-        try:
-            import trailers as trailers_mod
-            existing_trailer = db.get_trailer(game_id)
-            trailer_result = None
-            if not existing_trailer["manual_override"]:
-                trailer_result = trailers_mod.detect_trailer_for_game(
-                    steam_app_id,
-                    metadata.get("title") or search_name,
-                    metadata.get("developer") or "",
-                    metadata.get("publisher") or "",
-                )
-                if trailer_result:
-                    db.set_trailer(
-                        game_id, trailer_result["url"], trailer_result["source"],
-                        manual_override=False)
-
-            # Media gallery — built whether or not the primary trailer slot
-            # above was skipped for a manual pin: a pin only protects that
-            # one video slot, not the rest of the gallery (Steam's other
-            # movies and screenshots still populate around it).
-            effective_trailer = trailer_result
-            if not effective_trailer and existing_trailer["url"]:
-                effective_trailer = {"url": existing_trailer["url"],
-                                     "source": existing_trailer["source"]}
-            gallery = trailers_mod.build_media_gallery(
-                steam_app_id, screenshots_for_gallery, effective_trailer)
-            if gallery:
-                db.set_media_gallery(game_id, gallery)
+            protondb_mod.fetch_and_store(game_id)
         except Exception as e:
-            log.warning("Trailer/media gallery detection failed for game %d: %s",
-                        game_id, e)
+            log.warning("ProtonDB fetch failed for game %d: %s", game_id, e)
 
-    return True
+
+def _detect_trailer_and_gallery(game_id: int, steam_app_id, metadata: dict,
+                                search_name: str, screenshots: list):
+    """Automatic trailer detection + media gallery (see trailers.py).
+    steam_app_id may be None — GOG/YouTube detection works from the title.
+
+    A manual trailer pick is respected here, not inside trailers.py: this is
+    the one place in the normal pipeline that could clobber it. The pin only
+    protects that one video slot — the gallery (Steam's other movies and
+    screenshots) is still built around it."""
+    if db.get_setting("trailer_auto_fetch", "true") != "true":
+        return
+    try:
+        import trailers as trailers_mod
+        existing = db.get_trailer(game_id)
+        trailer = None
+        if not existing["manual_override"]:
+            trailer = trailers_mod.detect_trailer_for_game(
+                steam_app_id,
+                metadata.get("title") or search_name,
+                metadata.get("developer") or "",
+                metadata.get("publisher") or "",
+            )
+            if trailer:
+                db.set_trailer(game_id, trailer["url"], trailer["source"],
+                               manual_override=False)
+        effective = trailer
+        if not effective and existing["url"]:
+            effective = {"url": existing["url"], "source": existing["source"]}
+        gallery = trailers_mod.build_media_gallery(steam_app_id, screenshots, effective)
+        if gallery:
+            db.set_media_gallery(game_id, gallery)
+    except Exception as e:
+        log.warning("Trailer/media gallery detection failed for game %d: %s",
+                    game_id, e)
 
 
 def fill_missing_from_steam(game_id: int, steam_app_id: int) -> list:

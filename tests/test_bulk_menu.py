@@ -1,0 +1,90 @@
+"""Library bulk-selection menu: for each mix of selected games (favorites,
+hidden, collections, viewing a collection) the menu shows the same items,
+and every item does the same thing, as the snapshot in
+data/bulk_menu_snapshot.json. Regenerate only on purpose:
+    python3 tests/test_bulk_menu.py --update"""
+import os as _os
+_HERE = _os.path.dirname(_os.path.abspath(__file__))
+exec(open(_os.path.join(_HERE, "_app_harness.py")).read())
+import json, hashlib
+from PyQt6.QtWidgets import QMenu, QInputDialog
+lv = w.library_view
+ids = [g["id"] for g in db.get_games_for_library()][:4]
+LOG = []
+def rec(name, orig=None):
+    def f(*a, **k):
+        LOG.append((name, [str(x) for x in a], sorted((kk, str(v)) for kk, v in k.items())))
+    return f
+for fn in ("add_game_to_collection", "remove_game_from_collection", "set_completion_status"):
+    setattr(db, fn, rec(fn))
+db.create_collection = lambda name: (LOG.append(("create_collection", [name], [])), 777)[1]
+QInputDialog.getText = staticmethod(lambda *a, **k: ("  Road Trip  ", True))
+lv._finish_bulk_action = rec("finish")
+lv._bulk_add_favorites = rec("bulk_add_favorites")
+lv._bulk_set_favorite = rec("bulk_set_favorite")
+lv._bulk_set_hidden = rec("bulk_set_hidden")
+lv._clear_selection = rec("clear_selection")
+lv.bulk_metadata_refresh_requested.connect(lambda l: LOG.append(("refresh_emit", [str(sorted(l))], [])))
+
+def structure(menu, depth=0):
+    out = []
+    for a in menu.actions():
+        if a.isSeparator(): out.append("  " * depth + "---")
+        else:
+            out.append("  " * depth + a.text() + ("" if a.isEnabled() else " [disabled]"))
+            if a.menu(): out += structure(a.menu(), depth + 1)
+    return out
+def leaves(menu):
+    for a in menu.actions():
+        if a.isSeparator(): continue
+        if a.menu(): yield from leaves(a.menu())
+        else: yield a
+
+def run_case(case):
+    out = []
+    games = []
+    for i, gid in enumerate(ids[:case["n"]]):
+        games.append({"id": gid, "is_favorite": case["fav"][i], "is_hidden": case["hid"][i]})
+    lv._all_games = games
+    lv._selected_game_ids = set(g["id"] for g in games)
+    member = case["member"]
+    db.get_collections_for_tile_menu = lambda: [{"id": 1, "name": "RPGs"}, {"id": 2, "name": "Couch"}, {"id": 3, "name": "Empty"}]
+    db.get_collection_ids_for_game = lambda gid: member.get(ids.index(gid), set())
+    lv._filter_state.collection = case["viewing"]
+    lv.page_title.setText("RPGs" if case["viewing"] else "Library")
+    # 1. menu structure
+    seen = {}
+    def exec_capture(self, *a, **k):
+        seen["s"] = structure(self); seen["n"] = len(list(leaves(self))); return None
+    QMenu.exec = exec_capture
+    lv._show_bulk_menu(None)
+    out.append(seen.get("s"))
+    # 2. click every item, one at a time
+    for i in range(seen.get("n", 0)):
+        LOG.clear()
+        def exec_pick(self, *a, i=i, **k):
+            return list(leaves(self))[i]
+        QMenu.exec = exec_pick
+        lv._selected_game_ids = set(g["id"] for g in games)
+        lv._show_bulk_menu(None)
+        out.append(list(LOG))
+    return out
+
+cases = []
+for n in (1, 3):
+    for fav in ([0, 0, 0], [1, 1, 1], [1, 0, 0]):
+        for hid in ([0, 0, 0], [1, 1, 1], [0, 1, 0]):
+            for member in ({}, {0: {1}, 1: {1}, 2: {1}}, {0: {1, 2}}):
+                for viewing in (None, 1):
+                    cases.append(dict(n=n, fav=fav, hid=hid, member=member, viewing=viewing))
+got = [hashlib.sha1(json.dumps(run_case(c), default=str).replace(str(tmp), "<TMP>").encode()).hexdigest() for c in cases]
+snap = _os.path.join(_HERE, "data", "bulk_menu_snapshot.json")
+if "--update" in sys.argv:
+    json.dump(got, open(snap, "w"), indent=0); print("snapshot written:", len(got)); sys.exit(0)
+want = json.load(open(snap))
+bad = [i for i, (a, b) in enumerate(zip(got, want)) if a != b] + (["count"] if len(got) != len(want) else [])
+for i in bad[:5]:
+    print("FAIL case", i, cases[i] if isinstance(i, int) else "")
+print(f"{len(cases)} cases, {len(bad)} differ from snapshot", "ERRORS:", len(errors))
+print("ALL PASS" if not bad and not errors else "SOME FAILED")
+sys.exit(1 if bad or errors else 0)

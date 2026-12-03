@@ -350,85 +350,146 @@ def _addon_warning(failed: list) -> str:
             if failed else "")
 
 
+def _console_fail(msg: str) -> dict:
+    return {"success": False, "error": msg, "install_path": "",
+            "exe_path": "", "warning": ""}
+
+
 def install_console_game(game_id: int, game_path: str = "",
                          progress_cb: Optional[Callable] = None) -> dict:
     """Put a console game on this computer and mark it installed.
-    Returns {"success", "error", "install_path", "exe_path", "warning"}."""
+    Returns {"success", "error", "install_path", "exe_path", "warning"}.
+
+    Steps: work out where it goes → refuse unsafe folders → clear the
+    destination → extract / copy → DLC and updates → (3DS rename) → either
+    hand over to the emulator (Azahar .cia, Vita3K .vpk) or record the
+    launch file."""
     def prog(stage, pct, msg):
         if progress_cb:
             progress_cb(stage, pct, msg)
         log.info("[%s] %d%% - %s", stage, pct, msg)
 
-    def fail(msg):
-        return {"success": False, "error": msg, "install_path": "",
-                "exe_path": "", "warning": ""}
-
     game = db.get_game(game_id)
     if not game:
-        return fail("Game not found")
+        return _console_fail("Game not found")
     plat = db.get_game_platform(game_id)
     if platforms.is_pc(plat):
-        return fail("This game's category is set to PC, not a console.")
+        return _console_fail("This game's category is set to PC, not a console.")
 
     title = game["title"] or game["display_name"] or game["folder_name"]
-    root_dir = game_path or default_install_root(plat)
-    nas = Path(game["nas_path"])
-    arch_file = _is_archive_file(nas)    # one archive = one game
-    single = nas.is_file() and not arch_file   # a lone .xci / .nsp / .nsz / .iso ...
+    t = _console_target(game, plat, game_path)
+
+    err = _check_console_dest(t)
+    if err:
+        return _console_fail(err)
+    if not t.nas.exists():
+        return _console_fail(f"The game isn't reachable on the NAS:\n{t.nas}\n"
+                             "Check that the NAS is mounted.")
+    err = (_clear_console_dest(t, prog)
+           or _put_console_files(t, game["file_type"], game["archive_name"] or "", prog))
+    if err:
+        return _console_fail(err)
+
+    # DLC / updates sitting beside the game on the NAS go with it.
+    dest = t.dest
+    addon_failed = _install_console_addons(game_id, dest, prog) if dest.is_dir() else []
+    if plat == "3ds":
+        dest = _rename_3ds(dest)
+
+    cfg = db.get_emulator_config(plat) or {}
+    res = _finish_via_emulator(game_id, plat, dest, cfg, title, addon_failed, prog)
+    if res is not None:
+        return res
+
+    launch = find_launch_file(dest, plat, cfg.get("rom_extensions"))
+    warning = _addon_warning(addon_failed)
+    if launch is None:
+        warning = ("Installed, but no game file was found to launch "
+                   "(check the ROM file types in Settings → Emulation)."
+                   + ("\n\n" + warning if warning else ""))
+    _record_console_install(game_id, dest, launch)
+    prog("Done", 100, f"'{title}' installed.")
+    return {"success": True, "error": None, "install_path": str(dest),
+            "exe_path": str(launch) if launch else "", "warning": warning}
+
+
+# ── install_console_game() steps ──────────────────────────────────────────────
+
+class _ConsoleTarget:
+    """Where a console install comes from and goes to."""
+    __slots__ = ("root_dir", "nas", "arch_file", "single", "dest", "marker",
+                 "staging", "work")
+
+
+def _console_target(game, plat: str, game_path: str) -> _ConsoleTarget:
+    t = _ConsoleTarget()
+    t.root_dir = game_path or default_install_root(plat)
+    t.nas = Path(game["nas_path"])
+    t.arch_file = _is_archive_file(t.nas)                 # one archive = one game
+    t.single = t.nas.is_file() and not t.arch_file        # a lone .xci / .nsp / .iso ...
     # A single-file game is copied straight into the install folder (no
     # per-game subfolder); anything else gets <install folder>/<game name>/.
-    dest = (Path(os.path.expanduser(str(root_dir))) / nas.name) if single \
-        else install_dest(game, root_dir)
-    marker = _GAME_ROOT_MARKER.get(plat)
-    staging = None
-    if marker and not single:
-        staging = dest.parent / (".vaultplay-staging-" + dest.name)
-    work = staging if staging is not None else dest
-    ftype = game["file_type"]
-    archive = game["archive_name"] or ""
+    t.dest = ((Path(os.path.expanduser(str(t.root_dir))) / t.nas.name) if t.single
+              else install_dest(game, t.root_dir))
+    t.marker = _GAME_ROOT_MARKER.get(plat)
+    t.staging = None
+    if t.marker and not t.single:
+        t.staging = t.dest.parent / (".vaultplay-staging-" + t.dest.name)
+    t.work = t.staging if t.staging is not None else t.dest
+    return t
 
+
+def _check_console_dest(t: _ConsoleTarget) -> Optional[str]:
+    """Refuse install folders that would wipe something important: home, /,
+    the NAS itself, or the game's own NAS folder."""
+    dest, nas = t.dest, t.nas
     try:
-        root_res = Path(os.path.expanduser(str(root_dir))).resolve()
-        if not single and dest.resolve() in (root_res, Path.home().resolve(), Path("/")):
-            return fail(f"Refusing to use {dest} as an install folder.")
+        root_res = Path(os.path.expanduser(str(t.root_dir))).resolve()
+        if not t.single and dest.resolve() in (root_res, Path.home().resolve(), Path("/")):
+            return f"Refusing to use {dest} as an install folder."
         if root_res in (Path.home().resolve(), Path("/")):
-            return fail(f"Refusing to use {root_res} as an install folder.")
+            return f"Refusing to use {root_res} as an install folder."
         if nas.exists() and (dest.resolve() == nas.resolve()
                              or nas.resolve() in dest.resolve().parents):
-            return fail("The install folder can't be inside the NAS game folder, "
-                        "or the same folder the game is already in.")
+            return ("The install folder can't be inside the NAS game folder, "
+                    "or the same folder the game is already in.")
         nas_root = (db.get_setting("nas_path", "") or "").strip()
         if nas_root:
             nr = Path(nas_root).resolve()
             if root_res == nr or nr in root_res.parents:
-                return fail("The install folder can't be on the NAS "
-                            f"({nas_root}). Pick a folder on this computer.")
+                return ("The install folder can't be on the NAS "
+                        f"({nas_root}). Pick a folder on this computer.")
     except OSError as e:
-        return fail(f"Bad install location: {e}")
+        return f"Bad install location: {e}"
+    return None
 
-    if not nas.exists():
-        return fail(f"The game isn't reachable on the NAS:\n{nas}\n"
-                    "Check that the NAS is mounted.")
 
+def _clear_console_dest(t: _ConsoleTarget, prog) -> Optional[str]:
     try:
-        if dest.exists() and not single:
-            prog("Preparing", 0, f"Replacing existing files in {dest}…")
-            shutil.rmtree(dest)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if staging is not None and staging.exists():
-            shutil.rmtree(staging)
+        if t.dest.exists() and not t.single:
+            prog("Preparing", 0, f"Replacing existing files in {t.dest}…")
+            shutil.rmtree(t.dest)
+        t.dest.parent.mkdir(parents=True, exist_ok=True)
+        if t.staging is not None and t.staging.exists():
+            shutil.rmtree(t.staging)
     except OSError as e:
-        return fail(f"Could not prepare {dest}: {e}")
+        return f"Could not prepare {t.dest}: {e}"
+    return None
 
-    if ftype in ("rar", "7zip", "zip") and archive and (nas.is_dir() or arch_file):
+
+def _put_console_files(t: _ConsoleTarget, ftype: str, archive: str, prog) -> Optional[str]:
+    """Extract the archive / copy the file or folder into place (via the
+    staging folder for consoles whose game root must be found first, PS3)."""
+    nas, dest, work, staging = t.nas, t.dest, t.work, t.staging
+    if ftype in ("rar", "7zip", "zip") and archive and (nas.is_dir() or t.arch_file):
         import installer
         prog("Extracting", 0, f"Extracting {archive}…")
         if not installer.extract_archive(str(nas if nas.is_dir() else nas.parent),
                                          archive, ftype, work, prog):
             if staging is not None:
                 shutil.rmtree(staging, ignore_errors=True)
-            return fail(f"Extraction failed for {archive}.\n"
-                        "7z / unrar may be missing, or the archive is damaged.")
+            return (f"Extraction failed for {archive}.\n"
+                    "7z / unrar may be missing, or the archive is damaged.")
     elif nas.is_file():
         # Not an archive: copy it straight over (Switch .xci / .nsp / .nsz, a
         # single .iso, ...). Only this one file - never its neighbours.
@@ -436,63 +497,26 @@ def install_console_game(game_id: int, game_path: str = "",
         try:
             _copy_single_file(nas, dest, prog)
         except OSError as e:
-            return fail(f"Copy failed: {e}")
+            return f"Copy failed: {e}"
     else:
         prog("Copying", 0, f"Copying {nas.name} to {dest}…")
         try:
             _copy_tree(nas, work, prog)
         except OSError as e:
             shutil.rmtree(work, ignore_errors=True)
-            return fail(f"Copy failed: {e}")
+            return f"Copy failed: {e}"
 
     if staging is not None:
         prog("Finishing", 99, "Arranging the game folder…")
         try:
-            _settle_game_folder(staging, dest, marker)
+            _settle_game_folder(staging, dest, t.marker)
         except OSError as e:
             shutil.rmtree(staging, ignore_errors=True)
-            return fail(f"Could not arrange the game folder: {e}")
+            return f"Could not arrange the game folder: {e}"
+    return None
 
-    # DLC / updates sitting beside the game on the NAS go with it.
-    addon_failed = _install_console_addons(game_id, dest, prog) if dest.is_dir() else []
 
-    if plat == "3ds":
-        dest = _rename_3ds(dest)
-    # Azahar .cia / Vita3K .vpk: the game is installed INTO the emulator, not launched from a file.
-    try:
-        import console_assist
-        _assist = console_assist.prepare(plat, dest)
-    except Exception as _e:
-        log.warning("emulator-side install check failed: %s", _e)
-        _assist = None
-    cfg = db.get_emulator_config(plat) or {}
-    if _assist:
-        _main = console_assist.main_item(_assist)
-        if _main is None:
-            # Only extras need the emulator (a 3DS DLC .cia next to a .3ds/
-            # .cci game): the game itself launches from its file, so record
-            # it now and let the assist window walk through the DLC.
-            _launch = find_launch_file(dest, plat, cfg.get("rom_extensions"))
-            if _launch is not None and not console_assist.is_assist_file(plat, _launch):
-                _assist["launch_file"] = str(_launch)
-                db.record_install(game_id=game_id, install_path=str(dest), wine_prefix="",
-                                  install_method=EMULATOR_TAG, exe_path=str(_launch),
-                                  game_path=str(dest), launcher_type=EMULATOR_TAG)
-                db.seed_installed_from_nas(game_id)
-        elif _main.get("target"):
-            res = console_assist.complete(game_id, _assist, dest)
-            prog("Done", 100, f"'{title}' is already installed in the emulator.")
-            return res
-        prog("Done", 100, "Copied. Finish the install in the emulator.")
-        return {"success": True, "error": None, "install_path": str(dest), "exe_path": "",
-                "warning": _addon_warning(addon_failed), "assist": _assist}
-    launch = find_launch_file(dest, plat, cfg.get("rom_extensions"))
-    warning = _addon_warning(addon_failed)
-    if launch is None:
-        warning = ("Installed, but no game file was found to launch "
-                   "(check the ROM file types in Settings → Emulation)."
-                   + ("\n\n" + warning if warning else ""))
-
+def _record_console_install(game_id: int, dest: Path, launch):
     db.record_install(
         game_id=game_id,
         install_path=str(dest),
@@ -503,9 +527,37 @@ def install_console_game(game_id: int, game_path: str = "",
         launcher_type=EMULATOR_TAG,
     )
     db.seed_installed_from_nas(game_id)   # installed version = the NAS copy's
-    prog("Done", 100, f"'{title}' installed.")
-    return {"success": True, "error": None, "install_path": str(dest),
-            "exe_path": str(launch) if launch else "", "warning": warning}
+
+
+def _finish_via_emulator(game_id: int, plat: str, dest: Path, cfg: dict, title: str,
+                         addon_failed: list, prog) -> Optional[dict]:
+    """Azahar .cia / Vita3K .vpk: the game is installed INTO the emulator, not
+    launched from a file. Returns the result for that case, or None when the
+    normal launch-file install applies."""
+    try:
+        import console_assist
+        assist = console_assist.prepare(plat, dest)
+    except Exception as e:
+        log.warning("emulator-side install check failed: %s", e)
+        assist = None
+    if not assist:
+        return None
+    main = console_assist.main_item(assist)
+    if main is None:
+        # Only extras need the emulator (a 3DS DLC .cia next to a .3ds/.cci
+        # game): the game itself launches from its file, so record it now and
+        # let the assist window walk through the DLC.
+        launch = find_launch_file(dest, plat, cfg.get("rom_extensions"))
+        if launch is not None and not console_assist.is_assist_file(plat, launch):
+            assist["launch_file"] = str(launch)
+            _record_console_install(game_id, dest, launch)
+    elif main.get("target"):
+        res = console_assist.complete(game_id, assist, dest)
+        prog("Done", 100, f"'{title}' is already installed in the emulator.")
+        return res
+    prog("Done", 100, "Copied. Finish the install in the emulator.")
+    return {"success": True, "error": None, "install_path": str(dest), "exe_path": "",
+            "warning": _addon_warning(addon_failed), "assist": assist}
 
 
 def picks_folder(platform: str) -> bool:
