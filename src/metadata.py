@@ -154,6 +154,7 @@ def referenced_art_urls() -> Optional[set]:
                 for it in (data.get("items") or []):
                     if isinstance(it, dict) and it.get("cover_url"):
                         urls.add(it["cover_url"])
+            urls.update(wishlist_store.removed_item_urls())   # still restorable
     except Exception:
         log.info("cache cleanup skipped: the wishlist couldn't be read", exc_info=True)
         return None

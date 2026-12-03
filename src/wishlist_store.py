@@ -15,8 +15,8 @@ Layout:
         wishlist.json          # the data itself
         wishlist_art/          # uploaded cover images
             <uuid>.<ext>
-        wishlist_backups/      # automatic point-in-time copies of wishlist.json
-            wishlist-<timestamp>.json
+        wishlist_removed.json  # items that left the wishlist (restorable)
+        wishlist_removed.json.prev   # its previous version
 
 wishlist.json shape:
     {
@@ -92,14 +92,14 @@ SMB/NFS either — but it keeps two near-simultaneous edits from silently
 clobbering each other in the common case, the same "good enough for two
 people" bar redists.json import/export already operates at.
 
-Backups
--------
-Right before every write replaces wishlist.json, the file as it was is
-copied to wishlist_backups/ (skipped when identical to the newest backup).
-The newest BACKUPS_KEEP_RECENT copies are always kept; older ones are
-thinned to one per day for BACKUPS_KEEP_DAYS days. get_deleted_from_backups()
-diffs backups against the live wishlist and restore_items() puts chosen
-items back — see ui/wishlist_restore_dialog.py.
+Removed items
+-------------
+Items that leave the wishlist go into wishlist_removed.json with the time
+they left (written only when that happens, before wishlist.json changes).
+Kept 30 days, but always at least the 20 most recent. get_removed_items()
+lists them and restore_items() puts chosen ones back — see
+ui/wishlist_restore_dialog.py. The old wishlist_backups/ snapshot folder is
+folded into this file once and then deleted (_migrate_legacy_backups).
 
 WishlistView is responsible for polling get_mtime() every few seconds
 while it's the visible page and reloading if it changed, so an addition
@@ -124,10 +124,7 @@ log = logging.getLogger(__name__)
 
 WISHLIST_FILENAME = "wishlist.json"
 ART_SUBDIR         = "wishlist_art"
-BACKUP_SUBDIR      = "wishlist_backups"
 CURRENT_VERSION    = 1
-BACKUPS_KEEP_RECENT = 40
-BACKUPS_KEEP_DAYS   = 60
 
 
 # ── Path helpers ────────────────────────────────────────────────────────────
@@ -292,126 +289,184 @@ def load() -> dict:
         return _empty_data()
 
 
-# ── Backups ──────────────────────────────────────────────────────────────────
+# ── Removed items (the restore safety net) ───────────────────────────────────
+#
+# One small file next to wishlist.json holds every item that has left the
+# wishlist, stamped with when it left. It's written only when an item is
+# actually removed (or comes back) — never for a reorder or an edit — and
+# always BEFORE the wishlist itself, so an item is safe before it disappears.
+# Kept: 30 days after removal, but always at least the 20 most recently
+# removed, so time away from the app can't expire something unseen. The
+# previous version of the file is kept beside it (.prev) in case a write to
+# the NAS ever goes wrong mid-way.
 
-def _backup_dir() -> Optional[Path]:
+REMOVED_FILENAME   = "wishlist_removed.json"
+REMOVED_KEEP_DAYS  = 30
+REMOVED_KEEP_RECENT = 20
+LEGACY_BACKUP_SUBDIR = "wishlist_backups"     # the old snapshot folder
+
+
+def _removed_file() -> Optional[Path]:
     root = _wishlist_root()
-    return (root / BACKUP_SUBDIR) if root else None
+    return (root / REMOVED_FILENAME) if root else None
 
 
-def _backup_files() -> list:
-    d = _backup_dir()
-    if not d or not d.is_dir():
-        return []
+def _read_removed_file(path: Path) -> Optional[list]:
     try:
-        return sorted(d.glob("wishlist-*.json"),
-                      key=lambda p: p.stat().st_mtime, reverse=True)
-    except OSError:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        entries = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            return None
+        out = []
+        for e in entries:
+            if (isinstance(e, dict) and isinstance(e.get("item"), dict)
+                    and e["item"].get("id")):
+                out.append({"item": _backfill_item_defaults(e["item"]),
+                            "removed_at": float(e.get("removed_at") or 0)})
+        return out
+    except Exception:
+        return None
+
+
+def _load_removed() -> list:
+    """[{"item", "removed_at"}], or [] — falls back to the .prev copy if the
+    main file is damaged."""
+    path = _removed_file()
+    if not path:
         return []
+    for p in (path, path.with_name(path.name + ".prev")):
+        if p.exists():
+            entries = _read_removed_file(p)
+            if entries is not None:
+                if p != path:
+                    log.warning("wishlist_store: %s unreadable — using %s", path.name, p.name)
+                return entries
+    return []
 
 
-def _snapshot_before_write(live: Path):
-    """Copy the current wishlist.json into the backups folder just before
-    it's replaced. Never raises — a failed backup must not block a save."""
+def _prune_removed(entries: list, now: Optional[float] = None) -> list:
+    """Newest first; keep the REMOVED_KEEP_RECENT newest, and anything removed
+    within REMOVED_KEEP_DAYS."""
+    now = time.time() if now is None else now
+    cutoff = now - REMOVED_KEEP_DAYS * 86400
+    entries = sorted(entries, key=lambda e: -e["removed_at"])
+    return [e for i, e in enumerate(entries)
+            if i < REMOVED_KEEP_RECENT or e["removed_at"] >= cutoff]
+
+
+def _write_removed(entries: list) -> bool:
+    """Atomic write; the current file is kept as .prev first."""
+    path = _removed_file()
+    if not path:
+        return False
     try:
-        if not live.exists() or live.stat().st_size == 0:
-            return
-        d = _backup_dir()
-        if d is None:
-            return
-        d.mkdir(parents=True, exist_ok=True)
-        existing = _backup_files()
-        content = live.read_bytes()
-        if existing:
-            try:
-                if existing[0].read_bytes() == content:
-                    return
-            except OSError:
-                pass
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        dest = d / f"wishlist-{stamp}-{int(time.time() * 1000) % 1000:03d}.json"
-        dest.write_bytes(content)
-        _rotate_backups()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and _read_removed_file(path) is not None:
+            prev = path.with_name(path.name + ".prev")
+            ptmp = path.with_name(f".{path.name}.prev.{uuid.uuid4().hex[:8]}.tmp")
+            shutil.copyfile(path, ptmp)
+            ptmp.replace(prev)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "items": _prune_removed(entries)}, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(path)
+        return True
     except Exception as e:
-        log.warning("wishlist_store: backup before write failed: %s", e)
+        log.warning("wishlist_store: could not write %s: %s", path, e)
+        return False
 
 
-def _rotate_backups():
-    files = _backup_files()   # newest first
-    keep = set(files[:BACKUPS_KEEP_RECENT])
-    cutoff = time.time() - BACKUPS_KEEP_DAYS * 86400
-    seen_days = set()
-    for p in files[BACKUPS_KEEP_RECENT:]:
-        try:
-            m = p.stat().st_mtime
-        except OSError:
-            continue
-        if m < cutoff:
-            continue
-        day = time.strftime("%Y%m%d", time.localtime(m))
-        if day in seen_days:
-            continue
-        seen_days.add(day)
-        keep.add(p)
-    for p in files:
-        if p not in keep:
-            try:
-                p.unlink()
-            except OSError:
-                pass
+def _record_removals(old_items: list, new_items: list):
+    """Called by _save() before the wishlist is replaced: items that are
+    leaving go into the removed file, items coming back come out of it.
+    Writes nothing when neither happened. Never raises."""
+    try:
+        new_ids = {i.get("id") for i in new_items}
+        gone = [i for i in old_items if i.get("id") and i["id"] not in new_ids]
+        entries = _load_removed()
+        back = [e for e in entries if e["item"]["id"] in new_ids]
+        if not gone and not back:
+            return
+        now = time.time()
+        gone_ids = {i["id"] for i in gone}
+        kept = [e for e in entries if e["item"]["id"] not in new_ids
+                and e["item"]["id"] not in gone_ids]
+        kept += [{"item": i, "removed_at": now} for i in gone]
+        _write_removed(kept)
+    except Exception as e:
+        log.warning("wishlist_store: recording removed items failed: %s", e)
 
 
-def list_backups() -> list:
-    """Newest first: [{"path", "mtime", "count"}] (count = items in it)."""
+def get_removed_items() -> list:
+    """Items that left the wishlist and can still be restored, newest first:
+    [{"item", "removed_at", "kept_until"}]. kept_until is None for one kept
+    only because it's among the REMOVED_KEEP_RECENT most recent."""
+    _migrate_legacy_backups()
+    current = {i.get("id") for i in load()["items"]}
     out = []
-    for p in _backup_files():
-        try:
-            with open(p, "r", encoding="utf-8") as f:
-                data = _parse_data(json.load(f))
-            out.append({"path": str(p), "mtime": p.stat().st_mtime,
-                        "count": len(data["items"])})
-        except Exception:
+    for e in _prune_removed(_load_removed()):
+        if e["item"]["id"] in current:
             continue
+        until = e["removed_at"] + REMOVED_KEEP_DAYS * 86400
+        out.append({"item": e["item"], "removed_at": e["removed_at"],
+                    "kept_until": until if until > time.time() else None})
     return out
 
 
-def load_backup(path: str) -> dict:
+def removed_item_urls() -> list:
+    """Cover URLs of restorable items (so the image cache keeps their art)."""
+    return [e["item"].get("cover_url") for e in _load_removed() if e["item"].get("cover_url")]
+
+
+def _migrate_legacy_backups():
+    """One-time move from the old wishlist_backups/ snapshot folder: every
+    item in an old snapshot that's no longer on the wishlist goes into the
+    removed file, dated by the newest snapshot that still had it (≈ when it
+    was removed). The old folder is deleted only after that's saved."""
+    root = _wishlist_root()
+    legacy = (root / LEGACY_BACKUP_SUBDIR) if root else None
+    if not legacy or not legacy.is_dir():
+        return
+    live = _load_for_write()
+    if live is None:
+        return                                  # can't tell what's removed — try later
+    current = {i.get("id") for i in live["items"]}
+    entries = _load_removed()
+    known = {e["item"]["id"] for e in entries}
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return _parse_data(json.load(f))
-    except Exception as e:
-        log.warning("wishlist_store: could not read backup %s: %s", path, e)
-        return _empty_data()
-
-
-def get_deleted_from_backups(backup_path: Optional[str] = None) -> list:
-    """
-    Diff backups against the live wishlist: items that exist in a backup but
-    not (by id) in the current wishlist. With backup_path, diff that single
-    backup; with None, combine every backup (newest copy of each item wins).
-
-    Returns [{"item": dict, "backup_mtime": float}] ordered by when the
-    containing backup was taken (newest first), then by title.
-    """
-    current_ids = {i.get("id") for i in load()["items"]}
-    found = {}
-    paths = [Path(backup_path)] if backup_path else _backup_files()
-    for p in paths:   # newest first, so the first sighting is the newest copy
-        data = load_backup(str(p))
+        snaps = sorted(legacy.glob("wishlist-*.json"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return
+    for p in snaps:                               # newest first
         try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = _parse_data(json.load(f))
             mtime = p.stat().st_mtime
-        except OSError:
-            mtime = 0.0
+        except Exception:
+            continue
         for item in data["items"]:
             iid = item.get("id")
-            if iid and iid not in current_ids and iid not in found:
-                found[iid] = {"item": item, "backup_mtime": mtime}
-    return sorted(found.values(),
-                  key=lambda r: (-r["backup_mtime"], r["item"].get("title", "").lower()))
+            if iid and iid not in current and iid not in known:
+                entries.append({"item": item, "removed_at": mtime})
+                known.add(iid)
+    if not _write_removed(entries):
+        return
+    if _read_removed_file(_removed_file()) is None:
+        return
+    try:
+        shutil.rmtree(legacy)
+        log.info("wishlist_store: moved %d removed item(s) from the old backups "
+                 "into %s and deleted %s", len(entries), REMOVED_FILENAME, legacy.name)
+    except OSError as e:
+        log.warning("wishlist_store: could not delete %s: %s", legacy, e)
 
 
 def restore_items(items: list) -> int:
-    """Put items (dicts from get_deleted_from_backups) back, keeping their
+    """Put items (item dicts from get_removed_items()) back, keeping their
     original ids and details, appended to the bottom of the priority list.
     Items whose id is already present are skipped. Returns the number
     restored."""
@@ -439,8 +494,8 @@ def restore_items(items: list) -> int:
 def _save(data: dict) -> bool:
     """Atomic write: temp file + os.replace(). Returns True on success,
     False if wishlist_path isn't configured or the write failed for any
-    reason (never raises). The previous file is snapshotted into
-    wishlist_backups/ first."""
+    reason (never raises). Items leaving the wishlist are recorded in the
+    removed-items file first (_record_removals)."""
     root = _wishlist_root()
     if not root:
         log.warning("wishlist_store: wishlist_path not configured — cannot save")
@@ -454,7 +509,9 @@ def _save(data: dict) -> bool:
     path = root / WISHLIST_FILENAME
     # Unique temp name: two machines saving at once must not share one file.
     tmp  = path.with_name(f".{WISHLIST_FILENAME}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-    _snapshot_before_write(path)
+    old = _load_for_write() if path.exists() else _empty_data()
+    if old is not None:
+        _record_removals(old["items"], data.get("items") or [])
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
@@ -629,8 +686,8 @@ def remove_item(item_id: str) -> bool:
     """Delete an item. Does NOT touch ignored_matches rows referencing it
     — a harmless orphan (never looked up again once the item is gone) is
     simpler and safer than trying to prune in lockstep across a shared
-    file two machines might be editing. The previous file state is kept in
-    wishlist_backups/, so the item can be brought back via restore_items()."""
+    file two machines might be editing. The item goes into the
+    removed-items file, so it can be brought back via restore_items()."""
     removed = {"ok": False}
 
     def _apply(data):

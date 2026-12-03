@@ -253,7 +253,8 @@ def merge_renamed_game(old_id: int, new_id: int) -> None:
     original row — and everything attached to it (playtime, favorites,
     collections, tags, installs, trackers, metadata) — and move the new
     name/path onto it. The duplicate row is deleted; its freshly scanned
-    addons move over. NAS version info is re-applied by the caller (so the
+    addons move over, and so does its metadata when the old row never matched
+    anything. NAS version info is re-applied by the caller (so the
     "manual until the file changes" rule sees the new name).
     """
     with get_connection() as conn:
@@ -263,6 +264,19 @@ def merge_renamed_game(old_id: int, new_id: int) -> None:
             return
         conn.execute("DELETE FROM game_addons WHERE game_id=?", (old_id,))
         conn.execute("UPDATE game_addons SET game_id=? WHERE game_id=?", (old_id, new_id))
+        # The old name never matched anything (e.g. "FF3_AFFEGD_00_trim") but
+        # the new one did: keep the new match (art, description, trailer,
+        # genre tags) rather than dropping it with the duplicate row.
+        om = conn.execute("""SELECT sgdb_id, igdb_id, steam_app_id, user_edited
+                             FROM metadata WHERE game_id=?""", (old_id,)).fetchone()
+        old_unmatched = om is None or not (om["sgdb_id"] or om["igdb_id"] or om["steam_app_id"]
+                                           or om["user_edited"])
+        has_new = conn.execute("SELECT 1 FROM metadata WHERE game_id=?", (new_id,)).fetchone()
+        if old_unmatched and has_new:
+            conn.execute("DELETE FROM metadata WHERE game_id=?", (old_id,))
+            conn.execute("UPDATE metadata SET game_id=? WHERE game_id=?", (old_id, new_id))
+            conn.execute("""INSERT OR IGNORE INTO game_tags (game_id, tag_id)
+                            SELECT ?, tag_id FROM game_tags WHERE game_id=?""", (old_id, new_id))
         conn.execute("DELETE FROM games WHERE id=?", (new_id,))
         install_tag = old["install_tag"] if old["install_tag_override"] else new["install_tag"]
         conn.execute("""

@@ -93,5 +93,83 @@ with db.get_connection() as c:
               "ON CONFLICT(game_id) DO UPDATE SET playtime_minutes = 5", (ce2,))
 sr.scan_and_reconcile(str(nas))
 check("duplicate with its own user data is left alone", gid("Celeste Farewell") == ce2 and db.get_game(ce) is not None)
+
+# a game that IS one archive file, renamed: "FF3_AFFEGD_00_trim.rar" → "Final Fantasy III.rar"
+ds = nas / "DS"; ds.mkdir()
+db.upsert_category("DS", "DS"); db.set_category_platform("DS", "ds")
+(ds / "FF3_AFFEGD_00_trim.rar").write_bytes(b"f" * 3333)
+(ds / "Mario Kart DS.rar").write_bytes(b"m" * 4444)
+sr.scan_and_reconcile(str(nas)); ff = gid("FF3_AFFEGD_00_trim")
+print("  DS nas_path:", db.get_game(ff)["nas_path"])
+with db.get_connection() as c:
+    c.execute("INSERT INTO game_state(game_id, playtime_minutes) VALUES(?, 12) "
+              "ON CONFLICT(game_id) DO UPDATE SET playtime_minutes = 12", (ff,))
+(ds / "FF3_AFFEGD_00_trim.rar").rename(ds / "Final Fantasy III.rar")
+sr.scan_and_reconcile(str(nas))
+check("renamed archive file keeps its tile", gid("Final Fantasy III") == ff and gid("FF3_AFFEGD_00_trim") is None)
+check("…and its playtime", db.get_game(ff)["playtime_minutes"] == 12)
+# a different archive game of another size replacing one is not merged
+(ds / "Mario Kart DS.rar").unlink(); (ds / "Zelda Phantom Hourglass.rar").write_bytes(b"z" * 5555)
+sr.scan_and_reconcile(str(nas))
+check("different archive (other size) is a new game", gid("Zelda Phantom Hourglass") not in ids.values()
+      and gid("Zelda Phantom Hourglass") != ff)
+
+# earlier duplicate where only the NEW tile got metadata: the merge keeps it
+(ds / "FF4_XYZ_trim.rar").write_bytes(b"4" * 6666)
+sr.scan_and_reconcile(str(nas)); ff4 = gid("FF4_XYZ_trim")
+(ds / "FF4_XYZ_trim.rar").rename(ds / "Final Fantasy IV.rar")
+sr._renames_by_contents = lambda *a: []
+sr.scan_and_reconcile(str(nas)); sr._renames_by_contents = real
+dup = gid("Final Fantasy IV")
+db.upsert_metadata(dup, {"title": "Final Fantasy IV", "sgdb_id": 4, "cover_url": "ff4.png", "genres": ["RPG"]})
+db.upsert_metadata(ff4, {"title": "FF4 XYZ trim"})          # never matched anything
+sr.scan_and_reconcile(str(nas))
+g = db.get_game(ff4)
+check("duplicate folded into the original", gid("Final Fantasy IV") == ff4 and db.get_game(dup) is None)
+check("…keeping the renamed copy's metadata", (g["title"], g["cover_url"], g["sgdb_id"]) == ("Final Fantasy IV", "ff4.png", 4))
+# but an original that DID match keeps its own metadata
+(ds / "Chrono Trigger.rar").write_bytes(b"c" * 7777)
+sr.scan_and_reconcile(str(nas)); ct = gid("Chrono Trigger")
+db.upsert_metadata(ct, {"title": "Chrono Trigger", "sgdb_id": 7, "cover_url": "ct.png"})
+(ds / "Chrono Trigger.rar").rename(ds / "Chrono Trigger (USA).rar")
+sr.scan_and_reconcile(str(nas))
+check("matched original keeps its own metadata", gid("Chrono Trigger (USA)") == ct and db.get_game(ct)["cover_url"] == "ct.png")
+
+# A flat folder (every game loose in DS/, no subfolders), several renamed in
+# one go while another game is added and one removed: each rename still
+# finds its own original by size.
+flat = {"FF4_A_trim": 11111, "CT_B_trim": 22222, "DQ4_C_trim": 33333, "DQ5_D_trim": 44444,
+        "MK_E_trim": 55555, "NSMB_F_trim": 66666, "Zelda_G_trim": 77777, "Pkmn_H_trim": 88888}
+for n, size in flat.items():
+    (ds / f"{n}.rar").write_bytes(b"d" * size)
+sr.scan_and_reconcile(str(nas)); before = {n: gid(n) for n in flat}
+renames = {"FF4_A_trim": "Final Fantasy IV DS", "CT_B_trim": "Chrono Trigger DS",
+           "DQ4_C_trim": "Dragon Quest IV", "DQ5_D_trim": "Dragon Quest V"}
+for o, n in renames.items():
+    (ds / f"{o}.rar").rename(ds / f"{n}.rar")
+(ds / "Pkmn_H_trim.rar").unlink()                          # one removed
+(ds / "Kirby Super Star.rar").write_bytes(b"k" * 99999)     # one added
+r = sr.scan_and_reconcile(str(nas))
+check("4 renames at once in a flat folder all kept their tiles",
+      all(gid(n) == before[o] for o, n in renames.items()))
+check("…and the old names are gone", not any(gid(o) for o in renames))
+check("the added game is new, the removed one is flagged missing",
+      gid("Kirby Super Star") not in before.values() and db.get_game(before["Pkmn_H_trim"])["missing_from_nas"])
+check("untouched games unchanged", all(gid(n) == before[n] for n in ("MK_E_trim", "NSMB_F_trim", "Zelda_G_trim")))
+# two renamed in one go with the exact same size: can't tell which is which → left alone
+(ds / "Twin_1.rar").write_bytes(b"t" * 12345); (ds / "Twin_2.rar").write_bytes(b"u" * 12345)
+sr.scan_and_reconcile(str(nas)); t1, t2 = gid("Twin_1"), gid("Twin_2")
+(ds / "Twin_1.rar").rename(ds / "Game One.rar"); (ds / "Twin_2.rar").rename(ds / "Game Two.rar")
+sr.scan_and_reconcile(str(nas))
+check("identical sizes renamed together: left as new tiles (no guessing)",
+      gid("Game One") not in (t1, t2) and gid("Game Two") not in (t1, t2))
+
+# reorganising: a loose archive moved into its own folder AND renamed
+(ds / "DQ6_X_trim.rar").write_bytes(b"q" * 13579)
+sr.scan_and_reconcile(str(nas)); dq6 = gid("DQ6_X_trim")
+(ds / "Dragon Quest" / "Dragon Quest VI").mkdir(parents=True)
+(ds / "DQ6_X_trim.rar").rename(ds / "Dragon Quest" / "Dragon Quest VI" / "Dragon Quest VI.rar")
+sr.scan_and_reconcile(str(nas))
+check("moved into a series folder and renamed: same tile", gid("Dragon Quest VI") == dq6)
 print("ALL PASS" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)

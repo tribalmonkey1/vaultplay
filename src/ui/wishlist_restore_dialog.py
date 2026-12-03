@@ -1,10 +1,10 @@
 """
 ui/wishlist_restore_dialog.py — Bring back removed wishlist items
 
-Diffs the automatic wishlist backups (wishlist_store.list_backups()) against
-the live wishlist and shows a tile for every item that exists in a backup but
-no longer in the wishlist. Tick the ones to bring back; they're re-added with
-their original details/cover, at the bottom of the priority list.
+Shows a tile for every item that left the wishlist and is still kept
+(wishlist_store.get_removed_items(): 30 days, and always the 20 most recent).
+Tick the ones to bring back; they're re-added with their original
+details/cover, at the bottom of the priority list.
 """
 
 import datetime
@@ -12,15 +12,15 @@ import logging
 
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QFrame, QWidget,
-    QScrollArea, QComboBox, QCheckBox, QGridLayout, QMessageBox
+    QScrollArea, QCheckBox, QGridLayout, QMessageBox
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QRunnable, QThreadPool, pyqtSlot, QObject
-from PyQt6.QtGui import QPixmap, QFont
+from PyQt6.QtGui import QPixmap, QFont, QPainter
 
 import metadata as meta_mod
 import wishlist_store
 from ui.style import COLORS, accent_button_style
-from ui.widgets import scope_transparent
+from ui.tile_paint import TILE_PAD, crop_cover, paint_tile_body, paint_tile_border
 
 log = logging.getLogger(__name__)
 
@@ -53,60 +53,56 @@ class _CoverLoader(QRunnable):
 
 
 class _RestoreTile(QFrame):
+    """A wishlist entry found in a backup: painted like the library tiles
+    (ui/tile_paint.py), with a checkbox and the backup date in the footer.
+    Click anywhere to tick it; ticked = gold outline."""
     toggled = pyqtSignal()
+    FOOTER_H = 62
 
     def __init__(self, record: dict, parent=None):
         super().__init__(parent)
         self.item = record["item"]
-        cover_h = int(TILE_W * 1.5)
-        self.setFixedSize(TILE_W, cover_h + 62)
+        self._cover_h = int(TILE_W * 1.5)
+        self.setFixedSize(TILE_W, self._cover_h + self.FOOTER_H)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._style(False)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(0)
-
-        self.cover = QLabel("🌟")
-        self.cover.setFixedSize(TILE_W, cover_h)
-        self.cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cover.setFont(QFont("DM Sans", 20))
-        self.cover.setStyleSheet(
-            f"background: {COLORS['surface2']}; color: {COLORS['text_muted']}; border: none;")
-        lay.addWidget(self.cover)
-
-        foot = QWidget()
-        scope_transparent(foot, border=True)
-        fl = QVBoxLayout(foot)
-        fl.setContentsMargins(8, 6, 8, 6)
-        fl.setSpacing(2)
-
-        self.check = QCheckBox()
+        self.setObjectName("restoreTile")
+        self.setStyleSheet("#restoreTile { background: transparent; border: none; }")
+        self._cover_pix = None
+        self._hover = False
         title = self.item.get("title") or "(untitled)"
+        self._title = title
+
+        self.check = QCheckBox(self)
         self.check.setText(
-            self.check.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, TILE_W - 40))
+            self.check.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight,
+                                                TILE_W - 2 * TILE_PAD - 24))
         self.check.setToolTip(title)
-        self.check.setStyleSheet(f"color: {COLORS['text']}; background: transparent;")
+        self.check.setStyleSheet(f"QCheckBox {{ color: {COLORS['text']}; background: transparent; }}")
         self.check.toggled.connect(self._on_check)
-        fl.addWidget(self.check)
 
         when = ""
-        if record.get("backup_mtime"):
-            when = datetime.datetime.fromtimestamp(record["backup_mtime"]).strftime("%b %d")
-        sub = QLabel(f"in backup {when}" if when else "")
-        sub.setFont(QFont("DM Mono", 8))
-        sub.setStyleSheet(f"color: {COLORS['text_muted']}; background: transparent;")
-        fl.addWidget(sub)
-        lay.addWidget(foot)
+        if record.get("removed_at"):
+            fmt = lambda ts: datetime.datetime.fromtimestamp(ts).strftime("%b %d")
+            when = f"removed {fmt(record['removed_at'])}"
+            until = record.get("kept_until")
+            when += f"\nuntil {fmt(until)}" if until else "\nkept (recent)"
+        self.sub = QLabel(when, self)
+        self.sub.setToolTip("Removed items are kept for 30 days, and the 20 most "
+                            "recently removed are always kept.")
+        self.sub.setFont(QFont("DM Mono", 8))
+        self.sub.setStyleSheet(f"QLabel {{ color: {COLORS['text_muted']}; background: transparent; }}")
 
-    def _style(self, on: bool):
-        border = COLORS["accent"] if on else COLORS["border"]
-        self.setStyleSheet(f"""
-            QFrame {{ background: {COLORS['surface']}; border: 2px solid {border};
-                      border-radius: 10px; }}""")
+        # footer content, vertically centred in the strip under the cover
+        self.check.adjustSize()
+        self.sub.adjustSize()
+        block = self.check.height() + (2 + self.sub.height() if self.sub.text() else 0)
+        top = self._cover_h + (self.FOOTER_H - block) // 2
+        self.check.setGeometry(TILE_PAD - 2, top, TILE_W - 2 * TILE_PAD + 4, self.check.height())
+        self.sub.move(TILE_PAD, top + self.check.height() + 2)
+        self.sub.setVisible(bool(self.sub.text()))
 
     def _on_check(self, on: bool):
-        self._style(on)
+        self.update()
         self.toggled.emit()
 
     def is_checked(self) -> bool:
@@ -119,13 +115,24 @@ class _RestoreTile(QFrame):
         pix = QPixmap(path)
         if pix.isNull():
             return
-        h = int(TILE_W * 1.5)
-        s = pix.scaled(TILE_W, h, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                       Qt.TransformationMode.SmoothTransformation)
-        s = s.copy(max(0, (s.width() - TILE_W) // 2), max(0, (s.height() - h) // 2), TILE_W, h)
-        self.cover.setPixmap(s)
-        self.cover.setText("")
-        self.cover.setStyleSheet("background: transparent; border: none;")
+        self._cover_pix = crop_cover(pix, TILE_W, self._cover_h)
+        self.update()
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        paint_tile_body(p, self.rect(), self._cover_h, self._cover_pix, self._title)
+        paint_tile_border(p, self.rect(), selected=self.check.isChecked(), hover=self._hover)
+        p.end()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -156,23 +163,13 @@ class WishlistRestoreDialog(QDialog):
         t = QLabel("Restore removed items")
         t.setFont(QFont("Rajdhani", 18, QFont.Weight.Bold))
         hl.addWidget(t)
-        sub = QLabel("Items below are in a backup but no longer in your wishlist. "
-                     "Tick the ones to bring back.")
+        sub = QLabel("Items removed from your wishlist are kept here for 30 days "
+                     "(the 20 most recent are always kept). Tick the ones to bring back.")
         sub.setWordWrap(True)
         sub.setFont(QFont("DM Sans", 11))
         sub.setStyleSheet(f"color: {COLORS['text_muted']};")
         hl.addWidget(sub)
 
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Compare against:"))
-        self.combo = QComboBox()
-        self.combo.addItem("All backups (combined)", None)
-        for b in wishlist_store.list_backups():
-            when = datetime.datetime.fromtimestamp(b["mtime"]).strftime("%b %d, %Y  %H:%M")
-            self.combo.addItem(f"{when} — {b['count']} items", b["path"])
-        self.combo.currentIndexChanged.connect(self._populate)
-        row.addWidget(self.combo, 1)
-        hl.addLayout(row)
         root.addWidget(hdr)
 
         self.scroll = QScrollArea()
@@ -192,8 +189,10 @@ class WishlistRestoreDialog(QDialog):
         root.addWidget(self.empty)
 
         footer = QWidget()
+        footer.setObjectName("restoreFooter")
         footer.setStyleSheet(
-            f"background: {COLORS['surface']}; border-top: 1px solid {COLORS['border']};")
+            f"#restoreFooter {{ background: {COLORS['surface']};"
+            f" border-top: 1px solid {COLORS['border']}; }}")
         fl = QHBoxLayout(footer)
         fl.setContentsMargins(24, 12, 24, 12)
         self.all_btn = QPushButton("Select all")
@@ -222,7 +221,7 @@ class WishlistRestoreDialog(QDialog):
         for t in self._tiles:
             t.deleteLater()
         self._tiles = []
-        records = wishlist_store.get_deleted_from_backups(self.combo.currentData())
+        records = wishlist_store.get_removed_items()
         gen = self._gen
         for i, rec in enumerate(records):
             tile = _RestoreTile(rec)
@@ -240,10 +239,8 @@ class WishlistRestoreDialog(QDialog):
         self.scroll.setVisible(has)
         self.empty.setVisible(not has)
         if not has:
-            self.empty.setText(
-                "Nothing to restore — every item in the backups is already on your wishlist."
-                if self.combo.count() > 1 else
-                "No backups yet. Backups are created automatically each time the wishlist changes.")
+            self.empty.setText("Nothing to restore — no items have been removed from "
+                               "your wishlist in the last 30 days.")
         self.all_btn.setEnabled(has)
         self._update_footer()
 

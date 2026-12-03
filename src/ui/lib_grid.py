@@ -10,7 +10,7 @@ from PyQt6.QtGui import QPixmap
 import db
 from ui.game_tile import GameTile
 from ui.game_tile import CoverImageLoader
-from ui.game_tile import TILE_WIDTHS
+from ui.game_tile import TILE_WIDTHS, FOOTER_H
 from ui.game_tile import _build_cover_pixmap
 log = logging.getLogger(__name__)
 
@@ -72,7 +72,7 @@ class LibraryGridMixin:
 
         tile_size   = db.get_setting("tile_size", "medium")
         self._tile_w = TILE_WIDTHS.get(tile_size, 160)
-        self._tile_h = int(self._tile_w * 1.5) + 32
+        self._tile_h = int(self._tile_w * 1.5) + FOOTER_H
         self._row_h  = self._tile_h + self.ROW_SPACING
 
         if self._pool_tile_w is not None and self._pool_tile_w != self._tile_w:

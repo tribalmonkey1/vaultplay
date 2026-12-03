@@ -8,18 +8,19 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QLabel, QFrame, QMessageBox
+    QLabel, QFrame, QMessageBox
 )
 from PyQt6.QtCore import (
     Qt, pyqtSignal, QTimer, QRunnable, pyqtSlot, QObject, QPoint
 )
 from PyQt6.QtGui import (QPixmap,
-    QFont
+    QFont, QFontMetrics, QPainter, QColor
 )
 import db
 import gamematch
 import metadata as meta_mod
 from ui.style import COLORS, tooltip_css, menu_style, preselect_first_action
+from ui.tile_paint import TILE_PAD, paint_tile_body, paint_tile_border
 log = logging.getLogger(__name__)
 
 
@@ -61,6 +62,11 @@ class CoverImageLoader(QRunnable):
 @lru_cache(maxsize=50000)
 def _group_key(title: str) -> str:
     return gamematch.group_key(title)
+
+
+# Footer under the cover art (the title strip). The grid sizes rows from this.
+FOOTER_H = 36
+_PAD = TILE_PAD   # title inset left/right
 
 
 class GameTile(QFrame):
@@ -160,54 +166,29 @@ class GameTile(QFrame):
         self._focused = False
 
         cover_h = int(tile_width * 1.5)
-        tile_h  = cover_h + 32   # cover + footer (8px top + ~14px label + 10px bottom)
+        tile_h  = cover_h + FOOTER_H
+        self._cover_h = cover_h
 
         self.setFixedSize(tile_width, tile_h)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.DefaultContextMenu)
+        self.setMouseTracking(True)
 
-        self.setStyleSheet(f"""
-            QFrame {{
-                background: {COLORS['surface']};
-                border: 1px solid {COLORS['border']};
-                border-radius: 10px;
-            }}
-        """)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-
-        # Cover — flat placeholder, no QPainter, no hashlib
-        self.cover_label = QLabel()
-        self.cover_label.setFixedSize(tile_width, cover_h)
-        self.cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cover_label.setStyleSheet(
-            f"background: {COLORS['surface2']}; border: none;"
-        )
-        self._has_cover = False   # tracks whether cover_label currently shows a
-                                   # real cover vs. the placeholder — lets
-                                   # _apply_game() skip setStyleSheet() (a real
-                                   # Qt CSS re-parse) on rebinds that never had
-                                   # one loaded in the first place
-        layout.addWidget(self.cover_label)
-
-        # Footer
-        footer = QWidget()
-        footer.setStyleSheet(f"background: {COLORS['surface']}; border: none;")
-        footer_layout = QVBoxLayout(footer)
-        footer_layout.setContentsMargins(10, 8, 10, 10)
-        footer_layout.setSpacing(0)
-
-        self.title_label = QLabel()
-        self.title_label.setFont(QFont("DM Sans", 10, QFont.Weight.Medium))
-        self.title_label.setStyleSheet(
-            f"QLabel {{ color: {COLORS['text']}; background: transparent; }}"
-            + tooltip_css()
-        )
-        self.title_label.setFixedWidth(tile_width - 20)
-        footer_layout.addWidget(self.title_label)
-        layout.addWidget(footer)
+        # The tile is painted in one go (paintEvent): one rounded shape clips
+        # the cover and the footer, the border is drawn last on top — so the
+        # art, the title strip and the outline always line up. The stylesheet
+        # is scoped to this widget only (an unscoped QFrame rule would also
+        # hit every QLabel badge inside it).
+        self.setObjectName("gameTile")
+        self.setStyleSheet("#gameTile { background: transparent; border: none; }"
+                           + tooltip_css())
+        self._title_font = QFont("DM Sans", 10, QFont.Weight.Medium)
+        self._ph_font = QFont("DM Sans", 11, QFont.Weight.DemiBold)
+        self._title = ""
+        self._title_elided = ""
+        self._cover_pix: Optional[QPixmap] = None
+        self._has_cover = False
+        self._hover = False
 
         # ── Badge overlays ────────────────────────────────────────────────────
         # Created once and reused across rebinds — toggled via show()/hide()
@@ -337,14 +318,13 @@ class GameTile(QFrame):
                               or any(v[2] for v in variants))
 
         title = game["title"] or game["display_name"] or game["folder_name"]
-        elided = self.title_label.fontMetrics().elidedText(
-            title, Qt.TextElideMode.ElideRight, self.tile_width - 20
-        )
-        self.title_label.setText(elided)
+        self._title = title
+        self._title_elided = QFontMetrics(self._title_font).elidedText(
+            title, Qt.TextElideMode.ElideRight, self.tile_width - 2 * _PAD)
         tip = title
         if len(variants) > 1:
             tip += "\nAvailable on: " + " · ".join(v[1] for v in variants)
-        self.title_label.setToolTip(tip)
+        self.setToolTip(tip)
 
         self.badge_installed.setVisible(self._is_installed)
         missing = bool(_safe_get(game, "missing_from_nas", 0))
@@ -359,7 +339,7 @@ class GameTile(QFrame):
                                                   self.tile_width - 32))
             self.badge_copy.setToolTip(label)
             self.badge_copy.adjustSize()
-            cover_h = self.cover_label.height()
+            cover_h = self._cover_h
             self.badge_copy.move(self.tile_width - self.badge_copy.width() - 8,
                                  cover_h - 26 - self.badge_copy.height() - 6)
             self.badge_copy.show()
@@ -384,12 +364,10 @@ class GameTile(QFrame):
         # previously occupied this pooled tile must never show, even briefly.
         # Only touch styling if this tile actually had a real cover showing;
         # a tile that was already on the placeholder needs no CSS re-parse.
-        if self._has_cover:
-            self.cover_label.setPixmap(QPixmap())
-            self.cover_label.setStyleSheet(
-                f"background: {COLORS['surface2']}; border: none;"
-            )
-            self._has_cover = False
+        self._cover_pix = None
+        self._has_cover = False
+        self._hover = self.underMouse()
+        self.update()
 
         # Defensive reset — a pooled tile should never carry a stale
         # in-progress drag/press state from whatever game it was last bound
@@ -429,20 +407,31 @@ class GameTile(QFrame):
         self._restyle()
 
     def _restyle(self):
-        """Single place that builds this tile's border/background from the
-        combination of selected + focused state."""
-        if self._selected or self._focused:
-            border = f"2px solid {COLORS['accent']}"
-        else:
-            border = f"1px solid {COLORS['border']}"
-        bg = "rgba(232,199,106,0.10)" if self._focused else COLORS['surface']
-        self.setStyleSheet(f"""
-            QFrame {{
-                background: {bg};
-                border: {border};
-                border-radius: 10px;
-            }}
-        """)
+        """Selected / focused / hovered all change only what paintEvent draws."""
+        self.update()
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        footer = paint_tile_body(p, self.rect(), self._cover_h, self._cover_pix,
+                                 self._title, focused=self._focused)
+        p.setFont(self._title_font)
+        p.setPen(QColor(COLORS["text"]))
+        p.drawText(footer.adjusted(_PAD, 0, -_PAD, 0),
+                   int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                   self._title_elided)
+        paint_tile_border(p, self.rect(), selected=self._selected,
+                          focused=self._focused, hover=self._hover)
+        p.end()
 
     def set_cover_pixmap(self, pixmap: QPixmap):
         """
@@ -451,10 +440,9 @@ class GameTile(QFrame):
         game_id, so a tile revisited while scrolling back and forth never
         re-decodes or re-scales the image — this just swaps a pixmap in.
         """
-        self.cover_label.setPixmap(pixmap)
-        if not self._has_cover:
-            self.cover_label.setStyleSheet("background: transparent; border: none;")
-            self._has_cover = True
+        self._cover_pix = pixmap if pixmap is not None and not pixmap.isNull() else None
+        self._has_cover = self._cover_pix is not None
+        self.update()
 
     def set_drag_enabled(self, enabled: bool):
         """

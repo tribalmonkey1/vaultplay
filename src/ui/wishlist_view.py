@@ -41,13 +41,14 @@ from PyQt6.QtWidgets import (
     QFrame, QMenu, QMessageBox
 )
 from PyQt6.QtCore import (
-    Qt, pyqtSignal, QTimer, QRunnable, QThreadPool, pyqtSlot, QObject, QPoint
+    Qt, pyqtSignal, QTimer, QRunnable, QThreadPool, pyqtSlot, QObject, QPoint, QRectF
 )
-from PyQt6.QtGui import QPixmap, QFont
+from PyQt6.QtGui import QPixmap, QFont, QFontMetrics, QPainter, QColor
 
 import metadata as meta_mod
 import wishlist_store
-from ui.style import COLORS, accent_button_style
+from ui.style import COLORS, accent_button_style, tooltip_css
+from ui.tile_paint import TILE_PAD, paint_tile_body, paint_tile_border
 from ui.grid_reorder import (ReorderCanvas, drop_index_at, move_item,
                              paint_insert_line, start_tile_drag)
 from ui.wishlist_dialog import WishlistItemDialog
@@ -111,85 +112,79 @@ class WishlistTile(QFrame):
 
         cover_h = int(tile_width * 1.5)
         tile_h  = cover_h + 44
+        self._cover_h = cover_h
 
         self.setFixedSize(tile_width, tile_h)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.DefaultContextMenu)
-        self.setStyleSheet(f"""
-            QFrame {{
-                background: {COLORS['surface']};
-                border: 1px solid {COLORS['border']};
-                border-radius: 10px;
-            }}
-        """)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-
-        self.cover_label = QLabel("🌟")
-        self.cover_label.setFixedSize(tile_width, cover_h)
-        self.cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cover_label.setFont(QFont("DM Sans", 22))
-        self.cover_label.setStyleSheet(
-            f"background: {COLORS['surface2']}; color: {COLORS['text_muted']}; border: none;")
-        layout.addWidget(self.cover_label)
-
-        footer = QWidget()
-        footer.setStyleSheet(f"background: {COLORS['surface']}; border: none;")
-        footer_l = QVBoxLayout(footer)
-        footer_l.setContentsMargins(10, 8, 10, 10)
-        footer_l.setSpacing(4)
-
-        self.title_label = QLabel()
-        self.title_label.setFont(QFont("DM Sans", 10, QFont.Weight.Medium))
-        self.title_label.setStyleSheet(f"color: {COLORS['text']}; background: transparent;")
-        self.title_label.setFixedWidth(tile_width - 20)
-        footer_l.addWidget(self.title_label)
-
-        self.release_chip = QLabel()
-        self.release_chip.setFont(QFont("DM Mono", 8))
-        self.release_chip.setStyleSheet(f"""
-            color: {COLORS['accent']};
-            background: rgba(232,199,106,0.10);
-            border-radius: 4px;
-            padding: 1px 5px;
-        """)
-        self.release_chip.setFixedWidth(tile_width - 20)
-        chip_row = QHBoxLayout()
-        chip_row.setContentsMargins(0, 0, 0, 0)
-        chip_row.addWidget(self.release_chip)
-        chip_row.addStretch()
-        footer_l.addLayout(chip_row)
-        self.release_chip.hide()
-
-        layout.addWidget(footer)
+        # Painted like a library tile (ui/tile_paint.py); stylesheet scoped
+        # to this widget so it can't leak onto anything inside it.
+        self.setObjectName("wishlistTile")
+        self.setStyleSheet("#wishlistTile { background: transparent; border: none; }"
+                           + tooltip_css())
+        self._title_font = QFont("DM Sans", 10, QFont.Weight.Medium)
+        self._chip_font = QFont("DM Mono", 8)
+        self._title = self._title_elided = self._chip = ""
+        self._cover_pix: Optional[QPixmap] = None
+        self._hover = False
 
         self._apply_item(item)
 
     def _apply_item(self, item: dict):
         self.item_id = item["id"]
         title = item.get("title") or "(untitled)"
-        elided = self.title_label.fontMetrics().elidedText(
-            title, Qt.TextElideMode.ElideRight, self.tile_width - 20)
-        self.title_label.setText(elided)
-        self.title_label.setToolTip(title)
-
+        self._title = title
+        self._title_elided = QFontMetrics(self._title_font).elidedText(
+            title, Qt.TextElideMode.ElideRight, self.tile_width - 2 * TILE_PAD)
         release = (item.get("release_date") or "").strip()
-        if release:
-            chip_text = f"Releases: {release}"
-            elided_chip = self.release_chip.fontMetrics().elidedText(
-                chip_text, Qt.TextElideMode.ElideRight, self.tile_width - 24)
-            self.release_chip.setText(elided_chip)
-            self.release_chip.setToolTip(chip_text)
-            self.release_chip.show()
-        else:
-            self.release_chip.hide()
+        chip_text = f"Releases: {release}" if release else ""
+        self._chip = QFontMetrics(self._chip_font).elidedText(
+            chip_text, Qt.TextElideMode.ElideRight, self.tile_width - 2 * TILE_PAD - 10)
+        self.setToolTip(title + (f"\n{chip_text}" if chip_text else ""))
+        self.update()
 
     def set_cover_pixmap(self, pixmap: QPixmap):
-        self.cover_label.setPixmap(pixmap)
-        self.cover_label.setText("")
-        self.cover_label.setStyleSheet("background: transparent; border: none;")
+        self._cover_pix = pixmap if pixmap is not None and not pixmap.isNull() else None
+        self.update()
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        footer = paint_tile_body(p, self.rect(), self._cover_h, self._cover_pix, self._title)
+        inner = footer.adjusted(TILE_PAD, 0, -TILE_PAD, 0)
+        p.setFont(self._title_font)
+        p.setPen(QColor(COLORS["text"]))
+        if self._chip:
+            # title on top, release chip under it
+            title_h = QFontMetrics(self._title_font).height()
+            fm = QFontMetrics(self._chip_font)
+            chip_h = fm.height() + 4
+            top = footer.top() + (footer.height() - title_h - 4 - chip_h) / 2
+            p.drawText(QRectF(inner.left(), top, inner.width(), title_h),
+                       int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                       self._title_elided)
+            chip = QRectF(inner.left(), top + title_h + 4,
+                          fm.horizontalAdvance(self._chip) + 10, chip_h)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(232, 199, 106, 26))
+            p.drawRoundedRect(chip, 4, 4)
+            p.setFont(self._chip_font)
+            p.setPen(QColor(COLORS["accent"]))
+            p.drawText(chip, int(Qt.AlignmentFlag.AlignCenter), self._chip)
+        else:
+            p.drawText(inner, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                       self._title_elided)
+        paint_tile_border(p, self.rect(), hover=self._hover)
+        p.end()
 
     # ── Click vs. drag ────────────────────────────────────────────────────────
 

@@ -128,11 +128,24 @@ def _title_key(folder_name: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", t).strip()
 
 
+_ARCHIVE_EXTS = (".rar", ".7z", ".zip")
+
+
+def _is_archive_file(g) -> bool:
+    """The game is a single archive file itself (not a folder holding one)."""
+    p = (g["nas_path"] or "").lower()
+    return p.endswith(_ARCHIVE_EXTS) or bool(re.search(r"\.(7z|zip|r\d\d)\.\d{3}$|\.part\d+\.rar$", p))
+
+
 def _renames_by_contents(gone: dict, fresh: dict, taken_old: set, taken_new: set) -> list:
     """Vanished/new pairs in the same category whose CONTENTS are unchanged:
-      - the same main archive name and the same total size, or
-      - (no archive, e.g. a single ROM / .xci) the same size and a similar
-        name (≥ 0.5) — sizes alone repeat too often (cartridge ROMs).
+      - a folder: the same main archive name and the same total size;
+      - a game that IS one archive file, renamed ("FF3_AFFEGD_00_trim.rar" →
+        "Final Fantasy III.rar") or moved into a folder of its own (and maybe
+        renamed too): the same exact size — compressed files practically never
+        share an exact byte size;
+      - a lone uncompressed file (ROM, .xci, .iso): the same size and a
+        similar name (≥ 0.5) — those sizes repeat (cartridge ROMs).
     A pair counts only when each side has exactly one such partner."""
     import gamematch
     olds = [g for gs in gone.values() for g in gs if id(g) not in taken_old]
@@ -144,6 +157,8 @@ def _renames_by_contents(gone: dict, fresh: dict, taken_old: set, taken_new: set
         size = o["size_bytes"] or 0
         if size <= 0 or size != (n["size_bytes"] or 0):
             return False
+        if _is_archive_file(o) or _is_archive_file(n):
+            return True          # renamed archive, or one moved into its own folder
         oa, na = (o["archive_name"] or "").lower(), (n["archive_name"] or "").lower()
         if oa and na:
             return oa == na
