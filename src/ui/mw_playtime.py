@@ -12,7 +12,7 @@ from PyQt6.QtGui import QPixmap
 import db
 import playtime as playtime_mod
 import save_backup
-from ui.game_tile import ImageLoader as _CoverImageLoader
+from ui.game_tile import CoverImageLoader as _CoverImageLoader
 from ui.save_backup_dialog import SaveBackupDialog
 log = logging.getLogger(__name__)
 

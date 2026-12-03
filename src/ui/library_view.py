@@ -113,7 +113,7 @@ class LibraryView(LibrarySortFilterMixin, LibraryCollectionsMixin, LibraryGridMi
         # within [first_index, last_index] (viewport + buffer) exist here.
         self._tiles: dict[int, GameTile] = {}
         # game_id -> live GameTile, maintained in lockstep with self._tiles.
-        # ImageLoader completions arrive keyed by game_id (often in bursts —
+        # CoverImageLoader completions arrive keyed by game_id (often in bursts —
         # a whole row's worth, ~cols of them, scrolling in at once), and were
         # previously found by scanning every live tile; this makes that O(1).
         self._tiles_by_game_id: dict[int, GameTile] = {}
@@ -133,7 +133,7 @@ class LibraryView(LibrarySortFilterMixin, LibraryCollectionsMixin, LibraryGridMi
 
         # game_id -> pre-scaled, pre-cropped QPixmap sized for the CURRENT
         # tile width. Scrolling back over a game you've already seen this
-        # session skips the disk-cache lookup, the ImageLoader thread-pool
+        # session skips the disk-cache lookup, the CoverImageLoader thread-pool
         # round trip, AND the QPixmap scale/crop — this is the biggest win
         # for repeated back-and-forth scrolling. Bounded + roughly LRU via
         # _cover_cache_get()/_cover_cache_put() below so it can't grow
@@ -358,7 +358,7 @@ class LibraryView(LibrarySortFilterMixin, LibraryCollectionsMixin, LibraryGridMi
         # left open.
         self.selection_bar = QWidget()
         self.selection_bar.setFixedHeight(40)
-        self.selection_bar.setStyleSheet(f"""
+        self.selection_bar.setStyleSheet("""
             background: rgba(232,199,106,0.08);
             border-bottom: 1px solid rgba(232,199,106,0.25);
         """)

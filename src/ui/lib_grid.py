@@ -9,7 +9,7 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import QPixmap
 import db
 from ui.game_tile import GameTile
-from ui.game_tile import ImageLoader
+from ui.game_tile import CoverImageLoader
 from ui.game_tile import TILE_WIDTHS
 from ui.game_tile import _build_cover_pixmap
 log = logging.getLogger(__name__)
@@ -244,7 +244,7 @@ class LibraryGridMixin:
             else:
                 cover_url = _safe_get(game, "cover_url")
                 if cover_url:
-                    loader = ImageLoader(game["id"], cover_url)
+                    loader = CoverImageLoader(game["id"], cover_url)
                     loader.signals.loaded.connect(self._on_image_loaded)
                     self._pool.start(loader)
 
@@ -309,7 +309,7 @@ class LibraryGridMixin:
                     "SELECT cover_url FROM metadata WHERE game_id=?", (game_id,)
                 ).fetchone()
             if row and row["cover_url"]:
-                loader = ImageLoader(game_id, row["cover_url"])
+                loader = CoverImageLoader(game_id, row["cover_url"])
                 loader.signals.loaded.connect(self._on_image_loaded)
                 self._pool.start(loader)
         except Exception as e:

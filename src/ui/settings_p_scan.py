@@ -347,6 +347,11 @@ class ScanCachePageMixin:
         size_bytes = db.get_cache_size_bytes()
         cache_size_row = SettingsRow("Cache Size",
                                      scanner.format_size(size_bytes) + " currently cached")
+        prune_btn = ActionButton("Remove Unused")
+        prune_btn.setToolTip("Delete cached images nothing in the library or wishlist "
+                             "uses any more (also runs automatically once a week)")
+        prune_btn.clicked.connect(lambda: self._prune_cache(cache_size_row))
+        cache_size_row.add_control(prune_btn)
         clear_btn = ActionButton("Clear & Re-fetch", danger=True)
         clear_btn.clicked.connect(self._clear_cache)
         cache_size_row.add_control(clear_btn)
@@ -374,6 +379,23 @@ class ScanCachePageMixin:
         if nas_path and nas_path.strip() not in ("", "/"):
             # Rescan only — do NOT clear the DB (preserves blacklist etc.)
             self.rescan_requested.emit(nas_path)
+
+    def _prune_cache(self, row):
+        from PyQt6.QtWidgets import QApplication
+        from PyQt6.QtCore import Qt
+        import metadata as meta_mod
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            res = meta_mod.prune_unused_cache()
+        finally:
+            QApplication.restoreOverrideCursor()
+        size_txt = scanner.format_size(db.get_cache_size_bytes()) + " currently cached"
+        if res is None:
+            note = " — couldn't check the wishlist (is its folder reachable?), nothing removed"
+        else:
+            note = f" — removed {res[0]} unused image(s), {scanner.format_size(res[1])}"
+        if row.desc_label is not None:
+            row.desc_label.setText(size_txt + note)
 
     def _clear_cache(self):
         try:

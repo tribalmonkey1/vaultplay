@@ -270,16 +270,19 @@ class LibrarySortFilterMixin:
         # Genres are intentionally excluded — Tags gets its own dedicated
         # search in the Tags sidebar section (see Search Scope Expansion spec).
         if fs.search:
-            q = fs.search.lower()
+            # Punctuation, accents, case and spacing are ignored:
+            # "fear" finds F.E.A.R., "baldurs" finds Baldur's Gate.
+            from gamematch import search_matches
+            q = fs.search
             search_developer = db.get_setting("search_scope_developer", "true") == "true"
             search_publisher = db.get_setting("search_scope_publisher", "true") == "true"
 
             def _matches_search(g):
-                if q in (g["title"] or g["display_name"] or "").lower():
+                if search_matches(q, g["title"] or g["display_name"] or ""):
                     return True
-                if search_developer and q in (_safe_get(g, "developer") or "").lower():
+                if search_developer and search_matches(q, _safe_get(g, "developer") or ""):
                     return True
-                if search_publisher and q in (_safe_get(g, "publisher") or "").lower():
+                if search_publisher and search_matches(q, _safe_get(g, "publisher") or ""):
                     return True
                 return False
 

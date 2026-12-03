@@ -15,6 +15,7 @@ unfiltered (Windows/DOS/Mac/Linux releases are too varied to filter on).
 
 import re
 import unicodedata
+from functools import lru_cache
 from typing import Optional
 
 # canonical key -> {"igdb": IGDB platform id, "rawg": [acceptable RAWG platform names]}
@@ -315,3 +316,28 @@ def search_name_variants(name: str) -> list:
         if v and v not in out:
             out.append(v)
     return out
+
+
+# ── Library search ────────────────────────────────────────────────────────────
+
+@lru_cache(maxsize=8192)
+def search_keys(text: str) -> tuple:
+    """(spaced, compact) forms of a title or a search query, so search
+    ignores punctuation, accents and case: "F.E.A.R. 2" → ("fear 2",
+    "fear2"), "Baldur's Gate" → ("baldurs gate", "baldursgate"),
+    "Half-Life" → ("half life", "halflife"), "Pokémon" → "pokemon"."""
+    t = fold_accents(text or "").lower().replace("&", " and ")
+    t = re.sub(r"['’`.]", "", t)                 # dots/apostrophes join: F.E.A.R. → fear
+    spaced = " ".join(re.sub(r"[^a-z0-9]+", " ", t).split())
+    return spaced, spaced.replace(" ", "")
+
+
+def search_matches(query: str, text: str) -> bool:
+    """True if `query` appears in `text`, ignoring punctuation, accents,
+    case and spacing ("half life" finds "Half-Life", "fear" finds
+    "F.E.A.R.")."""
+    q_sp, q_c = search_keys(query)
+    if not q_c:
+        return False
+    t_sp, t_c = search_keys(text)
+    return q_sp in t_sp or q_c in t_c

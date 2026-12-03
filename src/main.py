@@ -48,14 +48,20 @@ except Exception:
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 LOG_DIR = _CONFIG_DIR
+# vaultplay.log is capped: 5 MB, then rolled to vaultplay.log.1 … .3 (≈20 MB
+# at most). Before, it was appended to forever at DEBUG level.
+from logging.handlers import RotatingFileHandler
+_file_handler = RotatingFileHandler(LOG_DIR / "vaultplay.log", maxBytes=5 * 1024 * 1024,
+                                    backupCount=3, encoding="utf-8")
 logging.basicConfig(
     level=logging.DEBUG,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-        logging.FileHandler(LOG_DIR / "vaultplay.log", mode="a")
-    ]
+    handlers=[logging.StreamHandler(sys.stdout), _file_handler]
 )
+# One line per HTTP request (every tracker page, feed, image) is noise in the
+# log; warnings and errors from these libraries still come through.
+for _noisy in ("urllib3", "requests", "PIL", "asyncio"):
+    logging.getLogger(_noisy).setLevel(logging.INFO)
 log = logging.getLogger("vaultplay")
 
 # ── Inline debug helpers (no separate module needed) ─────────────────────────

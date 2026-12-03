@@ -42,8 +42,10 @@ class SettingsRow(QWidget):
         lbl.setStyleSheet(f"color: {COLORS['text']}; background: transparent;")
         info.addWidget(lbl)
 
+        self.desc_label = None
         if description:
             desc = QLabel(description)
+            self.desc_label = desc
             desc.setFont(QFont("DM Sans", 10))
             desc.setStyleSheet(
                 f"color: {COLORS['text_muted']}; background: transparent;")

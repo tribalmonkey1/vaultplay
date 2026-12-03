@@ -24,12 +24,12 @@ class _TagChip(QFrame):
     def __init__(self, tag_id: int, name: str, parent=None):
         super().__init__(parent)
         self.tag_id = tag_id
-        self.setStyleSheet(f"""
-            QFrame {{
+        self.setStyleSheet("""
+            QFrame {
                 background: rgba(232,199,106,0.10);
                 border: 1px solid rgba(232,199,106,0.3);
                 border-radius: 12px;
-            }}
+            }
         """)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 3, 6, 3)

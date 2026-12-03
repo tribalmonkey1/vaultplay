@@ -302,6 +302,14 @@ class MainWindow(MainWindowLibraryMixin, MainWindowUpdatesMixin, MainWindowPlayt
         # record (e.g. after a DB problem) are re-adopted automatically.
         QTimer.singleShot(1200, self._heal_orphan_installs)
 
+        # Weekly: remove cached images nothing uses any more (background)
+        def _prune():
+            import threading
+            import metadata as meta_mod
+            threading.Thread(target=meta_mod.maybe_prune_cache_weekly,
+                             name="cache-prune", daemon=True).start()
+        QTimer.singleShot(90_000, _prune)
+
         nas_path = db.get_setting("nas_path", "")
         if nas_path and nas_path.strip() not in ("", "/"):
             if db.get_setting("scan_on_launch", "true") == "true":

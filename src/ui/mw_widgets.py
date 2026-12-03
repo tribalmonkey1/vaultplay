@@ -66,12 +66,12 @@ class PlayingIndicator(QWidget):
         self._game_id: Optional[int] = None
         self._started_at: Optional[datetime.datetime] = None
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setStyleSheet(f"""
-            QWidget {{
+        self.setStyleSheet("""
+            QWidget {
                 background: rgba(232,199,106,0.08);
                 border: 1px solid rgba(232,199,106,0.35);
                 border-radius: 8px;
-            }}
+            }
         """)
 
         layout = QHBoxLayout(self)

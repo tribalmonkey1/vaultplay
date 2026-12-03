@@ -7,6 +7,7 @@ exhaustion. HTTP connections are limited via pool adapter.
 
 
 import os
+import re
 import logging
 import datetime
 import time
@@ -118,6 +119,96 @@ def _cache_path_for_url(url: str) -> Path:
     ext = Path(url.split("?")[0]).suffix or ".jpg"
     fname = hashlib.md5(url.encode()).hexdigest() + ext
     return _cache_dir() / fname
+
+
+# ── Unused cache cleanup ───────────────────────────────────────────────────────
+
+_CACHE_NAME_RE = re.compile(r"^[0-9a-f]{32}\.[A-Za-z0-9]{1,5}$")   # our md5-named files
+CACHE_PRUNE_MIN_AGE_HOURS = 24
+
+
+def referenced_art_urls() -> Optional[set]:
+    """Every image URL something still shows: library covers, heroes, logos
+    and screenshots, and wishlist covers. None if that can't be known for
+    sure (the wishlist file is unreachable or unreadable) — then nothing
+    may be pruned."""
+    import json
+    urls = set()
+    with db.get_connection() as conn:
+        for r in conn.execute("SELECT cover_url, hero_url, logo_url, screenshots FROM metadata"):
+            urls.update(u for u in (r["cover_url"], r["hero_url"], r["logo_url"]) if u)
+            try:
+                urls.update(u for u in json.loads(r["screenshots"] or "[]") if isinstance(u, str))
+            except (ValueError, TypeError):
+                pass
+    try:
+        import wishlist_store
+        status = wishlist_store.location_status()
+        if status == "missing":
+            return None                       # NAS-hosted wishlist offline
+        if status == "ok":
+            path = wishlist_store._wishlist_file()
+            if path and path.exists():
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)       # raises → we don't know → skip
+                for it in (data.get("items") or []):
+                    if isinstance(it, dict) and it.get("cover_url"):
+                        urls.add(it["cover_url"])
+    except Exception:
+        log.info("cache cleanup skipped: the wishlist couldn't be read", exc_info=True)
+        return None
+    return urls
+
+
+def prune_unused_cache(min_age_hours: float = CACHE_PRUNE_MIN_AGE_HOURS) -> Optional[tuple]:
+    """Delete cached images nothing uses any more (e.g. the old art of a game
+    that was re-matched). Only VaultPlay's own md5-named files are touched,
+    and only ones older than min_age_hours (an image a refresh just
+    downloaded but hasn't saved yet stays). Returns (files, bytes) removed,
+    or None if skipped."""
+    import time as _time
+    referenced = referenced_art_urls()
+    if referenced is None:
+        return None
+    keep = {_cache_path_for_url(u).name for u in referenced}
+    try:
+        with db.get_connection() as conn:
+            rows = conn.execute("SELECT url, local_path FROM art_cache").fetchall()
+        keep.update(Path(r["local_path"]).name for r in rows if r["url"] in referenced)
+        stale_rows = [r["url"] for r in rows if r["url"] not in referenced]
+    except Exception:
+        log.warning("cache cleanup: art_cache unreadable — skipped", exc_info=True)
+        return None
+    cutoff = _time.time() - min_age_hours * 3600
+    files = size = 0
+    for f in _cache_dir().iterdir():
+        try:
+            if (f.is_file() and _CACHE_NAME_RE.match(f.name) and f.name not in keep
+                    and f.stat().st_mtime < cutoff):
+                sz = f.stat().st_size
+                f.unlink()
+                files += 1
+                size += sz
+        except OSError:
+            continue
+    if stale_rows:
+        with db.get_connection() as conn:
+            conn.executemany("DELETE FROM art_cache WHERE url=?", [(u,) for u in stale_rows])
+    log.info("Cache cleanup: removed %d unused image(s), %.1f MB", files, size / 1e6)
+    return files, size
+
+
+def maybe_prune_cache_weekly():
+    """Background, at most once a week (called a while after start-up)."""
+    from datetime import datetime, timedelta, timezone
+    last = db.get_setting("cache_pruned_at", "")
+    try:
+        if last and datetime.now(timezone.utc) - datetime.fromisoformat(last) < timedelta(days=7):
+            return
+    except ValueError:
+        pass
+    if prune_unused_cache() is not None:
+        db.set_setting("cache_pruned_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
 
 
 # ── Art download ───────────────────────────────────────────────────────────────

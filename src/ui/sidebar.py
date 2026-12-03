@@ -890,9 +890,11 @@ class Sidebar(QWidget):
         return True
 
     def _on_tags_search_changed(self, text: str):
-        q = text.strip().lower()
+        from gamematch import search_matches
+        q = text.strip()
         for item in self._tag_items.values():
-            item.parentWidget().setVisible(q in item.label_w.text().lower())
+            # punctuation/accents/case ignored, like the library search
+            item.parentWidget().setVisible(not q or search_matches(q, item.label_w.text()))
 
     def update_tags(self, tags: list):
         """tags: list of sqlite3.Row from db.get_all_tags() (id/name/usage_count)."""

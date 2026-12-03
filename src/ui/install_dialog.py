@@ -292,7 +292,7 @@ class InstallDialog(QDialog):
         # ── Proton / Wine version ─────────────────────────────────────────────
         tier    = game.get("protondb_tier", "") or ""
         reports = game.get("protondb_reports", 0) or 0
-        pdb_hdr = f"Proton / Wine Version"
+        pdb_hdr = "Proton / Wine Version"
         if tier:
             tier_label, _ = protondb_mod.tier_display(tier)
             pdb_hdr += f"  ·  ProtonDB: {tier_label} ({reports} reports)"
@@ -864,7 +864,7 @@ class InstallDialog(QDialog):
         self.stage_label.setStyleSheet(f"color: {COLORS['danger']}; font-weight: 600;")
         self.progress_msg.setText(msg)
         self.install_btn.setEnabled(True)
-        self.install_btn.setText(f"↓  Retry Download")
+        self.install_btn.setText("↓  Retry Download")
 
     # ── Official Proton via Steam ─────────────────────────────────────────────
 

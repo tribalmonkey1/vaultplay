@@ -38,7 +38,7 @@ class ImageSignals(QObject):
     loaded = pyqtSignal(int, str)   # game_id, local_path
 
 
-class ImageLoader(QRunnable):
+class CoverImageLoader(QRunnable):
     def __init__(self, game_id: int, url: str):
         super().__init__()
         self.game_id = game_id
@@ -53,7 +53,7 @@ class ImageLoader(QRunnable):
             if path:
                 self.signals.loaded.emit(self.game_id, path)
         except Exception as e:
-            log.debug("ImageLoader failed for %s: %s", self.url, e)
+            log.debug("CoverImageLoader failed for %s: %s", self.url, e)
 
 
 # ── Game tile ─────────────────────────────────────────────────────────────────
@@ -286,13 +286,13 @@ class GameTile(QFrame):
         self.playing_overlay = QLabel("▶  NOW PLAYING", parent=self)
         self.playing_overlay.setFont(QFont("Rajdhani", 10, QFont.Weight.Bold))
         self.playing_overlay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.playing_overlay.setStyleSheet(f"""
-            QLabel {{
+        self.playing_overlay.setStyleSheet("""
+            QLabel {
                 background: rgba(232,199,106,0.88);
                 color: #0d0f14;
                 letter-spacing: 1px;
                 padding: 5px 0;
-            }}
+            }
         """)
         self.playing_overlay.setFixedWidth(tile_width)
         self.playing_overlay.move(0, cover_h - 26)
