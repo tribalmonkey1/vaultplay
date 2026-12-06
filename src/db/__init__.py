@@ -199,6 +199,7 @@ from db.enrich import (
     fill_metadata_gaps,
     get_games_missing_details,
     get_games_missing_protondb,
+    clear_console_protondb,
     get_games_missing_steam_details,
     get_games_missing_trailer,
     get_media_gallery,

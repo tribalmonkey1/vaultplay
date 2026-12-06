@@ -182,6 +182,9 @@ def main():
     # from source (no installed launcher) and as a fallback everywhere else.
     app.setWindowIcon(_load_app_icon())
     app.setFont(QFont("DM Sans", 11))
+    # The mouse wheel scrolls pages, never a dropdown/number box under it
+    from ui import wheel_guard
+    wheel_guard.install(app)
 
     # Snapshot the DB BEFORE anything can touch it this session. Skipped if
     # a backup was already taken within the last 6 hours so rapid restarts

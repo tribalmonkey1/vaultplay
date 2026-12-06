@@ -22,7 +22,7 @@ bg3=mk("game-baldurs.gate.iii-(89470)")
 db.set_metadata_user_edited(bg3, True)
 md.sgdb_search=lambda name,key: {"id":123,"name":"Baldur's Gate 3"} if "baldurs gate iii" in name else None
 md.sgdb_get_art=lambda sid,key,style: {"cover_url":"http://x/bg3.png"} if sid==123 else {}
-md.steam_search_app_id=lambda name, also=None: 1086940 if "Baldur" in name else None
+md.steam_search_app_id=lambda name, also=None, **k: 1086940 if "Baldur" in name else None
 check("re-matched", md.fetch_metadata_for_game(bg3,"key","","","alternate"), True)
 m=M(bg3)
 check("title/ids replaced", (m["title"],m["sgdb_id"],m["steam_app_id"]), ("Baldur's Gate 3",123,1086940))

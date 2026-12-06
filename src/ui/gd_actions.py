@@ -19,6 +19,16 @@ class GameDetailActionsMixin:
 
     # ── Wishlist mode actions ────────────────────────────────────────────────
 
+    def _on_wishlist_refresh_clicked(self):
+        """Refresh Metadata for the wishlist item on this page; the page
+        reloads when it's done (MainWindow, via wishlist_enrich.hub)."""
+        if not self._wishlist_item_id:
+            return
+        import wishlist_enrich
+        if wishlist_enrich.refresh([self._wishlist_item_id]) is not None:
+            self.wishlist_refresh_btn.setEnabled(False)
+            self.wishlist_refresh_btn.setText("🔄  Refreshing…")
+
     def _on_wishlist_edit_clicked(self):
         if not self._wishlist_item_id:
             return

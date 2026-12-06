@@ -828,6 +828,7 @@ class EditMetadataDialog(QDialog):
             "title":     self.title_edit.text().strip() or self._original_title,
             "developer": self.developer_edit.text().strip(),
             "publisher": self.publisher_edit.text().strip(),
+            "release_date": self.release_date_edit.text().strip(),
         }
         dlg = TrailerPickerDialog(context_provider=ctx, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted:

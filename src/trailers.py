@@ -60,6 +60,7 @@ import subprocess
 import time
 from typing import Optional
 
+import re
 import requests
 import requests.adapters
 
@@ -495,8 +496,14 @@ def _ytdlp_cli_search(exe: str, query: str, n: int = 5) -> list:
     return entries
 
 
+def release_year(release_date) -> str:
+    """"August 30, 2002" / "2002-11-17" → "2002" ("" if none)."""
+    m = re.search(r"\b(19[7-9]\d|20\d\d)\b", str(release_date or ""))
+    return m.group(1) if m else ""
+
+
 def search_youtube_candidates(title: str, developer: str = "",
-                              publisher: str = "") -> list:
+                              publisher: str = "", year: str = "") -> list:
     """
     yt-dlp-backed search (Python module if importable, otherwise the
     yt-dlp executable). Returns a ranked list of
@@ -541,6 +548,9 @@ def search_youtube_candidates(title: str, developer: str = "",
         return _ytdlp_cli_search(exe, query, 5)
 
     queries = [f"{title} official trailer"]
+    if year:
+        # older games with many sequels: the year narrows it to this one
+        queries.append(f"{title} {year} trailer")
     if publisher:
         queries.append(f"{publisher} {title} trailer")
     if developer and developer != publisher:
@@ -574,9 +584,14 @@ def search_youtube_candidates(title: str, developer: str = "",
                     score += 10
                 # A different sequel's trailer ("Ys VIII …" for Ys VII) goes
                 # to the bottom of the picker and is never auto-picked.
-                other_sequel = gamematch.sequel_mismatch(title, vtitle)
+                # Same for another game of the series ("Splinter Cell
+                # Blacklist" for "Tom Clancy's Splinter Cell").
+                other_sequel = (gamematch.sequel_mismatch(title, vtitle)
+                                or gamematch.different_title(title, vtitle))
                 if other_sequel:
                     score -= 100
+                elif year and year in vtitle:
+                    score += 5           # "(2002)" — likely this release
 
                 candidates.append({
                     "url":       f"https://www.youtube.com/watch?v={video_id}",
@@ -604,9 +619,9 @@ def search_youtube_candidates(title: str, developer: str = "",
 
 
 def fetch_youtube_trailer(title: str, developer: str = "",
-                          publisher: str = "") -> Optional[dict]:
+                          publisher: str = "", year: str = "") -> Optional[dict]:
     """Convenience wrapper: just the top-ranked YouTube candidate, or None."""
-    candidates = search_youtube_candidates(title, developer, publisher)
+    candidates = search_youtube_candidates(title, developer, publisher, year)
     if candidates and not candidates[0].get("other_sequel"):
         return candidates[0]
     return None
@@ -615,7 +630,8 @@ def fetch_youtube_trailer(title: str, developer: str = "",
 # ── Orchestration ─────────────────────────────────────────────────────────
 
 def detect_trailer_for_game(steam_app_id: Optional[int], title: str,
-                            developer: str = "", publisher: str = "") -> Optional[dict]:
+                            developer: str = "", publisher: str = "",
+                            year: str = "") -> Optional[dict]:
     """
     Runs the full priority chain — Steam → GOG → YouTube fallback — and
     returns the first hit. Manual overrides are the caller's job; this
@@ -637,7 +653,7 @@ def detect_trailer_for_game(steam_app_id: Optional[int], title: str,
         log.info("trailers: '%s' \u2192 GOG trailer", title)
         return result
 
-    result = fetch_youtube_trailer(title, developer, publisher)
+    result = fetch_youtube_trailer(title, developer, publisher, year)
     if result:
         log.info("trailers: '%s' \u2192 YouTube trailer (score=%s, channel=%s)",
                  title, result.get("score"), result.get("channel"))
@@ -648,7 +664,7 @@ def detect_trailer_for_game(steam_app_id: Optional[int], title: str,
 
 
 def get_media_options(steam_app_id: Optional[int], title: str,
-                      developer: str = "", publisher: str = "") -> dict:
+                      developer: str = "", publisher: str = "", year: str = "") -> dict:
     """
     Full-list-not-best-guess variant for a future manual picker dialog
     (mirrors metadata.sgdb_get_art_options()'s contract) — every candidate
@@ -661,5 +677,5 @@ def get_media_options(steam_app_id: Optional[int], title: str,
     return {
         "steam":   fetch_steam_trailer(steam_app_id) if steam_app_id else None,
         "gog":     fetch_gog_trailer(title),
-        "youtube": search_youtube_candidates(title, developer, publisher),
+        "youtube": search_youtube_candidates(title, developer, publisher, year),
     }

@@ -212,6 +212,18 @@ def _backfill_item_defaults(item: dict) -> dict:
     if not isinstance(item.get("genres"), list):
         item["genres"] = []
     item.setdefault("created_at", "")
+    # fetched automatically (wishlist_enrich.py) — see that module
+    item.setdefault("description", "")
+    item.setdefault("hero_url", "")
+    if not isinstance(item.get("meta"), dict):
+        item["meta"] = {}
+    # platform ids (platforms.PLATFORMS) it's wanted on — none means PC
+    if not isinstance(item.get("platforms"), list):
+        item["platforms"] = []
+    # Wishlist tracker checks (wishlist_tracking.py) — shared, so every PC
+    # sees the same hits and two PCs never check the same item twice
+    if not isinstance(item.get("tracker"), dict):
+        item["tracker"] = {}
 
     if not item.get("trailer_url") and item.get("youtube_url"):
         item["trailer_url"] = item["youtube_url"]
@@ -581,7 +593,8 @@ def add_item(title: str, release_date: str = "", notes: str = "",
             trailer_url: str = "", trailer_source: str = "",
             trailer_manual_override: bool = False,
             developer: str = "", publisher: str = "",
-            genres: Optional[list] = None) -> Optional[dict]:
+            genres: Optional[list] = None,
+            platforms: Optional[list] = None) -> Optional[dict]:
     """
     Create a new wishlist item, appended to the bottom of the priority
     list — sort_order = max(existing) + 1, or 0 if the list is empty.
@@ -620,6 +633,7 @@ def add_item(title: str, release_date: str = "", notes: str = "",
         "developer":    (developer or "").strip(),
         "publisher":    (publisher or "").strip(),
         "genres":       list(genres) if genres else [],
+        "platforms":    list(platforms) if platforms else [],
         "created_at":   _utcnow().isoformat(),
     }
 
@@ -642,8 +656,11 @@ def update_item(item_id: str, title: Optional[str] = None,
                 trailer_manual_override: Optional[bool] = None,
                 developer: Optional[str] = None,
                 publisher: Optional[str] = None,
-                genres: Optional[list] = None) -> bool:
+                genres: Optional[list] = None,
+                platforms: Optional[list] = None,
+                extra: Optional[dict] = None) -> bool:
     """
+    extra: other fields to set as given (description, hero_url, meta…).
     Partial update — only fields passed as not-None are changed, matching
     the partial-update contract used throughout db.py (e.g.
     set_installed_version()). Returns True if the item was found and the
@@ -675,6 +692,31 @@ def update_item(item_id: str, title: Optional[str] = None,
                     item["publisher"] = publisher.strip()
                 if genres is not None:
                     item["genres"] = list(genres)
+                if platforms is not None:
+                    item["platforms"] = list(platforms)
+                for k, v in (extra or {}).items():
+                    if k != "id":
+                        item[k] = v
+                found["ok"] = True
+                break
+
+    result = _read_modify_write(_apply)
+    return found["ok"] and result is not None
+
+
+def update_tracker(item_id: str, fn: Callable[[dict], None]) -> bool:
+    """Change one item's tracker state (its "tracker" dict) in place with
+    fn, read-modify-write on the shared file — another PC's edits to other
+    items, or to this item's other fields, are kept. True if saved."""
+    found = {"ok": False}
+
+    def _apply(data):
+        for item in data["items"]:
+            if item.get("id") == item_id:
+                tr = item.get("tracker")
+                if not isinstance(tr, dict):
+                    tr = item["tracker"] = {}
+                fn(tr)
                 found["ok"] = True
                 break
 

@@ -870,6 +870,14 @@ def fetch_and_store(game_id: int,
         if not game:
             return None
 
+        # ProtonDB is about running Windows games through Proton — PC only.
+        # (A console copy can still carry a Steam App ID: SteamGridDB matches
+        # look one up for every game.)
+        import platforms
+        if not platforms.is_pc(db.get_game_platform(game_id)):
+            log.debug("ProtonDB: game %d isn't a PC game — skipping", game_id)
+            return None
+
         try:
             steam_app_id = game["steam_app_id"]
         except (IndexError, KeyError):

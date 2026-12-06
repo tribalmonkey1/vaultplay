@@ -41,6 +41,8 @@ def run(sc):
     md.sgdb_search = rec("sgdb_search", ret=({"id": 5, "name": "Half-Life 2"} if sc["sgdb"] else None))
     md.sgdb_get_art = rec("sgdb_get_art", ret=lambda: {"cover_url": "c", "hero_url": "h"})
     md.steam_search_app_id = rec("steam_search", ret=(220 if sc["steamid"] else None))
+    md.sgdb_get_art_by_steam = rec("sgdb_art_by_steam", ret=lambda: {})
+    md.sgdb_game_by_steam = rec("sgdb_by_steam", ret=({"id": 6, "name": "Half-Life 2"} if sc["steamid"] else None))
     igdb = None
     if sc["igdb"]:
         igdb = {"igdb_id": 7, "title": "Half-Life 2", "description": "d", "cover_url": "IG",

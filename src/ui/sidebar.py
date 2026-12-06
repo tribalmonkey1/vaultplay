@@ -48,6 +48,12 @@ class _CountPill(QLabel):
         self.setText(f"{count:,}" if count else "")
         self.setStyleSheet(_pill_style(kind))
 
+    def set_text_pill(self, text: str):
+        """A word pill ("1 new") in the gold alert style."""
+        self.setVisible(True)
+        self.setText(text)
+        self.setStyleSheet(_pill_style("alert"))
+
 
 class _SidebarIcon(QWidget):
     """Line icon for a Library entry, drawn with QPainter (no emoji font
@@ -203,11 +209,20 @@ class SidebarItem(QWidget):
         self.label_w.setStyleSheet(f"color: {fg}; background: transparent;")
         if self.icon_w:
             self.icon_w.set_color(COLORS["accent"] if self._active else _SB_MUTED)
-        self.count_w.set_count(self._count, self._pill_kind())
+        self._show_pill()
 
-    def update_count(self, count: int):
+    def update_count(self, count: int, text: str = ""):
+        """text: shown in a gold pill instead of the count ("1 new")."""
         self._count = count
-        self.count_w.set_count(count, self._pill_kind())
+        self._pill_text = text
+        self._show_pill()
+
+    def _show_pill(self):
+        text = getattr(self, "_pill_text", "")
+        if text:
+            self.count_w.set_text_pill(text)
+        else:
+            self.count_w.set_count(self._count, self._pill_kind())
 
     def enterEvent(self, event):
         self._hover = True
@@ -770,9 +785,11 @@ class Sidebar(QWidget):
                 w.setParent(None)
                 w.deleteLater()
 
-    def update_wishlist_count(self, count: int):
+    def update_wishlist_count(self, count: int, new: int = 0):
+        """Item count — or "N new" (gold) while wishlist games have fresh
+        tracker hits, when that's switched on in Settings."""
         if "wishlist" in self.items:
-            self.items["wishlist"].update_count(count)
+            self.items["wishlist"].update_count(count, f"{new} new" if new else "")
 
     # ── Controller Support (gamepad navigation) ───────────────────────────
     # Focusable rows: SidebarItem (Library/Wishlist/Categories/Collections/

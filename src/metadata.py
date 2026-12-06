@@ -283,11 +283,95 @@ def _sgdb_autocomplete(name: str, key: str) -> list:
     return []
 
 
-def sgdb_search(name: str, key: str) -> Optional[dict]:
+def sgdb_game_by_steam(app_id: int, key: str) -> Optional[dict]:
+    """The SteamGridDB game for a Steam App ID ({"id", "name", …}), or None."""
+    try:
+        resp = SESSION.get(f"{SGDB_BASE}/games/steam/{int(app_id)}",
+                           headers=_sgdb_headers(key), timeout=10)
+        if resp.status_code == 404:
+            resp.close()
+            return None
+        resp.raise_for_status()
+        data = resp.json()
+        resp.close()
+        if data.get("success") and isinstance(data.get("data"), dict) and data["data"].get("id"):
+            return data["data"]
+    except Exception as e:
+        log.warning("SGDB lookup by Steam App ID %s failed: %s", app_id, e)
+    return None
+
+
+def _steam_id_by_search(search_name: str, alt_name: Optional[str] = None,
+                        year: Optional[int] = None) -> Optional[int]:
+    """Steam store search with the name and its plainer spellings (edition
+    words / "Director's Cut" dropped) — every result judged against the FULL
+    name (and the archive's name), never the plainer search term: "Assassin's
+    Creed Black Flag Resynced" fits "Assassin's Creed" but not "Assassin's
+    Creed - Directors Cut"."""
+    judge = [n for n in (search_name, alt_name) if n]
+    tried = set()
+    for q in _steam_query_spellings(search_name) + ([alt_name] if alt_name else []):
+        if not q or q.lower() in tried:
+            continue
+        tried.add(q.lower())
+        sid = (steam_search_app_id(q, judge_by=judge, year=year) if year
+               else steam_search_app_id(q, judge_by=judge))
+        if sid:
+            if q != search_name:
+                log.info("Steam search: '%s' found as '%s'", search_name, q)
+            return sid
+    return None
+
+
+def _possessives(text: str) -> str:
+    """'Directors Cut' → "Director's Cut", "Baldurs Gate" → "Baldur's Gate":
+    a word ending in s, followed by another word, gets its apostrophe back
+    (Steam's search is literal about it). Words already with one, short
+    words, and -ss/-us/-is endings are left alone."""
+    words = text.split()
+    out = []
+    for i, w in enumerate(words):
+        core = w.rstrip(":,")
+        if (i + 1 < len(words) and len(core) >= 5 and core.lower().endswith("s")
+                and not re.search(r"(ss|us|is|'s|\u2019s)$", core.lower()) and core.isalpha()):
+            w = core[:-1] + "'s" + w[len(core):]
+        out.append(w)
+    return " ".join(out)
+
+
+def _steam_query_spellings(name: str) -> list:
+    """Spellings to try on Steam's (literal) store search, most exact first:
+    as is; without " - " / ":"; with apostrophes restored; then the plainer
+    name (edition / "Director's Cut" dropped). Results are always judged
+    against the real name, so a spelling that's wrong only costs a search."""
+    import gamematch
+    plain = re.sub(r"\s*(?:\s-\s|\s\u2013\s|:)\s*", " ", name or "").strip()
+    out = []
+    for q in (name, plain, _possessives(plain)) + tuple(gamematch.search_name_variants(name)[1:2]):
+        if q and q not in out:
+            out.append(q)
+    return out
+
+
+def _sgdb_year(r) -> Optional[int]:
+    """A SteamGridDB search result's release year (its release_date is a
+    Unix timestamp), or None."""
+    try:
+        ts = r.get("release_date")
+        if ts:
+            return datetime.datetime.utcfromtimestamp(int(ts)).year
+    except Exception:
+        pass
+    return None
+
+
+def sgdb_search(name: str, key: str, year: Optional[int] = None) -> Optional[dict]:
     """The SteamGridDB game that best fits `name` (gamematch scoring), or
     None if nothing fits well enough. Searches the name as given, then
     without edition words and with '&' for 'and' (gamematch.
-    search_name_variants) until a result matches exactly."""
+    search_name_variants) until a result matches exactly. `year` (from the
+    folder name, "Dead Space (2008)") picks between results that fit the
+    name equally well."""
     import gamematch
     seen, candidates = set(), []
     best, score = None, 0.0
@@ -297,9 +381,23 @@ def sgdb_search(name: str, key: str) -> Optional[dict]:
                 seen.add(r.get("id"))
                 candidates.append(r)
         best, score = gamematch.best_title_match(name, candidates,
-                                                 name=lambda r: r.get("name"))
-        if score >= 0.99:
-            break
+                                                 name=lambda r: r.get("name"),
+                                                 year=year, year_of=_sgdb_year)
+        if score >= 0.99 and not year:
+            break                    # with a year, the plainer searches may hold the right release
+    if best is None:
+        # e.g. "1080 Avalanche": the site lists it as "1080° Avalanche" and
+        # may not return it for "1080" — search the words, judge by the name
+        for q in gamematch.fallback_queries(name):
+            for r in _sgdb_autocomplete(q, key):
+                if r.get("id") not in seen:
+                    seen.add(r.get("id"))
+                    candidates.append(r)
+            best, score = gamematch.best_title_match(name, candidates,
+                                                     name=lambda r: r.get("name"),
+                                                     year=year, year_of=_sgdb_year)
+            if best is not None:
+                log.info("SGDB: '%s' found by searching '%s'", name, q)
     if best is None:
         log.info("SGDB: no good match for '%s' (best %.2f of %d results: %s)", name, score,
                  len(candidates), ", ".join(r.get("name", "?") for r in candidates[:5]))
@@ -308,7 +406,22 @@ def sgdb_search(name: str, key: str) -> Optional[dict]:
     return best
 
 
-def steam_search_app_id(game_title: str, also: Optional[str] = None) -> Optional[int]:
+def _steam_app_year(item) -> Optional[int]:
+    """A Steam search result's release year, from its store page (cached by
+    steam_store, so the winner's page isn't fetched twice). Only asked for
+    results that tie on the name."""
+    try:
+        import steam_store
+        det = steam_store.get_app_details(int(item["id"])) or {}
+        m = re.search(r"(19|20)\d\d", (det.get("release_date") or {}).get("date") or "")
+        return int(m.group(0)) if m else None
+    except Exception:
+        return None
+
+
+def steam_search_app_id(game_title: str, also: Optional[str] = None,
+                        judge_by: Optional[list] = None,
+                        year: Optional[int] = None) -> Optional[int]:
     """
     Search Steam's store search API to find the Steam App ID for a game.
     No API key required. Returns the App ID integer, or None if no result
@@ -317,6 +430,8 @@ def steam_search_app_id(game_title: str, also: Optional[str] = None) -> Optional
     Uses: store.steampowered.com/api/storesearch/?term={name}&cc=US&l=en
     Each result is scored against `game_title` (and `also`, e.g. the cleaned
     folder name) with gamematch.best_title_match; the best one wins.
+    `year` (from the folder name) picks between results with the same name —
+    Steam lists the 2008 Dead Space and the 2023 remake both as "Dead Space".
     """
     try:
         resp = SESSION.get(
@@ -329,18 +444,37 @@ def steam_search_app_id(game_title: str, also: Optional[str] = None) -> Optional
         resp.close()
         items = [i for i in data.get("items", []) if "id" in i]
         if not items:
+            log.info("Steam search: no results at all for '%s'", game_title)
             return None
         import gamematch
-        best, score = gamematch.best_title_match([game_title, also], items,
-                                                 name=lambda i: i.get("name"))
+        # judge_by: when game_title is only a plainer search term ("Assassin's
+        # Creed" for "… - Directors Cut"), results are judged against the real
+        # name(s) instead — never against the shortened term, which every
+        # longer title of the series would fit
+        best, score = gamematch.best_title_match(judge_by or [game_title, also], items,
+                                                 name=lambda i: i.get("name"),
+                                                 year=year, year_of=_steam_app_year)
         if best is None:
             log.info("Steam search: no good match for '%s' (best %.2f: %s)", game_title,
                      score, ", ".join(i.get("name", "?") for i in items[:5]))
             return None
+        _LAST_STEAM_NAME[int(best["id"])] = best.get("name") or ""
         return int(best["id"])
     except Exception as e:
         log.debug("Steam store search failed for '%s': %s", game_title, e)
     return None
+
+
+# Steam's own name for App IDs found by steam_search_app_id (e.g. 15100 →
+# "Assassin's Creed™: Director's Cut Edition"), used as the title when a game
+# was found through Steam — SteamGridDB files some under a plainer name.
+_LAST_STEAM_NAME: dict = {}
+
+
+def _clean_store_name(name: str) -> str:
+    """Steam's name without trademark marks: "Assassin's Creed™: Director's
+    Cut Edition" → "Assassin's Creed: Director's Cut Edition"."""
+    return re.sub(r"\s+", " ", re.sub(r"[\u2122\u00ae\u00a9]", "", name or "")).strip()
 
 
 def steam_search_results(game_title: str, limit: int = 10) -> list[dict]:
@@ -382,6 +516,18 @@ def steam_search_results(game_title: str, limit: int = 10) -> list[dict]:
 
 
 def sgdb_get_art(sgdb_id: int, key: str, style_pref: str = "alternate") -> dict:
+    """One cover/hero/logo for a SteamGridDB game id."""
+    return _sgdb_art(f"game/{sgdb_id}", key, style_pref)
+
+
+def sgdb_get_art_by_steam(steam_app_id: int, key: str, style_pref: str = "alternate") -> dict:
+    """One cover/hero/logo for the SGDB game linked to a Steam app — SGDB can
+    hold duplicate entries for a game, and the one a name search finds may
+    have no art."""
+    return _sgdb_art(f"steam/{steam_app_id}", key, style_pref)
+
+
+def _sgdb_art(path: str, key: str, style_pref: str) -> dict:
     art = {"cover_url": None, "hero_url": None, "logo_url": None}
     for endpoint, art_key, params in [
         ("grids",  "cover_url", "?dimensions=600x900"),
@@ -390,7 +536,7 @@ def sgdb_get_art(sgdb_id: int, key: str, style_pref: str = "alternate") -> dict:
     ]:
         try:
             resp = SESSION.get(
-                f"{SGDB_BASE}/{endpoint}/game/{sgdb_id}{params}",
+                f"{SGDB_BASE}/{endpoint}/{path}{params}",
                 headers=_sgdb_headers(key), timeout=10
             )
             resp.raise_for_status()
@@ -403,9 +549,31 @@ def sgdb_get_art(sgdb_id: int, key: str, style_pref: str = "alternate") -> dict:
                     items[0]
                 )
                 art[art_key] = chosen.get("url")
+            else:
+                log.debug("SGDB: no %s for %s", endpoint, path)
         except Exception as e:
-            log.warning("SGDB %s fetch failed for id %d: %s", endpoint, sgdb_id, e)
+            log.warning("SGDB %s fetch failed for %s: %s", endpoint, path, e)
     return art
+
+
+def _art_via_steam(metadata: dict, sgdb_key: str, style_pref: str,
+                   force_steam_app_id=None) -> None:
+    """Fill cover/hero/logo still missing from the SGDB game linked to the
+    Steam App ID — the same fallback the art picker's Browse uses. SGDB can
+    have a duplicate, art-less entry under the same name (Deathbound), and
+    the name search may land on that one."""
+    sid = force_steam_app_id or metadata.get("steam_app_id")
+    missing = [k for k in ("cover_url", "hero_url", "logo_url") if not metadata.get(k)]
+    if not (sgdb_key and sid and missing):
+        return
+    art = sgdb_get_art_by_steam(sid, sgdb_key, style_pref)
+    filled = [k for k in missing if art.get(k)]
+    for k in filled:
+        metadata[k] = art[k]
+    if filled:
+        log.info("SGDB: %s for '%s' found by Steam App ID %s (none under SGDB id %s)",
+                 ", ".join(k.replace("_url", "") for k in filled),
+                 metadata.get("title"), sid, metadata.get("sgdb_id"))
 
 
 # Art endpoint per kind — used by sgdb_get_art_options() below, for the
@@ -551,7 +719,7 @@ def _igdb_query(name: str, headers: dict, platform_id: Optional[int]) -> list:
 
 
 def igdb_search(name: str, client_id: str, client_secret: str,
-                platform_id: Optional[int] = None) -> Optional[dict]:
+                platform_id: Optional[int] = None, year: Optional[int] = None) -> Optional[dict]:
     """
     platform_id: IGDB platform id (see gamematch.igdb_platform_id()) — when
     given, the search is restricted to that platform first (so a PS2 game
@@ -572,12 +740,23 @@ def igdb_search(name: str, client_id: str, client_secret: str,
     try:
         import gamematch
 
+        def igdb_year(r):
+            ts = r.get("first_release_date")
+            return datetime.datetime.utcfromtimestamp(ts).year if ts else None
+
         def pick(results):
             return gamematch.best_title_match(name, results or [],
-                                              name=lambda r: r.get("name"))[0]
+                                              name=lambda r: r.get("name"),
+                                              year=year, year_of=igdb_year)[0]
         game = pick(_igdb_query(name, headers, platform_id)) if platform_id else None
         if game is None:
             game = pick(_igdb_query(name, headers, None))
+        for q in (gamematch.fallback_queries(name) if game is None else []):
+            game = pick(_igdb_query(q, headers, platform_id)) if platform_id else None
+            if game is None:
+                game = pick(_igdb_query(q, headers, None))
+            if game is not None:
+                log.info("IGDB: '%s' found by searching '%s'", name, q)
         if game is None:
             log.info("IGDB: no good match for '%s'", name)
             return None
@@ -671,15 +850,17 @@ def fetch_metadata_for_game(game_id: int, sgdb_key: str, igdb_id_key: str,
         search_name = game["display_name"] or game["folder_name"]
     category = game["category"] if "category" in game.keys() else None
     alt_name = _archive_search_name(game, search_name)
+    year = _name_year_hint(game)          # "Dead Space (2008)" → 2008
 
     old = db.get_metadata_match(game_id)    # the previous match, if any
     metadata: dict = {}
     if sgdb_key:
         _meta_from_sgdb(metadata, search_name, sgdb_key, style_pref, force_steam_app_id,
-                        alt_name)
+                        alt_name, year)
     if igdb_id_key and igdb_secret:
         _meta_from_igdb(metadata, search_name, category, igdb_id_key, igdb_secret,
-                        force_steam_app_id, alt_name)
+                        force_steam_app_id, alt_name, year)
+    _art_via_steam(metadata, sgdb_key, style_pref, force_steam_app_id)
     _meta_fill_gaps(metadata, search_name, category, force_steam_app_id)
 
     changed = _match_changed(old, metadata, sgdb_key)
@@ -715,6 +896,21 @@ def fetch_metadata_for_game(game_id: int, sgdb_key: str, igdb_id_key: str,
 
 # ── fetch_metadata_for_game() steps ───────────────────────────────────────────
 
+def _name_year_hint(game) -> Optional[int]:
+    """A release year written in the folder or main archive name ("Dead
+    Space (2008)") — picks between same-named games (the 2008 original vs
+    the 2023 remake)."""
+    import gamematch
+    for key in ("folder_name", "archive_name"):
+        try:
+            y = gamematch.name_year(game[key] or "")
+        except (KeyError, IndexError):
+            y = None
+        if y:
+            return y
+    return None
+
+
 def _archive_search_name(game, search_name: str) -> Optional[str]:
     """The game's main archive name, cleaned like a folder name, as a second
     name to search when the folder name finds nothing — e.g. a typo in the
@@ -739,28 +935,48 @@ def _archive_search_name(game, search_name: str) -> Optional[str]:
 
 
 def _meta_from_sgdb(metadata: dict, search_name: str, sgdb_key: str,
-                    style_pref: str, force_steam_app_id, alt_name: Optional[str] = None):
+                    style_pref: str, force_steam_app_id, alt_name: Optional[str] = None,
+                    year: Optional[int] = None):
     """SteamGridDB: id, name, art; plus the Steam App ID via Steam's store
     search (SGDB's API doesn't expose it). alt_name (the archive's name) is
     searched only if search_name finds nothing."""
-    match = sgdb_search(search_name, sgdb_key)
+    match = sgdb_search(search_name, sgdb_key, year) if year else sgdb_search(search_name, sgdb_key)
     if not match and alt_name:
-        match = sgdb_search(alt_name, sgdb_key)
+        match = sgdb_search(alt_name, sgdb_key, year) if year else sgdb_search(alt_name, sgdb_key)
         if match:
             log.info("SGDB: '%s' found by its archive name '%s'", search_name, alt_name)
+    via_steam = None
+    if not match:
+        # SGDB's search didn't return it under this name (e.g. "Assassin's
+        # Creed - Directors Cut" is "…™: Director's Cut Edition" there).
+        # Steam's store search is more forgiving; SGDB can then look the game
+        # up by its Steam App ID. A pinned App ID is used directly.
+        via_steam = force_steam_app_id or (_steam_id_by_search(search_name, alt_name, year) if year
+                                           else _steam_id_by_search(search_name, alt_name))
+        if via_steam:
+            match = sgdb_game_by_steam(via_steam, sgdb_key)
+            if match:
+                log.info("SGDB: '%s' found through Steam App ID %d ('%s')",
+                         search_name, via_steam, match.get("name"))
+            if not force_steam_app_id:
+                metadata["steam_app_id"] = via_steam   # Steam store data still fills in
     if not match:
         log.info("No SGDB match for '%s'", search_name)
         return
     sgdb_id = match["id"]
     metadata["sgdb_id"] = sgdb_id
     if not metadata.get("title"):
-        metadata["title"] = match.get("name", search_name)
+        # found through Steam: Steam's name says exactly which release it is
+        # (SGDB files app 15100 under plain "Assassin's Creed")
+        steam_name = _clean_store_name(_LAST_STEAM_NAME.get(via_steam, "")) if via_steam else ""
+        metadata["title"] = steam_name or match.get("name", search_name)
     metadata.update(sgdb_get_art(sgdb_id, sgdb_key, style_pref))
 
-    if force_steam_app_id:
-        return      # the user pinned the App ID — never guess one
+    if force_steam_app_id or via_steam:
+        return      # pinned by the user, or already found above
     game_name = match.get("name", search_name)
-    steam_id = steam_search_app_id(game_name, also=search_name)
+    steam_id = (steam_search_app_id(game_name, also=search_name, year=year) if year
+                else steam_search_app_id(game_name, also=search_name))
     if steam_id:
         metadata["steam_app_id"] = steam_id
         log.debug("Steam search: '%s' → steam_app_id=%d", game_name, steam_id)
@@ -769,7 +985,8 @@ def _meta_from_sgdb(metadata: dict, search_name: str, sgdb_key: str,
 
 
 def _meta_from_igdb(metadata: dict, search_name: str, category, igdb_id_key: str,
-                    igdb_secret: str, force_steam_app_id, alt_name: Optional[str] = None):
+                    igdb_secret: str, force_steam_app_id, alt_name: Optional[str] = None,
+                    year: Optional[int] = None):
     """IGDB: description, developer, genres, … (never art). Doesn't replace a
     Steam App ID SGDB already found or the user pinned."""
     platform_id = None
@@ -779,9 +996,10 @@ def _meta_from_igdb(metadata: dict, search_name: str, category, igdb_id_key: str
             platform_id = gamematch.igdb_platform_id(category)
     except Exception as e:
         log.debug("IGDB platform lookup failed: %s", e)
-    igdb_data = igdb_search(search_name, igdb_id_key, igdb_secret, platform_id)
+    kw = {"year": year} if year else {}
+    igdb_data = igdb_search(search_name, igdb_id_key, igdb_secret, platform_id, **kw)
     if not igdb_data and alt_name:
-        igdb_data = igdb_search(alt_name, igdb_id_key, igdb_secret, platform_id)
+        igdb_data = igdb_search(alt_name, igdb_id_key, igdb_secret, platform_id, **kw)
     if not igdb_data:
         log.info("No IGDB match for '%s'", search_name)
         return
@@ -896,6 +1114,7 @@ def _detect_trailer_and_gallery(game_id: int, steam_app_id, metadata: dict,
                 metadata.get("title") or search_name,
                 metadata.get("developer") or "",
                 metadata.get("publisher") or "",
+                trailers_mod.release_year(metadata.get("release_date")),
             )
             if trailer:
                 db.set_trailer(game_id, trailer["url"], trailer["source"],

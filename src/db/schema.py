@@ -264,6 +264,11 @@ def init_db():
     _ensure_version_site_platforms()
     _ensure_equivalence_source()
     _init_default_settings()
+    from db.enrich import clear_console_protondb
+    n = clear_console_protondb()      # ProtonDB is PC-only (cheap when nothing to do)
+    if n:
+        import logging
+        logging.getLogger(__name__).info("Cleared ProtonDB data from %d console game(s)", n)
 
 
 def _ensure_equivalence_source():
@@ -764,3 +769,12 @@ def _migrate_db():
             conn.execute("ALTER TABLE version_trackers ADD COLUMN date_version TEXT")
         if "is_manual" not in vt_cols:
             conn.execute("ALTER TABLE version_trackers ADD COLUMN is_manual INTEGER DEFAULT 0")
+        # the tracker page flags the release as needing HYPERVISOR privileges
+        if "hypervisor" not in vt_cols:
+            conn.execute("ALTER TABLE version_trackers ADD COLUMN hypervisor INTEGER DEFAULT 0")
+        # version_autotrack_log.tried_key — which names a "not on this site"
+        # was based on (version_check.tracking_key); a changed key, or 30 days
+        # passing, makes the game worth asking about again.
+        al_cols = {row[1] for row in conn.execute("PRAGMA table_info(version_autotrack_log)").fetchall()}
+        if al_cols and "tried_key" not in al_cols:
+            conn.execute("ALTER TABLE version_autotrack_log ADD COLUMN tried_key TEXT")

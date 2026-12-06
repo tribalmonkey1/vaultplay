@@ -26,6 +26,7 @@ from ui.style import COLORS
 from ui.detail_media import ImageLoader
 from ui.detail_widgets import _InfoRow
 from ui.detail_widgets import _VersionRow
+from ui.detail_widgets import _LinkRow
 from ui.detail_media import _WishlistArtLoader
 from ui.detail_widgets import _format_version_dict
 from ui.detail_widgets import _hex_rgba
@@ -41,6 +42,38 @@ COMPLETION_STATUS_OPTIONS = [
     ("completed",   "Completed"),
     ("abandoned",   "Abandoned"),
 ]
+
+
+def _tracker_links_html(info: dict, is_new: bool) -> str:
+    """'NEW  v1.0.3 · Site A' — each site's version and name one link to the
+    page it was found on (like a library game's Latest row); NEW in gold."""
+    import html
+    from ui.detail_widgets import hv_badge_html
+    parts = []
+    for link in info.get("links") or []:
+        version, site, url = link[:3]
+        hv = hv_badge_html() if len(link) > 3 and link[3] else ""
+        text = html.escape(" · ".join(x for x in (version or "Found", site) if x))
+        if url:
+            parts.append(f'<a href="{html.escape(url, quote=True)}" style="color:{COLORS["accent2"]};'
+                         f' text-decoration:underline;">{text}</a>{hv}')
+        else:
+            parts.append(text + hv)
+    new = (f'<span style="color:{COLORS["accent"]}; font-weight:600;">NEW</span>&nbsp;&nbsp;'
+           if is_new else "")
+    return new + "<br>".join(parts)
+
+
+def _checked_note(checked_at) -> str:
+    """'checked today' / 'checked 3 days ago' for the last tracker check."""
+    import datetime
+    try:
+        dt = datetime.datetime.fromisoformat(str(checked_at)[:19])
+    except (TypeError, ValueError):
+        return ""
+    days = (_utcnow() - dt).days
+    return ("checked today" if days <= 0 else
+            "checked 1 day ago" if days == 1 else f"checked {days} days ago")
 
 
 class GameDetailLoadMixin:
@@ -134,9 +167,10 @@ class GameDetailLoadMixin:
             t.setToolTip("This game's folder or file is no longer on your NAS.")
             self.tags_layout.addWidget(t)
 
-        # ProtonDB badge
+        # ProtonDB badge — PC games only
+        is_pc_game = platforms.is_pc(db.get_game_platform(game["id"]))
         try:
-            tier = game["protondb_tier"] if game["protondb_tier"] else None
+            tier = game["protondb_tier"] if (game["protondb_tier"] and is_pc_game) else None
         except (IndexError, KeyError):
             tier = None
         if tier:
@@ -175,8 +209,9 @@ class GameDetailLoadMixin:
 
         # ProtonDB row
         proton_row_val = None
+        _pc = platforms.is_pc(db.get_game_platform(game["id"]))
         try:
-            _ptier = game["protondb_tier"]
+            _ptier = game["protondb_tier"] if _pc else None
             _prep  = game["protondb_reports"] or 0
         except (IndexError, KeyError):
             _ptier = None
@@ -185,7 +220,7 @@ class GameDetailLoadMixin:
             label, _ = protondb_mod.tier_display(_ptier)
             proton_row_val = f"{label}  ({_prep} reports)"
         try:
-            rec = game["recommended_proton"]
+            rec = game["recommended_proton"] if _pc else None
         except (IndexError, KeyError):
             rec = None
         if rec:
@@ -270,7 +305,8 @@ class GameDetailLoadMixin:
             src_url = best.get(url_key)
             checked = best.get(checked_key)
             display = val or "Unknown"
-            row = _VersionRow(label, display, src_url, checked)
+            row = _VersionRow(label, display, src_url, checked,
+                              hypervisor=bool(best.get(f"{val_key}_hypervisor")))
             self.info_card_layout.addWidget(row)
 
         # ── NAS Version / Installed Version (Update & DLC Install Support) ─────
@@ -557,6 +593,10 @@ class GameDetailLoadMixin:
         item = wishlist_store.get_item(item_id)
         if not item:
             return
+        import wishlist_enrich
+        busy = item_id in wishlist_enrich._refreshing
+        self.wishlist_refresh_btn.setEnabled(not busy)
+        self.wishlist_refresh_btn.setText("🔄  Refreshing…" if busy else "🔄  Refresh Metadata")
 
         title = item.get("title") or "(untitled)"
         self.title_label.setText(title)
@@ -599,16 +639,32 @@ class GameDetailLoadMixin:
             if citem.widget():
                 citem.widget().deleteLater()
 
+        import wishlist_tracking
+        wanted = wishlist_tracking.item_platforms(item)
         info_rows = [
             ("Developer",    developer),
             ("Publisher",    publisher),
             ("Release Date", release_date),
             ("Genre",        ", ".join(item.get("genres") or [])),
+            ("Platforms",    ", ".join(platforms.platform_label(p) for p in wanted)),
         ]
         for label, value in info_rows:
             if value:
                 row = _InfoRow(label, value)
                 self.info_card_layout.addWidget(row)
+        # What the trackers found, per platform — e.g. out on Switch now,
+        # PC still to come
+        found = wishlist_tracking.platform_hits(item)
+        new_ps = set(wishlist_tracking.new_platforms(item))
+        checked = _checked_note(wishlist_tracking.tracker(item).get("checked_at"))
+        for p in wanted:
+            info = found.get(p)
+            label = f"Tracker · {platforms.platform_label(p)}"
+            if info:
+                self.info_card_layout.addWidget(
+                    _LinkRow(label, _tracker_links_html(info, p in new_ps), checked))
+            else:
+                self.info_card_layout.addWidget(_InfoRow(label, "Not found yet"))
 
         # ── Cover / hero — a wishlist item only has one image, used for both.
         self.cover_img.setPixmap(QPixmap())
@@ -620,23 +676,38 @@ class GameDetailLoadMixin:
         self.hero._bg_pix = None
         self.hero.update()
         cover_url = item.get("cover_url") or ""
+        hero_url = item.get("hero_url") or ""
         if cover_url:
             _tok = self._wishlist_art_token
             loader = _WishlistArtLoader(cover_url)
             loader.signals.loaded.connect(
-                lambda path, _t=_tok: self._on_wishlist_art_loaded(path)
+                lambda path, _t=_tok, _h=bool(hero_url): self._on_wishlist_art_loaded(path, not _h)
                 if _t is self._wishlist_art_token else None)
             self._pool.start(loader)
+        if hero_url:          # fetched wide art: the banner, cover stays the cover
+            _tok = self._wishlist_art_token
+            hl = _WishlistArtLoader(hero_url)
+            hl.signals.loaded.connect(
+                lambda path, _t=_tok: self.hero.set_image(path)
+                if _t is self._wishlist_art_token else None)
+            self._pool.start(hl)
+
+        # ── About — a fetched (or later typed) description
+        desc = (item.get("description") or "").strip()
+        self._about_title.setVisible(bool(desc))
+        self.desc_label.setVisible(bool(desc))
+        if desc:
+            self.desc_label.setText(desc)
 
         # ── Trailer ───────────────────────────────────────────────────────────
-        self._load_trailer(item.get("trailer_url"))
+        self._load_trailer(item.get("trailer_url"), item.get("trailer_thumbnail"))
 
         # ── Notes ─────────────────────────────────────────────────────────────
         self.notes_edit.setPlainText(item.get("notes") or "")
         self.notes_edit.setReadOnly(True)
         self.notes_edit_btn.setText("✎  Edit")
 
-    def _on_wishlist_art_loaded(self, local_path: str):
+    def _on_wishlist_art_loaded(self, local_path: str, as_hero: bool = True):
         pix = QPixmap(local_path)
         if pix.isNull():
             return
@@ -648,17 +719,20 @@ class GameDetailLoadMixin:
             border: 2px solid rgba(255,255,255,0.15);
             border-radius: 8px;
         """)
-        self.hero.set_image(local_path)
+        if as_hero:
+            self.hero.set_image(local_path)
 
     # ── Trailer (shared between game mode and wishlist mode) ─────────────────
 
-    def _load_trailer(self, trailer_url):
+    def _load_trailer(self, trailer_url, thumbnail: str = ""):
+        """thumbnail: a still for a non-YouTube trailer (a Steam video has
+        no frame of its own to show) — YouTube links work theirs out."""
         trailer_url = (trailer_url or "").strip()
         self.trailer_thumb.set_trailer(trailer_url)
         self._trailer_title.setVisible(bool(trailer_url))
         if not trailer_url:
             return
-        thumb_url = _youtube_thumbnail_url(trailer_url)
+        thumb_url = _youtube_thumbnail_url(trailer_url) or (thumbnail or "").strip()
         self._trailer_thumb_expected = thumb_url or ""
         if thumb_url:
             loader = ImageLoader(thumb_url)

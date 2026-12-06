@@ -426,6 +426,13 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
         self.wishlist_edit_btn.clicked.connect(self._on_wishlist_edit_clicked)
         library_card_layout.addWidget(self.wishlist_edit_btn)
 
+        # Same look as Edit; fetches art / details / trailer again now
+        self.wishlist_refresh_btn = QPushButton("🔄  Refresh Metadata")
+        self.wishlist_refresh_btn.setFont(QFont("DM Sans", 11))
+        self.wishlist_refresh_btn.setStyleSheet(self.wishlist_edit_btn.styleSheet())
+        self.wishlist_refresh_btn.clicked.connect(self._on_wishlist_refresh_clicked)
+        library_card_layout.addWidget(self.wishlist_refresh_btn)
+
         self.wishlist_remove_btn = QPushButton("✕  Remove from Wishlist")
         self.wishlist_remove_btn.setFont(QFont("DM Sans", 11))
         self.wishlist_remove_btn.setStyleSheet(f"""
@@ -739,6 +746,7 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
         self.edit_metadata_btn.setVisible(is_game)
         self.add_to_collection_btn.setVisible(is_game)
         self.wishlist_edit_btn.setVisible(not is_game)
+        self.wishlist_refresh_btn.setVisible(not is_game)
         self.wishlist_remove_btn.setVisible(not is_game)
 
         # Sections with no wishlist-side equivalent at all.

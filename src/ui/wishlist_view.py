@@ -37,6 +37,7 @@ import logging
 from typing import Optional
 
 from PyQt6.QtWidgets import (
+    QLineEdit,
     QWidget, QVBoxLayout, QHBoxLayout, QScrollArea, QLabel, QPushButton,
     QFrame, QMenu, QMessageBox
 )
@@ -45,13 +46,34 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import QPixmap, QFont, QFontMetrics, QPainter, QColor
 
+
+# Chip colors per tone (release_dates.tile_chip / tracker hit)
+_TONE_FG = {"gold": "#e8c76a", "green": "#4ade80",
+            "blue": "#8fb0f5", "muted": "#9ca3af", "red": "#f87171"}
+
+
+def item_group(item: dict) -> str:
+    """Filter group: 'hits' (found on a tracker), 'checking' (out or no
+    date — being checked), 'waiting' (not out yet), 'unchecked' (TBA or a
+    date that can't be read)."""
+    if wishlist_tracking.has_hit(item):
+        return "hits"
+    out = release_dates.is_out(release_dates.read(item.get("release_date", "")))
+    return {True: "checking", False: "waiting"}.get(out, "unchecked")
+
+import db
 import metadata as meta_mod
+import release_dates
 import wishlist_store
+import wishlist_tracking
 from ui.style import COLORS, accent_button_style, tooltip_css
 from ui.tile_paint import TILE_PAD, paint_tile_body, paint_tile_border
 from ui.grid_reorder import (ReorderCanvas, drop_index_at, move_item,
                              paint_insert_line, start_tile_drag)
 from ui.wishlist_dialog import WishlistItemDialog
+from ui.widgets import NoScrollComboBox
+from ui.lib_notifications import NotificationBell
+from ui.lib_widgets import SpinButton, _CollectionTitleLabel
 from ui.wishlist_restore_dialog import WishlistRestoreDialog
 
 log = logging.getLogger(__name__)
@@ -91,6 +113,22 @@ class _ThumbLoader(QRunnable):
 
 
 # ── Wishlist tile ──────────────────────────────────────────────────────────────
+
+def _refresh_metadata(item_ids: list):
+    """Refresh Metadata for these wishlist items (wishlist_enrich.refresh)."""
+    import wishlist_enrich
+    wishlist_enrich.refresh(item_ids)
+
+
+def _short_day(ts) -> str:
+    """'2026-12-04T17:00:00' → 'Dec 4'."""
+    try:
+        import datetime
+        d = datetime.datetime.fromisoformat(str(ts)[:19])
+        return f"{d:%b} {d.day}"
+    except (TypeError, ValueError):
+        return ""
+
 
 class WishlistTile(QFrame):
     # Left-click opens the Game Detail page (see ui/game_detail.py's
@@ -137,10 +175,30 @@ class WishlistTile(QFrame):
         self._title_elided = QFontMetrics(self._title_font).elidedText(
             title, Qt.TextElideMode.ElideRight, self.tile_width - 2 * TILE_PAD)
         release = (item.get("release_date") or "").strip()
-        chip_text = f"Releases: {release}" if release else ""
+        # tracker state: NEW for a week after the first hit, version strip
+        import platforms as plat
+        new_ps = wishlist_tracking.new_platforms(item)
+        self._new = bool(new_ps)
+        self._version = wishlist_tracking.hit_summary(item)      # "Switch v1.0.3" / "Switch + PC"
+        self._hv = wishlist_tracking.hit_hypervisor(item)       # red "HV" after it
+        if wishlist_tracking.has_hit(item):
+            ph = wishlist_tracking.platform_hits(item)
+            if new_ps:
+                chip_text = "New: " + ", ".join(plat.platform_label(p) for p in new_ps)
+            else:
+                chip_text = "Found " + _short_day(min(i["found_at"] for i in ph.values()))
+            tone = "gold" if self._new else "green"
+            missing = [plat.platform_label(p) for p in wishlist_tracking.item_platforms(item)
+                       if p not in ph]
+            tip = "\n".join(wishlist_tracking.hit_lines(item)) + (
+                f"\nNot found yet: {', '.join(missing)}" if missing else "")
+        else:
+            chip_text, tone = release_dates.tile_chip(release)
+            tip = release_dates.describe(release_dates.read(release))[1]
+        self._chip_fg = _TONE_FG.get(tone, _TONE_FG["muted"])
         self._chip = QFontMetrics(self._chip_font).elidedText(
             chip_text, Qt.TextElideMode.ElideRight, self.tile_width - 2 * TILE_PAD - 10)
-        self.setToolTip(title + (f"\n{chip_text}" if chip_text else ""))
+        self.setToolTip(title + (f"\nReleases: {release}" if release else "") + f"\n{tip}")
         self.update()
 
     def set_cover_pixmap(self, pixmap: QPixmap):
@@ -175,16 +233,58 @@ class WishlistTile(QFrame):
             chip = QRectF(inner.left(), top + title_h + 4,
                           fm.horizontalAdvance(self._chip) + 10, chip_h)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(232, 199, 106, 26))
+            fg = QColor(self._chip_fg)
+            bg = QColor(fg)
+            bg.setAlpha(28)
+            p.setBrush(bg)
             p.drawRoundedRect(chip, 4, 4)
             p.setFont(self._chip_font)
-            p.setPen(QColor(COLORS["accent"]))
+            p.setPen(fg)
             p.drawText(chip, int(Qt.AlignmentFlag.AlignCenter), self._chip)
         else:
             p.drawText(inner, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
                        self._title_elided)
-        paint_tile_border(p, self.rect(), hover=self._hover)
+        self._paint_tracker_marks(p)
+        paint_tile_border(p, self.rect(), hover=self._hover, selected=self._new)
         p.end()
+
+    def _paint_tracker_marks(self, p: QPainter):
+        """On the cover: the tracker's version along the bottom, and a
+        NEW HIT label for a week after the first hit."""
+        w = self.width()
+        if self._version:
+            fm = QFontMetrics(self._chip_font)
+            strip = QRectF(0, self._cover_h - fm.height() - 10, w, fm.height() + 10)
+            p.fillRect(strip, QColor(13, 15, 20, 225))
+            p.fillRect(QRectF(0, strip.top(), w, 1), QColor(74, 222, 128, 90))
+            p.setFont(self._chip_font)
+            p.setPen(QColor("#4ade80"))
+            hv_f = QFont(self._chip_font)
+            hv_f.setBold(True)
+            hv_w = QFontMetrics(hv_f).horizontalAdvance("HV") + 8 if self._hv else 0
+            text = fm.elidedText("✓ " + self._version, Qt.TextElideMode.ElideRight,
+                                 int(w) - 16 - hv_w)
+            # (one platform: "Switch v1.0.3"; several: "Switch + PC" — the
+            # tooltip and the game's page list each one)
+            p.drawText(strip.adjusted(8, 0, -8, 0),
+                       int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), text)
+            if self._hv:        # the tracker page flags HYPERVISOR
+                x = 8 + fm.horizontalAdvance(text) + 8
+                p.setFont(hv_f)
+                p.setPen(QColor("#f87171"))
+                p.drawText(QRectF(x, strip.top(), hv_w, strip.height()),
+                           int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), "HV")
+        if self._new:
+            f = QFont("DM Mono", 7, QFont.Weight.Bold)
+            fm = QFontMetrics(f)
+            label = "NEW HIT"
+            box = QRectF(8, 8, fm.horizontalAdvance(label) + 12, fm.height() + 6)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(COLORS["accent"]))
+            p.drawRoundedRect(box, 4, 4)
+            p.setFont(f)
+            p.setPen(QColor(COLORS["bg"]))
+            p.drawText(box, int(Qt.AlignmentFlag.AlignCenter), label)
 
     # ── Click vs. drag ────────────────────────────────────────────────────────
 
@@ -234,6 +334,10 @@ class WishlistTile(QFrame):
             QMenu::separator {{ height: 1px; background: {COLORS['border']}; margin: 3px 8px; }}
         """)
         edit_action = menu.addAction("✏️  Edit…")
+        sub = menu.addMenu("🔄  Refresh Metadata")
+        sub.setStyleSheet(menu.styleSheet())
+        refresh_one = sub.addAction("This Game")
+        refresh_all = sub.addAction("All Wishlist Games")
         menu.addSeparator()
         remove_action = menu.addAction("✕  Remove from Wishlist")
         chosen = menu.exec(event.globalPos())
@@ -241,6 +345,10 @@ class WishlistTile(QFrame):
             self.edit_requested.emit(self.item_id)
         elif chosen == remove_action:
             self.remove_requested.emit(self.item_id)
+        elif chosen == refresh_one:
+            _refresh_metadata([self.item_id])
+        elif chosen == refresh_all:
+            _refresh_metadata([it["id"] for it in wishlist_store.get_items()])
 
 
 # ── Canvas (drag/drop target + insertion-line paint) ──────────────────────────
@@ -250,6 +358,70 @@ _WishlistCanvas = ReorderCanvas
 
 
 # ── Main view ─────────────────────────────────────────────────────────────────
+
+_FILTER_QSS = f"""
+    QPushButton {{
+        background: {COLORS['surface']}; border: 1px solid rgba(255,255,255,0.09);
+        border-radius: 14px; color: #c4c8d2; padding: 5px 13px;
+    }}
+    QPushButton:hover {{ background: {COLORS['surface2']}; }}
+    QPushButton:checked {{
+        background: rgba(232,199,106,0.14); border: 1px solid rgba(232,199,106,0.55);
+        color: {COLORS['accent']};
+    }}
+"""
+
+
+# Sort options (same dropdown as the library's): key → label
+WISHLIST_SORTS = (("manual", "Your Order"), ("az", "A → Z"), ("za", "Z → A"),
+                  ("release", "Release Date"), ("added", "Recently Added"),
+                  ("hits", "Tracker Hits First"))
+
+
+def _release_sort_key(item: dict):
+    """Out / soonest first; no date, TBA and unreadable dates last."""
+    import datetime
+    r = release_dates.read(item.get("release_date", ""))
+    if r.kind == release_dates.OUT:
+        return (0, datetime.date.min)
+    if r.start:
+        return (0, r.start)
+    return (1, datetime.date.max)
+
+
+def sort_items(items: list, key: str) -> list:
+    """The wishlist in the chosen order — "manual" is the file's own order
+    (drag to reorder)."""
+    import gamematch
+    title = lambda it: gamematch.sort_title(it.get("title") or "").lower()
+    if key == "az":
+        return sorted(items, key=title)
+    if key == "za":
+        return sorted(items, key=title, reverse=True)
+    if key == "release":
+        return sorted(items, key=lambda it: (_release_sort_key(it), title(it)))
+    if key == "added":
+        return sorted(items, key=lambda it: it.get("created_at") or "", reverse=True)
+    if key == "hits":
+        return sorted(items, key=lambda it: (not wishlist_tracking.is_new(it),
+                                             not wishlist_tracking.has_hit(it), title(it)))
+    return list(items)
+
+
+def matches_search(item: dict, query: str) -> bool:
+    """Title (and developer/publisher) contains the query, ignoring case,
+    accents and punctuation — "baldurs gate" finds "Baldur's Gate", "fear"
+    finds "F.E.A.R." — the library search's rules."""
+    import gamematch
+    q_sp, q_cp = gamematch.search_keys(query)
+    if not q_cp:
+        return True
+    for field in ("title", "developer", "publisher"):
+        sp, cp = gamematch.search_keys(item.get(field) or "")
+        if q_sp in sp or q_cp in cp:
+            return True
+    return False
+
 
 class WishlistView(QWidget):
     back_requested = pyqtSignal()
@@ -264,6 +436,8 @@ class WishlistView(QWidget):
     # itself. Right-click "Edit…" still goes straight to the dialog via
     # _on_tile_edit_requested below.
     item_selected = pyqtSignal(str)   # item_id
+    # header refresh: MainWindow also checks whichever trackers are due
+    refresh_requested = pyqtSignal()
 
     MARGIN_LEFT   = 28
     MARGIN_TOP    = 24
@@ -273,6 +447,9 @@ class WishlistView(QWidget):
     COL_SPACING   = 16
     TILE_W        = 150
     POLL_INTERVAL_MS = 4000   # short poll for another machine's edits — see module docstring
+    _NOTE = "Trackers checked every 2 weeks once a game is out"
+    FILTERS = (("all", "All"), ("hits", "Tracker hits"), ("checking", "Checking"),
+               ("waiting", "Not out yet"), ("unchecked", "Not checked"))
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -295,31 +472,17 @@ class WishlistView(QWidget):
         self._resize_timer.setInterval(150)
         self._resize_timer.timeout.connect(self._rebuild)
 
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(200)
+        self._search_timer.timeout.connect(self._rebuild)
+
         self._build_ui()
 
     def _build_ui(self):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-
-        # ── Back bar — same convention as settings_view.py/game_detail.py's
-        # non-Library top-level pages ────────────────────────────────────────
-        back_bar = QWidget()
-        back_bar.setFixedHeight(44)
-        back_bar.setStyleSheet(
-            f"background: {COLORS['surface']}; border-bottom: 1px solid {COLORS['border']};")
-        back_l = QHBoxLayout(back_bar)
-        back_l.setContentsMargins(20, 0, 20, 0)
-        back_btn = QPushButton("← Back to Library")
-        back_btn.setFont(QFont("DM Sans", 11))
-        back_btn.setStyleSheet(f"""
-            QPushButton {{ background: transparent; border: none; color: {COLORS['text_muted']}; padding: 0; }}
-            QPushButton:hover {{ color: {COLORS['text']}; }}
-        """)
-        back_btn.clicked.connect(self.back_requested)
-        back_l.addWidget(back_btn)
-        back_l.addStretch()
-        root.addWidget(back_bar)
 
         # ── Header ────────────────────────────────────────────────────────────
         header = QWidget()
@@ -329,9 +492,12 @@ class WishlistView(QWidget):
         header_l.setContentsMargins(28, 16, 28, 16)
         header_l.setSpacing(10)
 
-        title_lbl = QLabel("🌟  Wishlist")
+        # the library pages' own title label — same font, same height, so
+        # this header (and its bottom line) matches theirs exactly
+        title_lbl = _CollectionTitleLabel("Wishlist")
         title_lbl.setFont(QFont("Rajdhani", 18, QFont.Weight.DemiBold))
         header_l.addWidget(title_lbl)
+        self.page_title = title_lbl
         header_l.addStretch()
 
         self.restore_btn = QPushButton("↩  Restore…")
@@ -350,14 +516,92 @@ class WishlistView(QWidget):
             QPushButton:disabled {{ color: {COLORS['text_muted']}; opacity: 0.5; }}
         """)
         self.restore_btn.clicked.connect(self._on_restore_clicked)
+        self.restore_btn.setFixedHeight(36)        # as tall as the sort box / bell / refresh
         header_l.addWidget(self.restore_btn)
 
         self.add_btn = QPushButton("➕  Add to Wishlist")
         self.add_btn.setFont(QFont("DM Sans", 11, QFont.Weight.Medium))
         self.add_btn.setStyleSheet(accent_button_style())
         self.add_btn.clicked.connect(self._on_add_clicked)
+        self.add_btn.setFixedHeight(36)
         header_l.addWidget(self.add_btn)
+        header_l.addSpacing(14)
+
+        # Same controls, in the same order, as the library pages' header
+        self.sort_combo = NoScrollComboBox()
+        self.sort_combo.setFont(QFont("DM Sans", 10))
+        self.sort_combo.setFixedWidth(170)
+        for key, label in WISHLIST_SORTS:
+            self.sort_combo.addItem(label, key)
+        saved = db.get_setting("wishlist_sort", "manual")
+        idx = max(0, self.sort_combo.findData(saved))
+        self.sort_combo.setCurrentIndex(idx)
+        self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
+        header_l.addWidget(self.sort_combo)
+
+        self.search_box = QLineEdit()
+        self.search_box.setPlaceholderText("Search wishlist…")
+        self.search_box.setFixedWidth(220)
+        self.search_box.textChanged.connect(lambda _t: self._search_timer.start())
+        header_l.addWidget(self.search_box)
+
+        # the library's notifications — same unread count, same panel
+        self.notification_bell = NotificationBell()
+        header_l.addWidget(self.notification_bell)
+
+        self.refresh_btn = SpinButton()
+        self.refresh_btn.setFixedSize(36, 36)
+        self.refresh_btn.setToolTip(
+            "Refresh the wishlist: re-read it from the NAS, fetch missing art / details / "
+            "trailers and check trackers that are due")
+        self.refresh_btn.clicked.connect(self._on_refresh_clicked)
+        header_l.addWidget(self.refresh_btn)
         root.addWidget(header)
+
+        # ── Progress strip — mirrors the library's (scans, version checks,
+        # wishlist refreshes all report there), so it looks and reads the same
+        self.status_bar = QLabel("")
+        self.status_bar.setFont(QFont("DM Mono", 9))
+        self.status_bar.setFixedHeight(28)
+        self.status_bar.setStyleSheet(f"""
+            background: {COLORS['surface2']};
+            color: {COLORS['text_muted']};
+            padding: 0px 28px;
+            border-bottom: 1px solid {COLORS['border']};
+        """)
+        self.status_bar.hide()
+        root.addWidget(self.status_bar)
+
+        # ── Filter: tracker hits and where each item stands ──────────────
+        fbar = QWidget()
+        fbar.setStyleSheet(
+            f"background: {COLORS['bg']}; border-bottom: 1px solid {COLORS['border']};")
+        fbar_l = QHBoxLayout(fbar)
+        fbar_l.setContentsMargins(28, 10, 28, 10)
+        fbar_l.setSpacing(8)
+        self._filter = "all"
+        self._filter_btns: dict = {}
+        for key, label in self.FILTERS:
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setFont(QFont("DM Sans", 10))
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(_FILTER_QSS)
+            b.clicked.connect(lambda _c=False, k=key: self.set_filter(k))
+            fbar_l.addWidget(b)
+            self._filter_btns[key] = (b, label)
+        self._filter_btns["all"][0].setChecked(True)
+        fbar_l.addStretch()
+        note = QLabel(self._NOTE)
+        note.setFont(QFont("DM Sans", 9))
+        note.setStyleSheet(f"color: {COLORS['text_dim']}; background: transparent; border: none;")
+        fbar_l.addWidget(note)
+        self._note = note
+        import wishlist_enrich
+        if wishlist_enrich.hub is not None:
+            wishlist_enrich.hub.busy_changed.connect(self._on_refresh_busy)
+        root.addWidget(fbar)
+        self._filter_bar = fbar
 
         # ── Inline status message — shown instead of the grid when
         # wishlist_path is unconfigured or unreachable ─────────────────────
@@ -407,16 +651,100 @@ class WishlistView(QWidget):
         self._last_mtime = wishlist_store.get_mtime()
         self._rebuild()
 
+    def _on_refresh_busy(self, n: int):
+        """A Refresh Metadata finished its last game: show the results (its
+        progress is in the strip, like any other refresh)."""
+        self.set_busy(bool(n))
+        if not n:
+            self._rebuild()
+
+    # ── Header: sort, search, bell, refresh, progress strip ──────────────
+
+    def _sort_key(self) -> str:
+        return self.sort_combo.currentData() or "manual"
+
+    def _can_reorder(self) -> bool:
+        return (self._filter == "all" and self._sort_key() == "manual"
+                and not self.search_box.text().strip())
+
+    def _on_sort_changed(self, _i=None):
+        db.set_setting("wishlist_sort", self._sort_key())
+        self._rebuild()
+
+    def attach_library(self, library_view):
+        """Share the library's progress strip, bell count and notifications
+        panel, so this page shows exactly what the others do."""
+        self._library = library_view
+        library_view.status_changed.connect(self._mirror_status)
+        library_view.badge_changed.connect(self.notification_bell.set_count)
+        self.notification_bell.clicked.connect(
+            lambda: library_view._on_notification_bell_clicked(self.notification_bell))
+        self.notification_bell.set_count(db.get_unread_count())
+        if library_view.status_bar.isVisible() or library_view.status_bar.text():
+            self._mirror_status(library_view.status_bar.text(),
+                                not library_view.status_bar.isHidden())
+
+    def _mirror_status(self, text: str, shown: bool):
+        self.status_bar.setText(text)
+        self.status_bar.setVisible(shown)
+
+    def set_busy(self, busy: bool):
+        if busy:
+            self.refresh_btn.start_spin()
+        else:
+            self.refresh_btn.stop_spin()
+            self.refresh_btn.setEnabled(True)
+
+    def _on_refresh_clicked(self):
+        """Re-read the wishlist from the NAS, then fetch whatever's missing
+        and check whatever trackers are due (Refresh Metadata in a tile's
+        menu re-fetches everything)."""
+        self._last_mtime = None
+        self._rebuild()
+        self.changed.emit()
+        import wishlist_enrich
+        due = wishlist_enrich.items_due()
+        w = wishlist_enrich.start() if due else None
+        if w is not None:
+            self.set_busy(True)
+        else:
+            self.set_busy(False)
+            if hasattr(self, "_library"):
+                self._library.show_status("✓ Wishlist up to date — nothing missing to fetch",
+                                          timeout=3000)
+        self.refresh_requested.emit()
+
+    def set_filter(self, key: str):
+        """Show only one group of items (item_group); 'all' shows every item
+        and is the only view where drag-to-reorder works."""
+        if key not in self._filter_btns:
+            key = "all"
+        self._filter = key
+        for k, (b, _label) in self._filter_btns.items():
+            b.setChecked(k == key)
+        self._rebuild()
+
+    def _update_filter_labels(self, items: list):
+        groups = [item_group(it) for it in items]
+        new = any(wishlist_tracking.is_new(it) for it in items)
+        for key, (b, label) in self._filter_btns.items():
+            n = len(items) if key == "all" else groups.count(key)
+            dot = "●  " if key == "hits" and new else ""
+            b.setText(f"{dot}{label}  {n}")
+            b.setToolTip("Drag to reorder works in All" if key != "all" else "")
+
     def _poll_for_changes(self):
         mtime = wishlist_store.get_mtime()
         if mtime != self._last_mtime:
             self._last_mtime = mtime
             self._rebuild()
+            self.changed.emit()      # sidebar count / "new" pill
 
     # ── Rebuild ────────────────────────────────────────────────────────────
 
     def _rebuild(self):
         status = wishlist_store.location_status()
+        self._filter_bar.setVisible(status == "ok")
         if status != "ok":
             self._clear_tiles()
             self.scroll.hide()
@@ -439,7 +767,13 @@ class WishlistView(QWidget):
         self.add_btn.setEnabled(True)
         self.restore_btn.setEnabled(True)
 
-        self._items = wishlist_store.get_items()
+        all_items = wishlist_store.get_items()
+        self._update_filter_labels(all_items)
+        q = self.search_box.text().strip()
+        shown = [it for it in all_items
+                 if (self._filter == "all" or item_group(it) == self._filter)
+                 and (not q or matches_search(it, q))]
+        self._items = sort_items(shown, self._sort_key())
         self._clear_tiles()
 
         avail_w = max(1, self.scroll.viewport().width()
@@ -451,6 +785,11 @@ class WishlistView(QWidget):
         self._row_h  = self._tile_h + self.ROW_SPACING
 
         if not self._items:
+            q = self.search_box.text().strip()
+            self.empty_label.setText(
+                f"No wishlist games match \u201c{q}\u201d." if q else
+                "Your wishlist is empty. Add games you want to get later."
+                if self._filter == "all" else "Nothing here right now.")
             self.canvas.setFixedSize(self.scroll.viewport().size())
             self.empty_label.setGeometry(0, 0, self.canvas.width(), self.canvas.height())
             self.empty_label.show()
@@ -580,7 +919,8 @@ class WishlistView(QWidget):
             self.MARGIN_LEFT, self.MARGIN_TOP, self.COL_SPACING)
 
     def _on_canvas_drag_enter(self, event):
-        if not event.mimeData().hasFormat(_WISHLIST_DRAG_MIME):
+        # reordering a filtered / searched / sorted view would scramble the order
+        if not self._can_reorder() or not event.mimeData().hasFormat(_WISHLIST_DRAG_MIME):
             event.ignore()
             return
         event.acceptProposedAction()
@@ -599,7 +939,7 @@ class WishlistView(QWidget):
         self.canvas.update()
 
     def _on_canvas_drop(self, event):
-        if not event.mimeData().hasFormat(_WISHLIST_DRAG_MIME):
+        if not self._can_reorder() or not event.mimeData().hasFormat(_WISHLIST_DRAG_MIME):
             event.ignore()
             self._drag_insert_index = None
             self.canvas.update()

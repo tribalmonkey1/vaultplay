@@ -241,9 +241,11 @@ def slugify_game_name(name: str) -> str:
       "Resident Evil: Village"         → "resident-evil-village"
       "Sons of the Forest"             → "sons-of-the-forest"
     """
-    s = name.lower()
-    # Strip punctuation that should disappear entirely (not become a dash)
-    s = re.sub(r"[''':.,!?&]", "", s)
+    import gamematch
+    s = gamematch.fold_accents(name).lower()        # "Pokémon" → "pokemon"
+    # Strip punctuation that should disappear entirely (not become a dash) —
+    # straight and curly apostrophes alike ("Baldur’s" → "baldurs")
+    s = re.sub(r"['’‘`´:.,!?&™®©]", "", s)
     # Replace remaining non-alphanumeric runs with a single dash
     s = re.sub(r"[^a-z0-9]+", "-", s)
     return s.strip("-")
@@ -288,6 +290,148 @@ def numeral_slugs(name: str) -> dict:
         n = int(w) if (w.isdigit() and i not in keep and not w.startswith("0")) else 0
         roman.append(_int_to_roman(n) if 0 < n <= _MAX_SEQUEL_NUMBER else w)
     return {"as_is": as_is, "arabic": "-".join(arabic), "roman": "-".join(roman)}
+
+
+# ── Title without its subtitle ────────────────────────────────────────────────
+# Sites often list a game under its main title only: "Atelier Ryza 2: Lost
+# Legends & the Secret Fairy" lives at /atelier-ryza-2/. Tried after the full
+# name, and only accepted when the page mentions the subtitle.
+
+_SUBTITLE_SEP = re.compile(r"\s*:\s+|\s+[-\u2013\u2014]\s+")
+_STOP = {"the", "of", "a", "an", "and", "to", "in", "on", "for", "at", "by"}
+
+
+def subtitle_split(name: str):
+    """(main title, subtitle) when the name has a subtitle and the main title
+    is specific enough to stand alone — ends in a sequel number ("Atelier
+    Ryza 2") or has 3+ words. Otherwise None ("Ys: Memories of Celceta" —
+    a page called just "Ys" could be anything)."""
+    parts = _SUBTITLE_SEP.split(name or "", maxsplit=1)
+    if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+        return None
+    base, sub = parts[0].strip(), parts[1].strip()
+    words = slugify_game_name(base).split("-")
+    if len(words) < 2:
+        return None
+    last = words[-1]
+    import gamematch
+    numbered = last.isdigit() or 0 < gamematch._roman_value(last) <= _MAX_SEQUEL_NUMBER
+    if not numbered and len(words) < 3:
+        return None
+    return base, sub
+
+
+def _plain_words(text: str) -> str:
+    import gamematch
+    t = gamematch.fold_accents(text).lower().replace("&", " and ")
+    t = re.sub(r"['\u2019\u2018`.]", "", t)
+    return " " + " ".join(re.sub(r"[^a-z0-9]+", " ", t).split()) + " "
+
+
+_HEAD_ZONES = re.compile(
+    r"<title[^>]*>(.*?)</title>|<h[1-3][^>]*>(.*?)</h[1-3]>"
+    r"|<meta[^>]+content=[\"']([^\"']*)[\"']", re.I | re.S)
+_MAIN_START = re.compile(r"<(?:article|main)\b|class=[\"'][^\"']*entry-content", re.I)
+
+
+def _page_self_text(html_text: str) -> str:
+    """Where a page names itself: <title>, headings, meta tags, and the start
+    of its main article — not sidebars, menus or related-posts lists (which
+    can name other games of the series)."""
+    import html as _html
+    h = re.sub(r"<(script|style)\b.*?</\1>", " ", html_text or "", flags=re.I | re.S)
+    zones = [" ".join(g for g in m.groups() if g) for m in _HEAD_ZONES.finditer(h)]
+    m = _MAIN_START.search(h)
+    if m:
+        chunk = h[m.start():m.start() + 6000]
+        end = re.search(r"</(?:article|main)>|<(?:aside|footer)\b|class=[\"'][^\"']*(?:sidebar|related|comments?)",
+                        chunk, re.I)
+        if end:
+            chunk = chunk[:end.start()]
+        zones.append(re.sub(r"<[^>]+>", " ", chunk)[:2500])
+    return _html.unescape(re.sub(r"<[^>]+>", " ", " ".join(zones)))
+
+
+# "#6615 Updated  HYPERVISOR  Crimson Desert …": the label, in capitals,
+# within a few words after the site's post number
+_HYPERVISOR_RE = re.compile(r"#\d{2,7}\b(?:\W+\w+){0,6}?\W+HYPERVISOR\b")
+
+
+# <h1 class="post-title entry-title">Game (Hypervisor …)</h1>
+_TITLE_H1_RE = re.compile(
+    r"<h1\b[^>]*class=[\"'][^\"']*\b(?:post-title|entry-title)\b[^\"']*[\"'][^>]*>(.*?)</h1>",
+    re.I | re.S)
+_PAREN_HV_RE = re.compile(r"\(\s*hypervisor\b[^)]*\)?", re.I)
+
+
+def detect_hypervisor(html_text: str) -> bool:
+    """Does the page flag this release as needing HYPERVISOR privileges?
+    Either way a tracker site marks it:
+      • the capitalised label within a few words after its "#1234" post
+        number ("#6615 Updated  HYPERVISOR  Crimson Desert …") — where the
+        page describes itself, not a sidebar listing other games, and not
+        the word in passing;
+      • "(Hypervisor …)" in the post's own title heading
+        (<h1 class="post-title entry-title">Game (Hypervisor Bypass)</h1>).
+    Only PC trackers' flags are kept (db.update_version_tracker_result,
+    wishlist_tracking.apply_results)."""
+    import html as _html
+    if _HYPERVISOR_RE.search(" ".join(_page_self_text(html_text).split())):
+        return True
+    for m in _TITLE_H1_RE.finditer(html_text or ""):
+        title = _html.unescape(re.sub(r"<[^>]+>", " ", m.group(1)))
+        if _PAREN_HV_RE.search(title):
+            return True
+    return False
+
+
+def page_mentions(html_text: str, subtitle: str) -> bool:
+    """Does the page call itself this game? The subtitle — whole phrase, or
+    at least two thirds of its meaningful words (punctuation, case and
+    "&"/"and" ignored) — must appear in the page's title, headings, meta tags
+    or the start of its main article."""
+    text = _plain_words(_page_self_text(html_text))
+    phrase = _plain_words(subtitle)
+    if phrase.strip() and phrase in text:
+        return True
+    words = [w for w in phrase.split() if len(w) >= 3 and w not in _STOP]
+    if not words:
+        return False
+    hits = sum(1 for w in words if f" {w} " in text)
+    return hits * 3 >= len(words) * 2
+
+
+def tracking_names(game) -> list:
+    """The names a game is looked up by on formula sites: its matched title
+    ("Baldur's Gate 3") and its cleaned folder name ("baldurs gate iii"),
+    without duplicates (same slug). The raw folder name only if neither
+    exists."""
+    out, seen = [], set()
+    for key in ("title", "display_name", "folder_name"):
+        if key == "folder_name" and out:
+            break
+        try:
+            n = (game[key] or "").strip()
+        except (KeyError, IndexError):
+            n = ""
+        s = slugify_game_name(n) if n else ""
+        if s and s not in seen:
+            seen.add(s)
+            out.append(n)
+    return out
+
+
+# Bump when the way games are looked up changes, so earlier misses are
+# retried with the new lookups (2: main title without its subtitle).
+TRACKING_LOOKUP_VERSION = 2
+
+
+def tracking_key(game) -> str:
+    """What a "not on this site" result was based on: when this changes (the
+    game got matched, renamed, cleaned up better, or the lookups improved)
+    it's worth asking again."""
+    names = "|".join(sorted(slugify_game_name(n) for n in tracking_names(game)))
+    return f"v{TRACKING_LOOKUP_VERSION}:{names}"
 
 
 def slug_attempts(name: str, preferred: str = "") -> list:
@@ -708,9 +852,31 @@ def _redirected_to_other_sequel(asked: str, landed: str) -> bool:
     return gamematch.sequel_mismatch(want, got)
 
 
-def check_tracker(tracker_row, is_formula_site: bool = False) -> dict:
+def _redirected_to_other_title(asked: str, landed: str) -> bool:
+    """The page landed on names a different title than the one asked for —
+    any extra or different words, not just another sequel number
+    ("/divinity" → "/divinity-original-sin-enhanced-edition/"). Edition words
+    and numeral spelling don't count ("-deluxe-edition", ii = 2)."""
+    want, got = _page_slug(asked), _page_slug(landed)
+    if not want or not got or want == got:
+        return False
+    import gamematch
+    return gamematch._match_tokens(want, False) != gamematch._match_tokens(got, False)
+
+
+def check_tracker(tracker_row, is_formula_site: bool = False,
+                  must_mention: Optional[str] = None, strict: bool = False) -> dict:
     """
     Fetch the tracker's source URL and extract the current version.
+
+    strict: a redirect to ANY differently named page counts as a different
+    game (wishlist lookups — the title is typed in full, so the site's
+    closest guess is never right), not only one to another sequel.
+
+    must_mention: a page found by a shortened name (subtitle dropped, see
+    subtitle_split) only counts if it mentions that subtitle — otherwise it's
+    'no_match' (it may be a different game: "Final Fantasy VII" for
+    "Final Fantasy VII: Remake").
 
     tracker_row must expose: source_url (precomputed), id, last_status.
     Compute source_url as base_url + path + suffix — pass the joined row
@@ -781,7 +947,8 @@ def check_tracker(tracker_row, is_formula_site: bool = False) -> dict:
     # WordPress sites answer a missing page by redirecting to their closest
     # guess, so /ys-vii lands on /ys-viii-lacrimosa-of-dana/ — that page's
     # version is not this game's.
-    if resp.history and _redirected_to_other_sequel(source_url, resp.url):
+    if resp.history and (_redirected_to_other_sequel(source_url, resp.url)
+                         or (strict and _redirected_to_other_title(source_url, resp.url))):
         resp.close()
         status = "no_match" if is_formula_site else "error"
         log.info("[VERSION] %s redirected to %s — a different game → %s",
@@ -815,6 +982,11 @@ def check_tracker(tracker_row, is_formula_site: bool = False) -> dict:
         return {**result_base, "status": "error",
                 "error_msg": f"Decode error: {e}"}
 
+    if must_mention and not page_mentions(html_text, must_mention):
+        log.info("[VERSION] %s doesn't mention '%s' — not this game (no_match)",
+                 source_url, must_mention)
+        return {**result_base, "status": "no_match", "error_msg": None}
+
     # ── Parse ─────────────────────────────────────────────────────────────────
     matches = find_versions(html_text)
     best    = highest_per_format(matches)
@@ -827,6 +999,9 @@ def check_tracker(tracker_row, is_formula_site: bool = False) -> dict:
     if dotted or plain or date or codes:
         log.info("[VERSION] %s → dotted=%s plain=%s date=%s codes=%s",
                  source_url, dotted, plain, date, codes or "-")
+        hv = detect_hypervisor(html_text)
+        if hv:
+            log.info("[VERSION] %s → HYPERVISOR", source_url)
         return {
             **result_base,
             "status":         "ok",
@@ -834,6 +1009,7 @@ def check_tracker(tracker_row, is_formula_site: bool = False) -> dict:
             "plain_version":  plain,
             "date_version":   date,
             "version_codes":  codes,
+            "hypervisor":     hv,
             "error_msg":      None,
         }
     else:

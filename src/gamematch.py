@@ -301,24 +301,89 @@ def title_match_score(query: str, candidate: str) -> float:
     return round(max(full, core), 3)
 
 
-def best_title_match(query, items, name=lambda x: x, threshold: float = MATCH_THRESHOLD):
+# ── Release year ──────────────────────────────────────────────────────────────
+# "Dead Space (2008)" vs "Dead Space (2023)": same name, different games. A
+# year in the folder/archive name picks between results that fit the name
+# equally well.
+
+_YEAR = r"(19[7-9]\d|20[0-4]\d)"
+_PAREN_YEAR_RE = re.compile(r"[\(\[]\s*" + _YEAR + r"\s*[\)\]]")
+_TRAILING_YEAR_RE = re.compile(r"(?:^|[\s._\-])" + _YEAR + r"\s*$")
+
+
+def name_year(text: str) -> Optional[int]:
+    """A release year written in a folder/file name: "Dead Space (2008)",
+    "prey(2017)-(65935)", "Dead.Space.2008-RELOADED" → 2008 / 2017 / 2008.
+    (A trailing number like "Battlefield 1942" is read too, but it's only
+    ever a tie-breaker, so a title that merely ends in a number is safe.)"""
+    if not text:
+        return None
+    m = _PAREN_YEAR_RE.search(text)
+    if m:
+        return int(m.group(1))
+    try:
+        import scanner
+        cleaned = scanner.clean_folder_name(text)
+    except Exception:
+        cleaned = text
+    m = _TRAILING_YEAR_RE.search(cleaned or "")
+    return int(m.group(1)) if m else None
+
+
+def _strip_paren_year(name: str) -> str:
+    """"Dead Space (2008)" → "Dead Space" — a site's own disambiguation, not
+    part of the title, so it doesn't count against the match."""
+    return _PAREN_YEAR_RE.sub("", name or "").strip()
+
+
+def _paren_year(name: str) -> Optional[int]:
+    m = _PAREN_YEAR_RE.search(name or "")
+    return int(m.group(1)) if m else None
+
+
+def best_title_match(query, items, name=lambda x: x, threshold: float = MATCH_THRESHOLD,
+                     year: Optional[int] = None, year_of=None):
     """(item, score) for the item whose name(item) best fits `query` (a
     string, or several names to try — the highest score counts), or
     (None, best_score) if none reaches `threshold`. Ties keep the earlier
-    item (the search service's own ranking)."""
+    item (the search service's own ranking) — unless `year` is given: then
+    among the items that fit the name as well as the best one (within 0.02),
+    the first released that year (±1, regional dates differ) wins. year_of(item)
+    gives an item's release year; by default a "(2008)" in its name."""
     queries = [query] if isinstance(query, str) else [x for x in query if x]
-    best, best_score = None, 0.0
+    scored = []
     for it in items:
-        s = max((title_match_score(qq, name(it) or "") for qq in queries), default=0.0)
+        nm = _strip_paren_year(name(it) or "")
+        s = max((title_match_score(qq, nm) for qq in queries), default=0.0)
+        scored.append((s, it))
+    best, best_score = None, 0.0
+    for s, it in scored:
         if s > best_score:
             best, best_score = it, s
-    return (best, best_score) if best_score >= threshold else (None, best_score)
+    if best_score < threshold:
+        return None, best_score
+    if year:
+        get_year = year_of or (lambda it: _paren_year(name(it) or ""))
+        for s, it in scored:
+            if s >= best_score - 0.02:
+                try:
+                    y = get_year(it) or _paren_year(name(it) or "")
+                except Exception:
+                    y = None
+                if y and abs(int(y) - int(year)) <= 1:
+                    return it, s
+    return best, best_score
 
 
 def search_name_variants(name: str) -> list:
     """Names to search for, most specific first: as cleaned, then without
     edition words ("... Deluxe Edition" → "..."), then with 'and' as '&'."""
     stripped = re.sub(r"\s*\bgame of the year\b", "", name or "", flags=re.I)
+    # "Director's Cut" / "Final Cut" are editions too ("Assassin's Creed -
+    # Directors Cut" → "Assassin's Creed")
+    stripped = re.sub(r"\s*[-:\u2013]?\s*\b(?:director'?s|directors\u2019|final)\s+cut\b(?=\s*(?:edition)?\s*$)",
+                      "", stripped, flags=re.I)
+    stripped = re.sub(r"\s*[-:\u2013]\s*$", "", stripped).strip()
     stripped = " ".join(w for w in stripped.split()
                         if w.lower().strip(":-–") not in _EDITION_WORDS)
     out = [name]
@@ -331,6 +396,21 @@ def search_name_variants(name: str) -> list:
         if v not in out:
             out.append(v)
     return out
+
+
+def fallback_queries(name: str) -> list:
+    """Last-resort searches when nothing matched: the name without its
+    numbers ("1080 Avalanche" → "Avalanche"). A site's search may treat a
+    number glued to a symbol ("1080°", "SimCity™ 4") as a different word, so
+    the number can stop the real game from coming back at all. Whatever this
+    finds is still scored against the FULL name, so a game called just
+    "Avalanche" can never be accepted. Only when a distinctive word (4+
+    letters) is left."""
+    words = (name or "").split()
+    rest = [w for w in words if not re.fullmatch(r"[\W\d]*\d[\W\d]*", w)]
+    if len(rest) == len(words) or not any(len(re.sub(r"\W", "", w)) >= 4 for w in rest):
+        return []
+    return [" ".join(rest)]
 
 
 def _numeral_spellings(name: str) -> list:
@@ -451,6 +531,46 @@ def sequel_mismatch(ours: str, text: str) -> bool:
             if nxt is not None and _is_seq_num(nxt):
                 return nxt != num
             return False
+    return False
+
+
+# Words a video title may put right after a game's name without it being a
+# different game: trailer kinds, platforms, quality, regions.
+_VIDEO_WORDS = {
+    "trailer", "trailers", "official", "launch", "gameplay", "teaser", "reveal",
+    "announcement", "announce", "e3", "gamescom", "tgs", "pax", "hd", "4k", "1080p",
+    "720p", "60fps", "intro", "opening", "cinematic", "cgi", "cutscene", "demo",
+    "video", "commercial", "ad", "tv", "spot", "promo", "story", "debut", "first",
+    "look", "full", "game", "the", "a", "pc", "xbox", "360", "one", "ps1", "ps2",
+    "ps3", "ps4", "ps5", "psp", "vita", "playstation", "gamecube", "gc", "wii",
+    "switch", "nintendo", "ds", "3ds", "steam", "remastered", "remaster", "edition",
+    "version", "original", "classic", "us", "usa", "na", "eu", "jp", "japan",
+    "japanese", "english", "by", "from", "on", "for", "and", "with", "in", "of",
+    "retro", "review", "walkthrough", "part", "longplay", "playthrough",
+}
+
+
+def different_title(ours: str, text: str) -> bool:
+    """True when `text` (a video title) continues our game's name with a word
+    that makes it another game: ours "Tom Clancy's Splinter Cell" vs "Splinter
+    Cell Blacklist …", "… Splinter Cell: Conviction - E3 trailer", "… Splinter
+    Cell: Deathwatch | Netflix". Trailer words, platforms, regions and years
+    after the name don't count ("Splinter Cell (2002) Xbox Trailer", "Original
+    Splinter Cell Intro HD"). Our full name is looked for first, then its last
+    two words (videos often drop a prefix like "Tom Clancy's"). False when the
+    name isn't found at all (can't tell)."""
+    q = _match_tokens(ours, keep_editions=False)
+    t = _match_tokens(re.sub(r"[-_/+|]", " ", text or ""), keep_editions=True)
+    if not q or not t:
+        return False
+    for base in ([q] + ([q[-2:]] if len(q) > 2 else [])):
+        n = len(base)
+        for i in range(len(t) - n + 1):
+            if t[i:i + n] == base:
+                nxt = t[i + n] if i + n < len(t) else None
+                if nxt is None or nxt in _VIDEO_WORDS or nxt.isdigit():
+                    return False
+                return True
     return False
 
 

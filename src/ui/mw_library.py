@@ -461,6 +461,9 @@ class MainWindowLibraryMixin:
         elif type_ == "app_update":
             self._show_settings()
             self.settings_view.show_about()
+        elif type_ == "wishlist_tracker_hit":
+            self.sidebar._on_item_clicked("wishlist")
+            self.wishlist_view.set_filter("hits")
         elif type_ in ("protondb_change", "save_backup_failed", "corrupted_archive",
                        "nas_update") and game_id is not None:
             self._show_game_detail(game_id)
@@ -576,6 +579,16 @@ class MainWindowLibraryMixin:
 
         clicked = msg.clickedButton()
         if clicked == remove_btn:
+            # trackers the wishlist already found go to the library game
+            try:
+                import wishlist_tracking
+                item = wishlist_store.get_item(match["wishlist_id"])
+                game = next((g for g in db.get_all_games()
+                             if g["folder_name"] == match["folder_name"]), None)
+                if item and game:
+                    wishlist_tracking.carry_to_game(item, game["id"])
+            except Exception:
+                log.warning("Wishlist: carrying trackers over failed", exc_info=True)
             wishlist_store.remove_item(match["wishlist_id"])
             self._refresh_wishlist_sidebar()
             if self.stack.currentIndex() == 3:

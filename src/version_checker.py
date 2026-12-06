@@ -52,20 +52,39 @@ def _numeral_pref_key(site_id) -> str:
     return f"version_site_numerals.{site_id}"
 
 
-def check_formula_site(name: str, site) -> tuple:
-    """Check a formula site for one game, trying the name's roman/arabic
-    numeral variants (see version_check.slug_attempts) until a page exists.
+def check_formula_site(names, site, strict: bool = False) -> tuple:
+    """Check a formula site for one game, trying each of its names (matched
+    title, then cleaned folder name — version_check.tracking_names) in their
+    roman/arabic numeral variants (version_check.slug_attempts) until a page
+    exists.
     Returns (result, path) for the attempt that decided it: the first "ok",
     the first "error" (retried next run), or the last "no_match". A working
     variant's numeral style is remembered for this site and tried first next
     time; the path that worked is what the tracker stores."""
     pref = db.get_setting(_numeral_pref_key(site["id"]), "")
-    attempts = vc.slug_attempts(name, pref)
+    if isinstance(names, str):
+        names = [names]
+    attempts, seen = [], set()
+    def add(name, must_mention=None):
+        for slug, style in vc.slug_attempts(name, pref):
+            if slug not in seen:
+                seen.add(slug)
+                attempts.append((slug, style, must_mention))
+    for name in names:
+        add(name)
+    # then the main title alone ("Atelier Ryza 2" for "…: Lost Legends & the
+    # Secret Fairy") — accepted only if that page mentions the subtitle
+    if not strict:      # (a wishlist title is typed in full: no shortening)
+        for name in names:
+            split = vc.subtitle_split(name)
+            if split:
+                add(split[0], must_mention=split[1])
     result, path = None, None
-    for slug, style in attempts:            # each request is paced per website
+    for slug, style, must in attempts:      # each request is paced per website
         path = f"/{slug}"
         url = vc.build_url(site["base_url"], path, site["suffix"] or "")
-        result = vc.check_tracker({"id": None, "source_url": url}, is_formula_site=True)
+        result = vc.check_tracker({"id": None, "source_url": url}, is_formula_site=True,
+                                  must_mention=must, **({"strict": True} if strict else {}))
         if result["status"] == "ok":
             if style and style != pref:
                 db.set_setting(_numeral_pref_key(site["id"]), style)
@@ -128,8 +147,7 @@ class VersionAutoTrackWorker(QThread):
                 f"Auto-track {i+1}/{total} — {title} @ {site['label']}"
             )
 
-            result, path = check_formula_site(
-                game["display_name"] or game["folder_name"], site)
+            result, path = check_formula_site(vc.tracking_names(game), site)
             checked += 1
             status   = result["status"]
 
@@ -143,6 +161,7 @@ class VersionAutoTrackWorker(QThread):
                     plain_version  = result["plain_version"],
                     date_version   = result["date_version"],
                     version_codes  = result.get("version_codes"),
+                    hypervisor     = result.get("hypervisor"),
                 )
                 found += 1
                 log.info("Auto-track OK: %s @ %s → dotted=%s plain=%s date=%s",
@@ -151,7 +170,8 @@ class VersionAutoTrackWorker(QThread):
                          result["date_version"])
             elif status == "no_match":
                 # Log as no_match — won't be retried for this game/site pair
-                db.log_autotrack_attempt(game["id"], site["id"], "no_match")
+                db.log_autotrack_attempt(game["id"], site["id"], "no_match",
+                                         vc.tracking_key(game))
                 log.debug("Auto-track no_match: %s @ %s", title, site["label"])
             else:
                 # error — do NOT log, will be retried next scan
@@ -160,6 +180,122 @@ class VersionAutoTrackWorker(QThread):
                             title, site["label"], result.get("error_msg"))
 
         log.info("VersionAutoTrackWorker done: found=%d checked=%d errors=%d",
+                 found, checked, errors)
+        self.finished.emit(found, checked, errors)
+
+
+# ── WishlistTrackWorker ───────────────────────────────────────────────────────
+
+def wishlist_items_due() -> list:
+    """Wishlist items whose tracker check is due (wishlist_tracking.is_due),
+    or [] when the wishlist isn't set up / no formula sites exist."""
+    import wishlist_store
+    import wishlist_tracking as wt
+    try:
+        if not wishlist_store.is_configured():
+            return []
+        sites = [s for s in db.get_version_sites() if s["auto_track_new_games"]]
+        if not sites:
+            return []
+        # due, and some tracker covers one of its platforms
+        return [it for it in wishlist_store.get_items()
+                if wt.is_due(it) and any(wt.site_covers(it, s) for s in sites)]
+    except Exception:
+        log.warning("Wishlist tracker: couldn't read the wishlist", exc_info=True)
+        return []
+
+
+def wishlist_items_now(item_ids: list) -> list:
+    """These wishlist items, to check now whatever their schedule (Refresh
+    Metadata) — if they're out (or might be) and a tracker covers one of
+    their platforms."""
+    import release_dates
+    import wishlist_store
+    import wishlist_tracking as wt
+    sites = [s for s in db.get_version_sites() if s["auto_track_new_games"]]
+    out = []
+    for iid in item_ids:
+        it = wishlist_store.get_item(iid)
+        if (it and (it.get("title") or "").strip()
+                and release_dates.is_out(release_dates.read(it.get("release_date", ""))) is True
+                and any(wt.site_covers(it, s) for s in sites)):
+            out.append(it)
+    return out
+
+
+class WishlistTrackWorker(QThread):
+    """
+    Looks up due wishlist items (wishlist_tracking.is_due) on the formula
+    sites for their platforms (a Switch tracker isn't asked about a PC-only
+    game): a site where the item was already found is re-read at its stored
+    page; elsewhere the title is tried as a new library game's would be
+    (check_formula_site). Each item's result is written back to the shared
+    wishlist file as soon as all its sites are done.
+
+    finished(found, checked, errors): found = items found for a platform
+    for the first time.
+    """
+    progress = pyqtSignal(int, int, str)
+    finished = pyqtSignal(int, int, int)
+
+    def __init__(self, items: Optional[list] = None):
+        super().__init__()
+        self._items = items
+
+    def run(self):
+        import wishlist_store
+        import wishlist_tracking as wt
+        items = self._items if self._items is not None else wishlist_items_due()
+        sites = [s for s in db.get_version_sites() if s["auto_track_new_games"]]
+        if not items or not sites:
+            self.finished.emit(0, 0, 0)
+            return
+        ops = [(it, s) for it in items for s in sites if wt.site_covers(it, s)]
+        left = {}
+        for it, _s in ops:
+            left[it["id"]] = left.get(it["id"], 0) + 1
+        results = {it["id"]: [] for it in items}
+        found = checked = errors = 0
+        log.info("Wishlist tracker: %d item(s), %d site lookup(s)", len(left), len(ops))
+        rot = request_pacing.Rotation(
+            ops, host=lambda op: request_pacing.host_of(op[1]["base_url"]))
+        for i, (item, site) in enumerate(rot):
+            title = item["title"]
+            self.progress.emit(i + 1, len(ops),
+                               f"Wishlist tracker {i + 1}/{len(ops)} — {title} @ {site['label']}")
+            known = wt.hit_for_site(item, site["base_url"])
+            try:
+                if known and known.get("url"):
+                    path = known.get("path")
+                    res = vc.check_tracker({"id": None, "source_url": known["url"]},
+                                           is_formula_site=True, strict=True)
+                else:
+                    res, path = check_formula_site([title], site, strict=True)
+            except Exception as e:
+                res, path = {"status": "error", "error_msg": str(e)}, None
+            checked += 1
+            if res["status"] == "error":
+                errors += 1
+                log.warning("Wishlist tracker error: %s @ %s — %s",
+                            title, site["label"], res.get("error_msg"))
+            elif res["status"] == "ok":
+                log.info("Wishlist tracker hit: %s @ %s → dotted=%s plain=%s date=%s",
+                         title, site["label"], res.get("dotted_version"),
+                         res.get("plain_version"), res.get("date_version"))
+            results[item["id"]].append(
+                ({"base_url": site["base_url"], "label": site["label"],
+                  "platform": site["platform"] or "pc"}, path, res))
+            left[item["id"]] -= 1
+            if left[item["id"]] == 0:
+                first = {"hit": []}
+
+                def _apply(tr, rs=results[item["id"]], keep=wt.item_platforms(item)):
+                    first["hit"] = wt.apply_results(tr, rs, keep_platforms=keep)
+                if not wishlist_store.update_tracker(item["id"], _apply):
+                    log.warning("Wishlist tracker: couldn't save the result for '%s'", title)
+                elif first["hit"]:
+                    found += 1
+        log.info("Wishlist tracker done: %d first hit(s), %d check(s), %d error(s)",
                  found, checked, errors)
         self.finished.emit(found, checked, errors)
 
@@ -257,6 +393,7 @@ class VersionCheckWorker(QThread):
                 plain_version  = result["plain_version"],
                 date_version   = result["date_version"],
                 version_codes  = result.get("version_codes"),
+                hypervisor     = result.get("hypervisor"),
                 error_msg      = result.get("error_msg"),
             )
             if status == "ok":
@@ -329,8 +466,7 @@ class VersionBackfillWorker(QThread):
                 f"Backfill {i+1}/{total} — {title}"
             )
 
-            result, path = check_formula_site(
-                game["display_name"] or game["folder_name"], site)
+            result, path = check_formula_site(vc.tracking_names(game), site)
             checked += 1
             status   = result["status"]
 
@@ -343,13 +479,15 @@ class VersionBackfillWorker(QThread):
                     plain_version  = result["plain_version"],
                     date_version   = result["date_version"],
                     version_codes  = result.get("version_codes"),
+                    hypervisor     = result.get("hypervisor"),
                 )
                 found += 1
                 log.info("Backfill OK: %s → dotted=%s plain=%s date=%s",
                          title, result["dotted_version"], result["plain_version"],
                          result["date_version"])
             elif status == "no_match":
-                db.log_autotrack_attempt(game["id"], self._site_id, "no_match")
+                db.log_autotrack_attempt(game["id"], self._site_id, "no_match",
+                                         vc.tracking_key(game))
                 log.debug("Backfill no_match: %s", title)
             else:
                 errors += 1

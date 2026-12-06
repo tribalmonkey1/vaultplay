@@ -25,6 +25,13 @@ class VersionTrackingPageMixin:
 
     # ── Version Tracking ──────────────────────────────────────────────────────
 
+    def _on_wishlist_badge_toggled(self, on: bool):
+        self._save("wishlist_sidebar_new_badge", "true" if on else "false")
+        try:
+            self.window()._refresh_wishlist_sidebar()
+        except Exception:
+            pass
+
     def _build_version_tracking_page(self) -> QScrollArea:
         scroll, layout = self._scrollable_page("Version Tracking")
 
@@ -68,6 +75,19 @@ class VersionTrackingPageMixin:
             "pair build IDs with version numbers, so a game you only know the "
             "build (or version) of still compares against trackers",
             steamdb_toggle)
+
+        # Per PC (settings live in this PC's own database): one person may
+        # want the sidebar pill, another just the bell notification
+        wl_badge_toggle = SettingsToggle(
+            db.get_setting("wishlist_sidebar_new_badge", "true") == "true")
+        wl_badge_toggle.changed.connect(self._on_wishlist_badge_toggled)
+        self._make_setting_row(
+            layout, "wishlist_sidebar_new_badge",
+            "Show New Wishlist Hits in Sidebar",
+            "Show \u201c1 new\u201d next to Wishlist for a week after a wishlist game "
+            "is first found on a tracker. The bell notification comes either way. "
+            "This PC only",
+            wl_badge_toggle)
 
         # ── Status + manual trigger ───────────────────────────────────────────
         layout.addSpacing(16)

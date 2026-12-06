@@ -73,6 +73,104 @@ class MainWindowUpdatesMixin:
             ids = self._pending_new_game_ids
             self._pending_new_game_ids = []
             self._start_auto_track(ids)
+        else:
+            # then any wishlist items that came due while the slot was busy
+            from PyQt6.QtCore import QTimer
+            QTimer.singleShot(0, self._start_wishlist_tracking)
+
+    # ── Wishlist tracker checks ──────────────────────────────────────────────
+
+    def _start_wishlist_tracking(self, item_ids=None):
+        """Check wishlist items that are due (out, and 2 weeks — or a month —
+        since their last check, on any PC) — or, with item_ids (Refresh
+        Metadata), those items now, whatever their schedule. Its own slot:
+        it doesn't wait for a long library check (request_pacing spaces
+        requests to each site across every worker, so running alongside is
+        still gentle on the sites)."""
+        if item_ids is None:
+            # missing metadata / art / trailer: retried on the same schedule
+            # (its own worker — it asks SteamGridDB/Steam/IGDB, not trackers)
+            try:
+                import wishlist_enrich
+                wishlist_enrich.start()
+            except Exception:
+                log.warning("Wishlist metadata: couldn't start", exc_info=True)
+        if getattr(self, "_wishlist_worker", None) is not None:
+            if item_ids:        # after the current run
+                self._wishlist_track_pending = list(
+                    dict.fromkeys(getattr(self, "_wishlist_track_pending", []) + list(item_ids)))
+            return
+        items = (vc_mod.wishlist_items_due() if item_ids is None
+                 else vc_mod.wishlist_items_now(item_ids))
+        if not items:
+            # still pick up hits another PC found, and let week-old "new"
+            # marks expire from the sidebar
+            self._announce_wishlist_hits()
+            return
+        worker = vc_mod.WishlistTrackWorker(items)
+        worker.progress.connect(lambda i, n, msg: self.library_view.show_status(msg))
+        worker.finished.connect(self._on_wishlist_track_done)
+        worker.finished.connect(lambda f, c, e: worker.deleteLater())
+        self._wishlist_worker = worker
+        worker.start()
+        log.info("WishlistTrackWorker started for %d item(s)", len(items))
+
+    def _on_wishlist_track_done(self, found: int, checked: int, errors: int):
+        self._wishlist_worker = None
+        self._announce_wishlist_hits()
+        if checked > 0:
+            self.library_view.show_status(
+                f"✓ Wishlist trackers checked — {found} new hit(s)"
+                + (f", {errors} error(s)" if errors else ""), timeout=4000)
+        pending = getattr(self, "_wishlist_track_pending", [])
+        if pending:
+            self._wishlist_track_pending = []
+            self._start_wishlist_tracking(pending)
+
+    def _on_wishlist_meta_done(self, updated: int, looked: int, was_refresh: bool):
+        """A wishlist metadata run ended: say so in the progress strip (only
+        if it showed progress — a quiet scheduled run with nothing due says
+        nothing)."""
+        if looked:
+            self.library_view.show_status(
+                f"✓ Wishlist metadata {'refreshed' if was_refresh else 'checked'} — "
+                f"{updated} of {looked} game{'s' if looked != 1 else ''} updated", timeout=4000)
+        try:
+            self.wishlist_view.set_busy(False)
+        except Exception:
+            pass
+
+    def _on_wishlist_item_enriched(self, item_id: str):
+        """A metadata fetch saved something for a wishlist item: refresh the
+        wishlist page and, if it's open, that item's page."""
+        try:
+            if self.stack.currentIndex() == 3:
+                self.wishlist_view.refresh()
+            dv = self.detail_view
+            if (self.stack.currentIndex() == 1 and getattr(dv, "_mode", "") == "wishlist"
+                    and dv._wishlist_item_id == item_id):
+                dv.load_wishlist_item(item_id)
+        except Exception:
+            log.debug("refresh after wishlist metadata fetch failed", exc_info=True)
+
+    def _announce_wishlist_hits(self):
+        """This PC's bell notification for wishlist hits it hasn't shown yet
+        (wherever the check ran), then the sidebar pill and the open
+        wishlist page."""
+        import wishlist_store
+        import wishlist_tracking
+        try:
+            if wishlist_store.is_configured():
+                if wishlist_tracking.notify_new_hits(wishlist_store.get_items()):
+                    self.library_view.refresh_notification_badge()
+        except Exception:
+            log.warning("Wishlist tracker: notifying failed", exc_info=True)
+        self._refresh_wishlist_sidebar()
+        try:
+            if self.stack.currentIndex() == 3:
+                self.wishlist_view.refresh()
+        except Exception:
+            log.debug("wishlist refresh after tracker check failed", exc_info=True)
 
     def _compute_games_with_version_updates(self) -> list:
         """

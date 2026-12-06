@@ -168,6 +168,9 @@ class MainWindow(MainWindowLibraryMixin, MainWindowUpdatesMixin, MainWindowPlayt
         # instead of the edit dialog (see ui/game_detail.py's
         # load_wishlist_item() and _show_wishlist_item_detail() below).
         self.wishlist_view.item_selected.connect(self._show_wishlist_item_detail)
+        # same progress strip, bell and notifications as the library pages
+        self.wishlist_view.attach_library(self.library_view)
+        self.wishlist_view.refresh_requested.connect(lambda: self._start_wishlist_tracking())
 
         self.stack.addWidget(self.library_view)   # index 0
         self.stack.addWidget(self.detail_view)    # index 1
@@ -231,6 +234,19 @@ class MainWindow(MainWindowLibraryMixin, MainWindowUpdatesMixin, MainWindowPlayt
         self._version_check_timer = _QTimer(self)
         self._version_check_timer.setSingleShot(True)
         self._version_check_timer.timeout.connect(self._on_version_check_timer)
+        # Wishlist tracker checks: each item has its own 2-week clock, so
+        # this only asks every few hours whether any are due (cheap)
+        self._wishlist_track_timer = _QTimer(self)
+        self._wishlist_track_timer.setInterval(6 * 3600 * 1000)
+        self._wishlist_track_timer.timeout.connect(self._start_wishlist_tracking)
+        import wishlist_enrich
+        if wishlist_enrich.hub is not None:
+            wishlist_enrich.hub.item_updated.connect(self._on_wishlist_item_enriched)
+            # same progress strip as a scan / version check
+            wishlist_enrich.hub.progress.connect(
+                lambda i, n, msg: self.library_view.show_status(msg))
+            wishlist_enrich.hub.finished.connect(self._on_wishlist_meta_done)
+            wishlist_enrich.hub.trackers_wanted.connect(self._start_wishlist_tracking)
 
         # Pending scan: if a scan is requested while the trickle is running,
         # store its args here and fire it when trickle_finished fires.
@@ -291,6 +307,11 @@ class MainWindow(MainWindowLibraryMixin, MainWindowUpdatesMixin, MainWindowPlayt
         # Independent of everything else here (reads straight from the
         # shared wishlist file, not the games DB).
         self._refresh_wishlist_sidebar()
+        # Hits another PC found while this one was off → this PC's bell;
+        # then check whatever's due once startup has settled
+        QTimer.singleShot(3000, self._announce_wishlist_hits)
+        QTimer.singleShot(60_000, self._start_wishlist_tracking)
+        self._wishlist_track_timer.start()
 
         # Currently Playing Indicator — restart-reattachment. Must happen
         # after the library is loaded (needs db.get_all_games()) but
@@ -448,11 +469,19 @@ class MainWindow(MainWindowLibraryMixin, MainWindowUpdatesMixin, MainWindowPlayt
         itself never raises. Called at startup, after any local
         add/edit/remove/reorder (via WishlistView.changed), and after the
         acquired-game auto-match flow below."""
+        new = 0
         try:
-            count = wishlist_store.get_count() if wishlist_store.is_configured() else 0
+            if wishlist_store.is_configured():
+                items = wishlist_store.get_items()
+                count = len(items)
+                if db.get_setting("wishlist_sidebar_new_badge", "true") == "true":
+                    import wishlist_tracking
+                    new = sum(1 for it in items if wishlist_tracking.is_new(it))
+            else:
+                count = 0
         except Exception:
             count = 0
-        self.sidebar.update_wishlist_count(count)
+        self.sidebar.update_wishlist_count(count, new)
 
 
     def closeEvent(self, event):

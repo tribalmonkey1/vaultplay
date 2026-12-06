@@ -518,7 +518,9 @@ class ApiWinePageMixin:
                     # overwrites, and a failed fetch now keeps the old data
                     # (wiping first left nothing behind when offline).
                     games    = db.get_all_games()
-                    eligible = [g for g in games if _safe_get(g, "steam_app_id")]
+                    import platforms
+                    eligible = [g for g in games if _safe_get(g, "steam_app_id")
+                                and platforms.is_pc(db.get_game_platform(g["id"]))]
                     total    = len(eligible)
                     count    = 0
 

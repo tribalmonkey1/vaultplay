@@ -669,6 +669,7 @@ class ScanCachePageMixin:
                             title,
                             _safe_get(g, "developer") or "",
                             _safe_get(g, "publisher") or "",
+                            trailers_mod.release_year(_safe_get(g, "release_date")),
                         )
                         if result:
                             db.set_trailer(g["id"], result["url"], result["source"],

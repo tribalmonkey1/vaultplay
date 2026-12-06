@@ -104,6 +104,19 @@ def _install_tag_label(tag: str) -> tuple[str, str, str]:
     }.get(tag or "", ("Unknown", "#6b7280", "rgba(107,114,128,0.10)"))
 
 
+class _WrapLabel(QLabel):
+    """A word-wrapping QLabel that asks for the height its wrapped text
+    needs. A plain one in a QHBoxLayout keeps a one-line height, so a value
+    that wraps ("Platinum  (153 reports)" on a narrow card) spills above and
+    below the row and gets cut off."""
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        need = self.heightForWidth(self.width())
+        if need > 0 and need != self.minimumHeight():
+            self.setMinimumHeight(need)
+
+
 class _InfoRow(QWidget):
     def __init__(self, label: str, value: str, mono: bool = False,
                 warn: bool = False, highlight: bool = False, parent=None):
@@ -127,7 +140,7 @@ class _InfoRow(QWidget):
         lbl.setMinimumWidth(95)
         lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
 
-        val = QLabel(value)
+        val = _WrapLabel(value)
         val.setFont(QFont("DM Mono" if mono else "DM Sans", 10 if mono else 11))
         if warn:
             val.setStyleSheet(
@@ -154,6 +167,62 @@ class _InfoRow(QWidget):
         outer.addWidget(sep)
 
 
+HV_RED = "#f87171"
+
+
+def hv_badge_html() -> str:
+    """The red "HV" after a version: the tracker page flags HYPERVISOR."""
+    return (f'&nbsp;&nbsp;<span style="color:{HV_RED}; font-weight:700;">HV</span>')
+
+
+class _LinkRow(QWidget):
+    """Info card row whose value is rich text with links that open in the
+    browser (wishlist tracker rows: "NEW  v1.0.3 · Site A"), wrapping when
+    narrow, with an optional small note under it ("checked 3 days ago")."""
+
+    def __init__(self, label: str, html_value: str, note: str = "", parent=None):
+        super().__init__(parent)
+        outer = QVBoxLayout(self)
+        outer.setSpacing(0)
+        outer.setContentsMargins(0, 0, 0, 0)
+        content = QWidget()
+        scope_transparent(content)
+        row = QHBoxLayout(content)
+        row.setContentsMargins(0, 6, 0, 4 if note else 6)
+        row.setSpacing(8)
+        lbl = QLabel(label)
+        lbl.setFont(QFont("DM Sans", 11))
+        lbl.setStyleSheet(f"color: {COLORS['text_muted']}; background: transparent;")
+        lbl.setMinimumWidth(95)
+        lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        row.addWidget(lbl)
+        col = QVBoxLayout()
+        col.setSpacing(1)
+        col.setContentsMargins(0, 0, 0, 0)
+        val = _WrapLabel(html_value)
+        val.setTextFormat(Qt.TextFormat.RichText)
+        val.setOpenExternalLinks(True)
+        val.setFont(QFont("DM Mono", 10))
+        val.setStyleSheet(f"color: {COLORS['text']}; background: transparent;")
+        val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        val.setWordWrap(True)
+        col.addWidget(val)
+        self.value_label = val
+        if note:
+            n = QLabel(note)
+            n.setFont(QFont("DM Mono", 8))
+            n.setStyleSheet(f"color: {COLORS['text_muted']}; background: transparent;")
+            n.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            col.addWidget(n)
+        row.addLayout(col, 1)
+        outer.addWidget(content)
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setFixedHeight(1)
+        sep.setStyleSheet(f"background: {COLORS['border']}; border: none;")
+        outer.addWidget(sep)
+
+
 class _VersionRow(QWidget):
     """
     Info card row for "Latest (v)" and "Latest (build)" version data.
@@ -162,7 +231,7 @@ class _VersionRow(QWidget):
     """
     def __init__(self, label: str, value: str,
                  source_url: str = None, checked_at: str = None,
-                 parent=None):
+                 parent=None, hypervisor: bool = False):
         super().__init__(parent)
         outer = QVBoxLayout(self)
         outer.setSpacing(0)
@@ -188,13 +257,20 @@ class _VersionRow(QWidget):
         is_unknown = (value == "Unknown" or not value)
         val_color  = COLORS["text_muted"] if is_unknown else COLORS["text"]
 
+        hv = hv_badge_html() if (hypervisor and not is_unknown) else ""
         if source_url and not is_unknown:
             # Clickable link
             val_lbl = QLabel(
                 f'<a href="{source_url}" style="color:{COLORS["accent2"]};'
-                f' text-decoration:underline;">{value}</a>'
+                f' text-decoration:underline;">{value}</a>{hv}'
             )
             val_lbl.setOpenExternalLinks(True)
+            if hv:
+                val_lbl.setToolTip("The tracker page says this release needs HYPERVISOR privileges")
+        elif hv:
+            val_lbl = QLabel(f'<span style="color:{val_color}; font-weight:500;">{value}</span>{hv}')
+            val_lbl.setStyleSheet("background: transparent;")
+            val_lbl.setToolTip("The tracker page says this release needs HYPERVISOR privileges")
         else:
             val_lbl = QLabel(value)
             val_lbl.setStyleSheet(

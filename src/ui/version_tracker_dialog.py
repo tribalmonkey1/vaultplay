@@ -355,6 +355,7 @@ class TrackerRow(QWidget):
             plain_version  = plain,
             date_version   = result.get("date_version"),
             version_codes  = result.get("version_codes"),
+            hypervisor     = result.get("hypervisor"),
             error_msg      = result.get("error_msg"),
         )
         self.rechecked.emit()
@@ -548,6 +549,7 @@ class AddTrackerSection(QWidget):
             plain_version  = plain,
             date_version   = result.get("date_version"),
             version_codes  = result.get("version_codes"),
+            hypervisor     = result.get("hypervisor"),
             error_msg      = result.get("error_msg"),
         )
         self._pending_tracker = None

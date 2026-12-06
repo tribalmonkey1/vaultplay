@@ -41,17 +41,47 @@ def update_protondb(game_id: int, tier: str, recommended_proton: str,
               internal_id, counts_json))
 
 
+def _console_platform_ids() -> list:
+    import platforms
+    return [p for p in platforms.PLATFORM_IDS if not platforms.is_pc(p)]
+
+
 def get_games_missing_protondb() -> list:
-    """Return games that have a steam_app_id but no ProtonDB data yet."""
+    """PC games that have a steam_app_id but no ProtonDB data yet (ProtonDB
+    is about running Windows games through Proton — consoles never need it)."""
+    consoles = _console_platform_ids()
+    marks = ",".join("?" * len(consoles)) or "''"
     with get_connection() as conn:
-        return conn.execute("""
+        return conn.execute(f"""
             SELECT g.*, m.sgdb_id, m.steam_app_id, m.protondb_tier,
                    m.protondb_internal_id
             FROM games g
-            LEFT JOIN metadata m ON m.game_id = g.id
+            LEFT JOIN metadata m   ON m.game_id = g.id
+            LEFT JOIN categories c ON c.folder_name = g.category
             WHERE m.steam_app_id IS NOT NULL
               AND m.protondb_tier IS NULL
-        """).fetchall()
+              AND COALESCE(c.platform_type, 'pc') NOT IN ({marks})
+        """, consoles).fetchall()
+
+
+def clear_console_protondb() -> int:
+    """Remove ProtonDB data from games on a console platform (fetched before
+    ProtonDB was limited to PC, or before a category was set to a console).
+    Returns how many games were cleared."""
+    consoles = _console_platform_ids()
+    if not consoles:
+        return 0
+    marks = ",".join("?" * len(consoles))
+    with get_connection() as conn:
+        cur = conn.execute(f"""
+            UPDATE metadata SET protondb_tier = NULL, protondb_reports = 0,
+                   recommended_proton = NULL, protondb_fetched_at = NULL,
+                   protondb_internal_id = NULL, protondb_version_counts = NULL
+            WHERE protondb_tier IS NOT NULL
+              AND game_id IN (SELECT g.id FROM games g
+                              JOIN categories c ON c.folder_name = g.category
+                              WHERE c.platform_type IN ({marks}))""", consoles)
+        return cur.rowcount
 
 
 # ── Automatic Trailer Detection & Media Gallery (Fully Planned) ──────────────

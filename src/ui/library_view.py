@@ -76,6 +76,10 @@ class LibraryView(LibrarySortFilterMixin, LibraryCollectionsMixin, LibraryGridMi
     # MainWindow._on_notification_navigate). game_id is None for types with
     # no single associated game (scan_summary, version_update).
     notification_navigate_requested = pyqtSignal(str, object)   # type, game_id
+    # mirrored by the Wishlist page, so both show the same progress strip
+    # and bell count: status_changed(text, shown), badge_changed(unread)
+    status_changed = pyqtSignal(str, bool)
+    badge_changed = pyqtSignal(int)
     # Collections / Playlists — re-emitted upward so MainWindow can refresh
     # the sidebar's game-count badges after membership changes made from
     # inside a tile's context menu (toggle/create/remove-from-active).
@@ -455,7 +459,7 @@ class LibraryView(LibrarySortFilterMixin, LibraryCollectionsMixin, LibraryGridMi
 
         self._status_timer = QTimer()
         self._status_timer.setSingleShot(True)
-        self._status_timer.timeout.connect(lambda: self.status_bar.hide())
+        self._status_timer.timeout.connect(self._hide_status)
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -516,12 +520,16 @@ class LibraryView(LibrarySortFilterMixin, LibraryCollectionsMixin, LibraryGridMi
     def refresh_notification_badge(self):
         """Sync the bell's unread-count badge with the DB. Safe to call
         anytime — cheap COUNT(*) query."""
-        self.notification_bell.set_count(db.get_unread_count())
+        n = db.get_unread_count()
+        self.notification_bell.set_count(n)
+        self.badge_changed.emit(n)
 
-    def _on_notification_bell_clicked(self):
+    def _on_notification_bell_clicked(self, anchor=None):
+        """Open the notifications panel under the bell — this page's, or
+        `anchor` (the Wishlist page's bell shares this panel)."""
         panel = self._notification_panel
-        pos = self.notification_bell.mapToGlobal(
-            self.notification_bell.rect().bottomRight())
+        bell = anchor if isinstance(anchor, QWidget) else self.notification_bell
+        pos = bell.mapToGlobal(bell.rect().bottomRight())
         pos.setX(pos.x() - panel.width())
         panel.move(pos)
         panel.show()

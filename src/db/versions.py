@@ -216,7 +216,8 @@ def update_version_tracker_result(tracker_id: int, status: str,
                                    plain_version:  Optional[str] = None,
                                    date_version:   Optional[str] = None,
                                    error_msg:      Optional[str] = None,
-                                   version_codes:  Optional[list] = None):
+                                   version_codes:  Optional[list] = None,
+                                   hypervisor:     Optional[bool] = None):
     """
     Record the result of a version check.
 
@@ -230,6 +231,7 @@ def update_version_tracker_result(tracker_id: int, status: str,
       stored values alone (no usable reading).
     - On 'error' or 'no_match', stored values are left as-is.
     - If tracker_id no longer exists (deleted while checking), no-op.
+    - hypervisor: on 'ok', whether the page flags HYPERVISOR (None leaves it).
     """
     import version_check as _vc
     with get_connection() as conn:
@@ -262,6 +264,15 @@ def update_version_tracker_result(tracker_id: int, status: str,
                 date_version    = ?
             WHERE id = ?
         """, (status, error_msg, *values, tracker_id))
+        if status == "ok" and hypervisor is not None:
+            # only PC trackers' flags count (a console site's page isn't
+            # about this PC copy's privileges)
+            sp = conn.execute("SELECT platform FROM version_site_platforms WHERE site_id=?",
+                              (row["site_id"],)).fetchone()
+            if sp and (sp["platform"] or "pc") != "pc":
+                hypervisor = False
+            conn.execute("UPDATE version_trackers SET hypervisor=? WHERE id=?",
+                         (1 if hypervisor else 0, tracker_id))
 
 
 def get_trackers_for_game(game_id: int) -> list:
@@ -307,89 +318,90 @@ def get_all_trackers(include_blacklisted: bool = False) -> list:
 
 
 
-def log_autotrack_attempt(game_id: int, site_id: int, result: str):
+# A "not on this site" answer is only trusted while the game is still looked
+# up by the same names, and for NO_MATCH_RETRY_DAYS — sites add pages later.
+NO_MATCH_RETRY_DAYS = 30
+
+
+def log_autotrack_attempt(game_id: int, site_id: int, result: str,
+                          tried_key: Optional[str] = None):
     """
-    Record a 'no_match' or 'error' result from the auto-track pass.
-    'no_match' entries suppress future auto-track attempts for this pair.
-    'error' entries allow retry on the next scan.
+    Record a 'no_match' or 'error' result from the auto-track pass, with the
+    names it was based on (version_check.tracking_key). A 'no_match' holds
+    off further attempts for this pair until those names change or
+    NO_MATCH_RETRY_DAYS pass; 'error' entries are retried on the next scan.
     """
     with get_connection() as conn:
         conn.execute("""
             INSERT INTO version_autotrack_log
-                (game_id, site_id, last_attempted_at, last_result)
-            VALUES (?, ?, datetime('now'), ?)
+                (game_id, site_id, last_attempted_at, last_result, tried_key)
+            VALUES (?, ?, datetime('now'), ?, ?)
             ON CONFLICT(game_id, site_id) DO UPDATE SET
                 last_attempted_at = datetime('now'),
-                last_result       = excluded.last_result
-        """, (game_id, site_id, result))
+                last_result       = excluded.last_result,
+                tried_key         = excluded.tried_key
+        """, (game_id, site_id, result, tried_key))
+
+
+def _worth_asking(row) -> bool:
+    """Not (still) confirmed absent from this site: no recent 'no_match' for
+    the names the game is looked up by now."""
+    import version_check
+    if row["log_result"] != "no_match":
+        return True
+    if (row["log_key"] or "") != version_check.tracking_key(row):
+        return True                      # matched / renamed / cleaned since
+    return bool(row["log_stale"])        # older than NO_MATCH_RETRY_DAYS
+
+
+_CANDIDATE_SELECT = """
+    SELECT g.id, g.folder_name, g.display_name, g.category,
+           m.title AS title,
+           l.last_result AS log_result, l.tried_key AS log_key,
+           (l.last_attempted_at IS NULL
+            OR l.last_attempted_at < datetime('now', ?)) AS log_stale
+    FROM games g
+    LEFT JOIN metadata m   ON m.game_id = g.id
+    LEFT JOIN categories c ON c.folder_name = g.category
+    LEFT JOIN version_autotrack_log l ON l.game_id = g.id AND l.site_id = ?
+    WHERE (c.blacklisted IS NULL OR c.blacklisted = 0)
+      AND COALESCE(c.platform_type, 'pc') IN
+          (SELECT platform FROM version_site_platforms WHERE site_id = ?)
+      AND g.id NOT IN (SELECT game_id FROM version_trackers WHERE site_id = ?)
+"""
 
 
 def get_unattempted_new_games_for_site(site_id: int,
                                         new_game_ids: list) -> list:
     """
     Filter a list of new game IDs to those that should be auto-tracked
-    for this site: not already in version_trackers for this site, and
-    not logged as 'no_match' in version_autotrack_log for this site.
-    'error' entries ARE retried (not excluded here).
-    Excludes games in blacklisted categories, and games on a platform the
-    site isn't set up for (see version_site_platforms).
+    for this site: not already tracked there, and not confirmed absent
+    (_worth_asking). Excludes games in blacklisted categories, and games on
+    a platform the site isn't set up for (see version_site_platforms).
+    Rows carry title (matched, may be None), display_name and folder_name —
+    version_check.tracking_names() turns them into names to try.
     """
     if not new_game_ids:
         return []
     placeholders = ",".join("?" * len(new_game_ids))
     with get_connection() as conn:
-        rows = conn.execute(f"""
-            SELECT g.id, g.folder_name, g.display_name, g.category,
-                   COALESCE(m.title, g.display_name, g.folder_name) AS title
-            FROM games g
-            LEFT JOIN metadata m   ON m.game_id = g.id
-            LEFT JOIN categories c ON c.folder_name = g.category
-            WHERE g.id IN ({placeholders})
-              AND (c.blacklisted IS NULL OR c.blacklisted = 0)
-              AND COALESCE(c.platform_type, 'pc') IN
-                  (SELECT platform FROM version_site_platforms WHERE site_id = ?)
-              AND g.id NOT IN (
-                  SELECT game_id FROM version_trackers
-                  WHERE site_id = ?
-              )
-              AND g.id NOT IN (
-                  SELECT game_id FROM version_autotrack_log
-                  WHERE site_id = ?
-                    AND last_result = 'no_match'
-              )
-        """, (*new_game_ids, site_id, site_id, site_id)).fetchall()
-    return list(rows)
+        rows = conn.execute(_CANDIDATE_SELECT + f" AND g.id IN ({placeholders})",
+                            (f"-{NO_MATCH_RETRY_DAYS} days", site_id, site_id, site_id,
+                             *new_game_ids)).fetchall()
+    return [r for r in rows if _worth_asking(r)]
 
 
 def get_backfill_candidates_for_site(site_id: int) -> list:
     """
-    Return all games that should be considered for backfill for this site:
-    - Not already in version_trackers for this site
-    - Not logged as 'no_match' in version_autotrack_log for this site
-      ('error' entries ARE retried)
-    - Not in a blacklisted category
+    All library games worth checking against this site (Backfill Library):
+    not already tracked there, not confirmed absent (_worth_asking), not in a
+    blacklisted category, on a platform the site covers.
     """
     with get_connection() as conn:
-        return conn.execute("""
-            SELECT g.id, g.folder_name, g.display_name, g.category,
-                   COALESCE(m.title, g.display_name, g.folder_name) AS title
-            FROM games g
-            LEFT JOIN metadata m   ON m.game_id = g.id
-            LEFT JOIN categories c ON c.folder_name = g.category
-            WHERE (c.blacklisted IS NULL OR c.blacklisted = 0)
-              AND COALESCE(c.platform_type, 'pc') IN
-                  (SELECT platform FROM version_site_platforms WHERE site_id = ?)
-              AND g.id NOT IN (
-                  SELECT game_id FROM version_trackers
-                  WHERE site_id = ?
-              )
-              AND g.id NOT IN (
-                  SELECT game_id FROM version_autotrack_log
-                  WHERE site_id = ?
-                    AND last_result = 'no_match'
-              )
-            ORDER BY COALESCE(m.title, g.display_name, g.folder_name) COLLATE NOCASE
-        """, (site_id, site_id, site_id)).fetchall()
+        rows = conn.execute(
+            _CANDIDATE_SELECT + " ORDER BY COALESCE(m.title, g.display_name, g.folder_name) COLLATE NOCASE",
+            (f"-{NO_MATCH_RETRY_DAYS} days", site_id, site_id, site_id)).fetchall()
+    return [r for r in rows if _worth_asking(r)]
 
 
 # ── NAS version helpers (metadata.current_version_*) ──────────────────────────
@@ -786,11 +798,12 @@ def get_best_versions_for_game(game_id: int) -> dict:
         {"dotted", "plain", "date",                 -- values or None
          "dotted_url", "plain_url", "date_url",     -- page each came from
          "dotted_checked_at", ...}                   -- when it was checked
+         "dotted_hypervisor", ...}                   -- that page flags HYPERVISOR
     """
     with get_connection() as conn:
         rows = conn.execute("""
             SELECT vt.id, vt.dotted_version, vt.plain_version, vt.date_version,
-                   vt.last_checked_at,
+                   vt.last_checked_at, vt.hypervisor,
                    (vs.base_url || vt.path ||
                     CASE WHEN vt.is_manual = 1 THEN '' ELSE vs.suffix END
                    ) AS source_url
@@ -804,6 +817,8 @@ def get_best_versions_for_game(game_id: int) -> dict:
         out[k] = hit[0] if hit else None
         out[f"{k}_url"] = hit[1]["source_url"] if hit else None
         out[f"{k}_checked_at"] = hit[1]["last_checked_at"] if hit else None
+        # the page that version came from flags HYPERVISOR
+        out[f"{k}_hypervisor"] = bool(hit and hit[1]["hypervisor"])
     return out
 
 

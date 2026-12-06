@@ -26,6 +26,7 @@ _NOTIF_TYPE_ICONS = {
     "corrupted_archive":  "🗄",
     "app_update":         "⬆️",
     "nas_update":         "📥",
+    "wishlist_tracker_hit": "🎯",
 }
 
 

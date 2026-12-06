@@ -36,7 +36,7 @@ from typing import Optional
 
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit,
-    QTextEdit, QWidget, QFrame, QScrollArea,
+    QTextEdit, QWidget, QFrame, QScrollArea, QMenu,
 )
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QFont
@@ -106,12 +106,110 @@ class _WishlistArtField(ArtFieldBase):
 
 # ── Main dialog ───────────────────────────────────────────────────────────────
 
+class _StayOpenMenu(QMenu):
+    """Ticking a platform keeps the menu open, so several can be picked."""
+
+    def mouseReleaseEvent(self, e):
+        a = self.activeAction()
+        if a is not None and a.isCheckable():
+            a.trigger()
+            return
+        super().mouseReleaseEvent(e)
+
+
+class PlatformPicker(QPushButton):
+    """"PC, Switch ▾" — a menu of every platform, any number ticked. At
+    least one stays ticked (unticking the last puts PC back)."""
+
+    def __init__(self, selected: list, parent=None):
+        super().__init__(parent)
+        import platforms as plat
+        self._order = [pid for pid, _l in plat.PLATFORMS]
+        self._sel = [p for p in self._order if p in (selected or [])] or [plat.PC]
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        # Looks like the text fields beside it (style.py's QLineEdit). A push
+        # button with a menu ignores padding for its own text, so the text is
+        # a label inside it with the fields' 12 px inset.
+        self.setStyleSheet(f"""
+            QPushButton {{ background: {COLORS['surface']}; border: 1px solid {COLORS['border']};
+                          border-radius: 8px; padding: 7px 12px; }}
+            QPushButton:hover, QPushButton:focus {{ border-color: rgba(255,255,255,0.18); }}
+            QPushButton::menu-indicator {{ subcontrol-position: right center; right: 12px; }}
+        """)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(13, 0, 32, 0)          # 12 px padding + 1 px border; room for ▾
+        self._label = QLabel()
+        self._label.setStyleSheet(
+            f"color: {COLORS['text']}; font-size: 13px; background: transparent; border: none;")
+        self._label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(self._label)
+        self.setMinimumHeight(QLineEdit().sizeHint().height())
+        self._menu = _StayOpenMenu(self)
+        self._menu.setStyleSheet(f"""
+            QMenu {{ background: {COLORS['surface2']}; border: 1px solid {COLORS['border']};
+                    border-radius: 8px; padding: 4px 0; color: {COLORS['text']}; }}
+            QMenu::item {{ padding: 5px 22px 5px 10px; }}
+            QMenu::item:selected {{ background: {COLORS['surface3']}; }}
+        """)
+        self._actions = {}
+        for pid, label in plat.PLATFORMS:
+            a = self._menu.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(pid in self._sel)
+            a.toggled.connect(lambda on, p=pid: self._toggle(p, on))
+            self._actions[pid] = a
+        self.setMenu(self._menu)
+        self._refresh()
+
+    def _toggle(self, pid: str, on: bool):
+        if on and pid not in self._sel:
+            self._sel.append(pid)
+        elif not on and pid in self._sel:
+            self._sel.remove(pid)
+        if not self._sel:                        # never none: back to PC
+            self._sel = ["pc"]
+            a = self._actions["pc"]
+            a.blockSignals(True)
+            a.setChecked(True)
+            a.blockSignals(False)
+        self._sel.sort(key=self._order.index)
+        self._refresh()
+
+    def _refresh(self):
+        import platforms as plat
+        self._label.setText(", ".join(plat.platform_label(p) for p in self._sel))
+
+    def text(self) -> str:
+        return self._label.text()
+
+    def selected(self) -> list:
+        return list(self._sel)
+
+
+_HINT_TONES = {"gold": "#e8c76a", "green": "#4ade80", "blue": "#8fb0f5",
+               "muted": "#9ca3af", "red": "#f87171"}
+
+
+def release_hint_html(text: str) -> str:
+    """The release-date field's live reading: "Read as: Summer 2029 —
+    Tracker checks start Jun 21, 2029 …"."""
+    import html
+    import release_dates
+    head, detail, tone = release_dates.describe(release_dates.read(text))
+    return (f'<span style="color:{_HINT_TONES.get(tone, "#9ca3af")}; font-weight:600">'
+            f'{html.escape(head)}</span> '
+            f'<span style="color:#c4c8d2">\u2014 {html.escape(detail)}</span>')
+
+
 class WishlistItemDialog(QDialog):
     """
     item=None → Add mode. item=a dict from wishlist_store.get_items() →
     Edit mode, pre-filled. Emits `saved` with the item's id on success.
     """
     saved = pyqtSignal(str)   # wishlist item id
+
+    def _update_release_hint(self, *_):
+        self.release_hint.setText(release_hint_html(self.release_edit.text()))
 
     def __init__(self, item: Optional[dict] = None, parent=None):
         super().__init__(parent)
@@ -156,8 +254,24 @@ class WishlistItemDialog(QDialog):
 
         self.release_edit = QLineEdit(item.get("release_date", "") if item else "")
         self.release_edit.setPlaceholderText(
-            "e.g. March 2027, or leave blank if already released")
+            "e.g. March 2027, Dec 4th 2026, summer 2029, Q3 2028 — or blank if out")
         basic_box.add(_field_row("Release Date", self.release_edit))
+        # How the date was read, and when tracker checks start — live, so a
+        # date read wrong (or not at all) shows while typing
+        self.release_hint = QLabel()
+        self.release_hint.setWordWrap(True)
+        self.release_hint.setFont(QFont("DM Sans", 9))
+        self.release_hint.setContentsMargins(110, 0, 0, 2)
+        self.release_hint.setStyleSheet("background: transparent; border: none;")
+        basic_box.add(self.release_hint)
+        self.release_edit.textChanged.connect(self._update_release_hint)
+        self._update_release_hint()
+        # Platforms it's wanted on: tracker sites are only asked about games
+        # on their platform. None set (older items) = PC.
+        import wishlist_tracking
+        self._platforms = (wishlist_tracking.item_platforms(item) if item else ["pc"])
+        self.platforms_btn = PlatformPicker(self._platforms)
+        basic_box.add(_field_row("Platforms", self.platforms_btn))
 
         genres_list = (item.get("genres") or []) if item else []
         self.genres_edit = QLineEdit(", ".join(genres_list))
@@ -267,21 +381,42 @@ class WishlistItemDialog(QDialog):
         trailer_url = self.trailer_edit.text().strip()
         trailer_source = "manual" if trailer_url else ""
         trailer_manual_override = bool(trailer_url)
+        old = wishlist_store.get_item(self._item_id) if self._item_id else None
+        if old and trailer_url and trailer_url == (old.get("trailer_url") or "").strip():
+            # unchanged: an automatically found trailer stays automatic
+            trailer_source = old.get("trailer_source") or trailer_source
+            trailer_manual_override = bool(old.get("trailer_manual_override"))
 
+        plats = self.platforms_btn.selected()
         if self._item_id:
+            # fields changed here stop counting as auto-filled; a new title
+            # clears what was found for the old one and fetches again
+            import wishlist_enrich
+            extra = wishlist_enrich.fields_after_edit(old or {}, {
+                "title": title, "release_date": release_date, "cover_url": cover_url,
+                "developer": developer, "publisher": publisher, "genres": genres,
+                "trailer_url": trailer_url})
             ok = wishlist_store.update_item(
                 self._item_id, title=title, release_date=release_date,
                 notes=notes, cover_url=cover_url,
                 trailer_url=trailer_url, trailer_source=trailer_source,
                 trailer_manual_override=trailer_manual_override,
-                developer=developer, publisher=publisher, genres=genres)
+                developer=developer, publisher=publisher, genres=genres,
+                platforms=plats)
+            if ok:
+                # (after the dialog's own values: a cleared auto field wins
+                # over the old value the dialog still had)
+                if trailer_url != (old or {}).get("trailer_url", ""):
+                    extra["trailer_thumbnail"] = ""     # belonged to the old trailer
+                wishlist_store.update_item(self._item_id, extra=extra)
         else:
             new_item = wishlist_store.add_item(
                 title=title, release_date=release_date, notes=notes,
                 cover_url=cover_url,
                 trailer_url=trailer_url, trailer_source=trailer_source,
                 trailer_manual_override=trailer_manual_override,
-                developer=developer, publisher=publisher, genres=genres)
+                developer=developer, publisher=publisher, genres=genres,
+                platforms=plats)
             ok = new_item is not None
             if ok:
                 self._item_id = new_item["id"]
@@ -292,5 +427,11 @@ class WishlistItemDialog(QDialog):
                 "Settings → Paths is still reachable.")
             return
 
+        # art / details / trailer for whatever's still blank, in the background
+        try:
+            import wishlist_enrich
+            wishlist_enrich.start([self._item_id])
+        except Exception:
+            pass
         self.saved.emit(self._item_id)
         self.accept()

@@ -258,9 +258,14 @@ class LibraryCollectionsMixin:
         bar = self.scroll.verticalScrollBar()
         bar.setValue(bar.value() + self._autoscroll_direction * self._AUTOSCROLL_STEP)
 
+    def _hide_status(self):
+        self.status_bar.hide()
+        self.status_changed.emit("", False)
+
     def show_status(self, message: str, timeout: int = 0):
         self.status_bar.setText(message)
         self.status_bar.show()
+        self.status_changed.emit(message, True)
         self._status_timer.stop()
         if timeout:
             self._status_timer.start(timeout)

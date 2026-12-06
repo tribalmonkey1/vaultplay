@@ -55,18 +55,21 @@ class _SearchWorker(QThread):
     """Runs trailers.get_media_options() off the UI thread."""
     done = pyqtSignal(dict)   # {"steam": dict|None, "gog": dict|None, "youtube": list[dict]}
 
-    def __init__(self, steam_app_id, title: str, developer: str, publisher: str):
+    def __init__(self, steam_app_id, title: str, developer: str, publisher: str,
+                 year: str = ""):
         super().__init__()
         self._steam_app_id = steam_app_id
         self._title = title
         self._developer = developer
         self._publisher = publisher
+        self._year = year
 
     def run(self):
         try:
             import trailers as trailers_mod
             result = trailers_mod.get_media_options(
-                self._steam_app_id, self._title, self._developer, self._publisher)
+                self._steam_app_id, self._title, self._developer, self._publisher,
+                self._year)
         except Exception as e:
             log.warning("TrailerPickerDialog: search failed: %s", e)
             result = {"steam": None, "gog": None, "youtube": []}
@@ -297,9 +300,11 @@ class TrailerPickerDialog(QDialog):
         self.status_lbl.setText(f"Searching Steam, GOG, and YouTube for \u201c{title}\u201d…")
         self.status_lbl.setStyleSheet(f"color: {COLORS['text_muted']}; {_LABEL_BASE}")
 
+        import trailers as trailers_mod
         self._search_worker = _SearchWorker(
             ctx.get("steam_app_id"), title,
-            ctx.get("developer") or "", ctx.get("publisher") or "")
+            ctx.get("developer") or "", ctx.get("publisher") or "",
+            trailers_mod.release_year(ctx.get("release_date")))
         self._search_worker.done.connect(self._on_search_done)
         self._search_worker.start()
 
