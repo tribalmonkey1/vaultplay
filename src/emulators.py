@@ -101,6 +101,13 @@ DEFAULTS = {
                   "extensions": [".iso", ".xiso"], "note": ""},
     "xbox360":   {"emulator": "Xenia Canary",           "launch_classes": (2,),
                   "extensions": [".iso", ".xex", ".zar"], "note": ""},
+    # Ready for when an emulator exists: the category, wishlist platform and
+    # this row are in place; pick Custom… and set its path, arguments and
+    # file types. No catalog entry or launch rules yet.
+    "xboxseries": {"emulator": "",                      "launch_classes": (),
+                   "extensions": [],
+                   "note": "No Xbox Series X/S emulator exists yet. When one does, choose "
+                           "Custom… and set its path, arguments and file types here."},
 }
 
 # Rows with no emulator that can ever be configured.
@@ -288,6 +295,7 @@ CATALOG: Dict[str, List[dict]] = {
         _E("xenia_canary", "Xenia Canary", ["xenia_canary", "xenia-canary", "xenia"], "",
            ["xenia", "xenia_canary"]),
     ],
+    "xboxseries": [],
 }
 
 # Anything missing from the table above still works (just custom/none).

@@ -49,5 +49,41 @@ sizes = {
 }
 for body, want in sizes.items():
     check(f"size: {body!r}", v(page(body)), want)
+
+# The game's page with no version on it still counts as found: "?" linked
+class _R:
+    def __init__(self, text): self.text = text; self.status_code = 200; self.history = []; self.url = "https://s/stupid-never-dies"
+    headers = {"content-type": "text/html"}
+    encoding = "utf-8"; apparent_encoding = "utf-8"
+    def iter_content(self, chunk_size=65536, decode_unicode=False):
+        yield self.text.encode()
+    def close(self): pass
+    def raise_for_status(self): pass
+vc.SESSION.get = lambda *a, **k: _R(page("Repack Size: from 21.1 to 15.5 GB"))
+r = vc.check_tracker({"id": None, "source_url": "https://s/stupid-never-dies"}, is_formula_site=True,
+                     must_mention="Stupid Never Dies", strict=True)
+check("no version on the game's own page → no_match, but page_found", (r["status"], r.get("page_found")), ("no_match", True))
+vc.SESSION.get = lambda *a, **k: _R(page("Repack").replace("Stupid Never Dies", "Other Game"))
+r2 = vc.check_tracker({"id": None, "source_url": "https://s/x"}, is_formula_site=True,
+                      must_mention="Stupid Never Dies", strict=True)
+check("…a page about another game isn't 'found'", (r2["status"], r2.get("page_found")), ("no_match", None))
+
+import db; db.init_db()
+import wishlist_tracking as wt
+tr = {}
+site = {"base_url": "https://s", "label": "SiteS", "platform": "pc"}
+wt.apply_results(tr, [(site, "/stupid-never-dies", r)])
+item = {"id": "w", "title": "Stupid Never Dies", "platforms": ["pc"], "tracker": tr}
+ents = wt.platform_entries(item).get("pc") or []
+check("wishlist keeps the page as a hit", [(e["label"], e["url"]) for e in ents], [("SiteS", "https://s/stupid-never-dies")])
+check("tile strip: 'PC ?'", wt.hit_summary(item), "PC ?")
+from PyQt6.QtWidgets import QApplication
+app = QApplication([])
+from ui.gd_load import _tracker_entry
+e = _tracker_entry(ents[0], "pc")
+check("info card: '?' linked to the page, not greyed", (e["text"], e["url"], e["muted"]),
+      ("?", "https://s/stupid-never-dies", False))
+wt.apply_results(tr, [(site, "/stupid-never-dies", r2)])
+check("a later check that finds another game drops it", wt.platform_entries(item), {})
 print("ALL PASS" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)

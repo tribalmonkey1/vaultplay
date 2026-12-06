@@ -180,7 +180,7 @@ def hit_summary(item) -> str:
         return ""
     if len(ph) == 1:
         p, info = next(iter(ph.items()))
-        return f"{plat.platform_label(p)} {info['version']}".strip()
+        return f"{plat.platform_label(p)} {info['version'] or '?'}".strip()
     return " + ".join(plat.platform_label(p) for p in ph)
 
 
@@ -302,6 +302,10 @@ def apply_results(tr: dict, results: list, now: Optional[datetime.datetime] = No
     tr.setdefault("first_checked_at", stamp)
     h = tr.get("hits") if isinstance(tr.get("hits"), dict) else {}
     for site, path, res in results:
+        if res["status"] == "no_match" and res.get("page_found"):
+            # the game's page, with no version on it: still a hit ("?")
+            res = {**res, "status": "ok", "dotted_version": None,
+                   "plain_version": None, "date_version": None}
         if res["status"] == "no_match":
             # the page it was found on is now someone else's (or a site's
             # guess): the hit goes

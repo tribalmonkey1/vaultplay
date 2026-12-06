@@ -45,6 +45,7 @@ PLATFORMS = {
     "xbox":      {"igdb": 11,  "rawg": ["Xbox"]},
     "x360":      {"igdb": 12,  "rawg": ["Xbox 360"]},
     "xone":      {"igdb": 49,  "rawg": ["Xbox One"]},
+    "xseries":   {"igdb": 169, "rawg": ["Xbox Series S/X"]},
 }
 
 # normalised category-folder spellings -> canonical key
@@ -73,6 +74,9 @@ _ALIASES = {
     "xbox": "xbox", "originalxbox": "xbox",
     "xbox360": "x360", "x360": "x360",
     "xboxone": "xone", "xone": "xone",
+    "xboxseries": "xseries", "xboxseriesx": "xseries", "xboxseriess": "xseries",
+    "xboxseriesxs": "xseries", "xboxseriessx": "xseries", "seriesx": "xseries",
+    "seriesxs": "xseries", "xsx": "xseries", "xss": "xseries", "xbsx": "xseries",
 }
 
 _EDITION_WORDS = {

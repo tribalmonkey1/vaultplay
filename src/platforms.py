@@ -40,6 +40,7 @@ PLATFORMS = [
     ("vita",    "Vita"),
     ("xbox",    "Xbox"),
     ("xbox360", "Xbox 360"),
+    ("xboxseries", "Xbox Series X/S"),
 ]
 
 PLATFORM_IDS = frozenset(pid for pid, _ in PLATFORMS)
@@ -78,6 +79,9 @@ _ALIASES = {
     "vita": "vita", "psvita": "vita", "playstationvita": "vita",
     "xbox": "xbox", "originalxbox": "xbox", "xbox1": "xbox",
     "xbox360": "xbox360", "x360": "xbox360",
+    "xboxseries": "xboxseries", "xboxseriesx": "xboxseries", "xboxseriess": "xboxseries",
+    "xboxseriesxs": "xboxseries", "xboxseriessx": "xboxseries", "seriesx": "xboxseries",
+    "seriesxs": "xboxseries", "xsx": "xboxseries", "xss": "xboxseries", "xbsx": "xboxseries",
 }
 
 

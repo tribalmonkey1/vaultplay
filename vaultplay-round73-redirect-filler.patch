@@ -1,0 +1,67 @@
+diff --git a/src/version_check.py b/src/version_check.py
+index 07f04a7..8a89ed9 100644
+--- a/src/version_check.py
++++ b/src/version_check.py
+@@ -872,16 +872,39 @@ def _redirected_to_other_sequel(asked: str, landed: str) -> bool:
+     return gamematch.sequel_mismatch(want, got)
+ 
+ 
++# Words a site tacks onto the END of its page addresses that aren't part of
++# the game's name: "/thief-the-dark-project-remastered-download-free/"
++_SLUG_FILLER = frozenset({
++    "download", "downloads", "free", "full", "version", "pc", "game", "games",
++    "torrent", "repack", "crack", "cracked", "iso", "windows", "win", "for",
++    "latest", "setup", "direct", "link", "links", "gog", "steam", "rip",
++    "multi", "multi2", "multi3", "multi4", "multi5", "multi6", "multi7", "multi8",
++    "multi9", "multi10", "multi11", "multi12", "dlc", "dlcs", "all", "and",
++    "with", "plus", "updates", "update", "online", "offline", "highly",
++    "compressed", "portable", "fitgirl", "dodi", "elamigos"})
++
++
+ def _redirected_to_other_title(asked: str, landed: str) -> bool:
+     """The page landed on names a different title than the one asked for —
+     any extra or different words, not just another sequel number
+     ("/divinity" → "/divinity-original-sin-enhanced-edition/"). Edition words
+-    and numeral spelling don't count ("-deluxe-edition", ii = 2)."""
++    and numeral spelling don't count ("-deluxe-edition", ii = 2), nor do
++    download-site words added after the full title ("-download-free")."""
+     want, got = _page_slug(asked), _page_slug(landed)
+     if not want or not got or want == got:
+         return False
+     import gamematch
+-    return gamematch._match_tokens(want, False) != gamematch._match_tokens(got, False)
++    target = gamematch._match_tokens(want, False)
++    words = got.split()
++    # drop trailing filler words one at a time; the same title at any point
++    # means it's this game. Only filler is ever dropped, never a title word.
++    while True:
++        if gamematch._match_tokens(" ".join(words), False) == target:
++            return False
++        if len(words) > 1 and words[-1].lower() in _SLUG_FILLER:
++            words.pop()
++            continue
++        return True
+ 
+ 
+ def check_tracker(tracker_row, is_formula_site: bool = False,
+diff --git a/tests/test_wishlist_tracking.py b/tests/test_wishlist_tracking.py
+index c6033a8..b8c92a5 100644
+--- a/tests/test_wishlist_tracking.py
++++ b/tests/test_wishlist_tracking.py
+@@ -272,6 +272,16 @@ check("redirect to a longer title = different game",
+ check("same title with edition words / numerals isn't",
+       (vcm._redirected_to_other_title("https://f.site/hades-ii/", "https://f.site/hades-2-deluxe-edition/"),
+        vcm._redirected_to_other_title("https://f.site/game/", "https://f.site/game")), (False, False))
++T = vcm._redirected_to_other_title
++check("download-site words after the full title aren't another game",
++      (T("https://gamepciso.com/thief-the-dark-project-remastered",
++         "https://gamepciso.com/thief-the-dark-project-remastered-download-free/"),
++       T("https://s/hades-ii", "https://s/hades-ii-free-download-pc-full-version/"),
++       T("https://s/hades-ii", "https://s/hades-2-deluxe-edition-repack/")), (False, False, False))
++check("…but extra title words still are, even with filler after them",
++      (T("https://s/thief", "https://s/thief-the-dark-project-download-free/"),
++       T("https://s/divinity", "https://s/divinity-original-sin-free-download/"),
++       T("https://s/born-free", "https://s/born-download/")), (True, True, True))
+ trd = {"hits": {"https://a.example": {"label": "Site A", "platform": "pc", "dotted": "1.12.1",
+                                        "url": "https://a.example/divinity/", "found_at": ago(1)}}}
+ check("a hit saved before strict checking → checked again now",

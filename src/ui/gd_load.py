@@ -70,9 +70,11 @@ def _tracker_entry(t: dict, platform: str) -> dict:
     platform_entries() shape) as a TrackerList line: its version linked to
     the page, red HV, and "Site · checked 3 days ago" under it."""
     has = bool(t.get("dotted") or t.get("plain") or t.get("date"))
+    page = has or t.get("status") == "ok"       # "?": page there, no version on it
     note = " · ".join(x for x in (t.get("label"), checked_note(t.get("checked_at"))) if x)
-    return {"text": tracker_entry_text(t, platform), "url": t.get("url") if has else "",
-            "hv": has and bool(t.get("hypervisor")), "note": note, "muted": not has}
+    return {"text": tracker_entry_text(t, platform), "url": t.get("url") if page else "",
+            "hv": page and bool(t.get("hypervisor")), "note": note, "muted": not page,
+            "tip": "" if has or not page else "The page is there but doesn't say which version"}
 
 
 def _checked_note(checked_at) -> str:

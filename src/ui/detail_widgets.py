@@ -12,7 +12,7 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import (
     QFont
 )
-from ui.style import COLORS
+from ui.style import COLORS, tooltip_css
 
 
 class _TagChip(QFrame):
@@ -269,7 +269,7 @@ class _VersionRow(QWidget):
                 val_lbl.setToolTip("The tracker page says this release needs HYPERVISOR privileges")
         elif hv:
             val_lbl = QLabel(f'<span style="color:{val_color}; font-weight:500;">{value}</span>{hv}')
-            val_lbl.setStyleSheet("background: transparent;")
+            val_lbl.setStyleSheet("QLabel { background: transparent; }" + tooltip_css())
             val_lbl.setToolTip("The tracker page says this release needs HYPERVISOR privileges")
         else:
             val_lbl = QLabel(value)
@@ -326,10 +326,13 @@ def checked_note(checked_at) -> str:
 
 
 def tracker_entry_text(e: dict, platform: str = "pc") -> str:
-    """What a tracker's page shows: "v1.0.3 · Build 15541", or why there's
+    """What a tracker's page shows: "v1.0.3 · Build 15541", "?" when the
+    game's page is there but doesn't say which version, or why there's
     nothing — "Not found", "Check failed", "Not checked yet"."""
     if e.get("dotted") or e.get("plain") or e.get("date"):
         return _format_version_dict(e, platform)
+    if e.get("status") == "ok":
+        return "?"
     return {"no_match": "Not found", "error": "Check failed"}.get(
         e.get("status"), "Not checked yet")
 
@@ -467,11 +470,15 @@ class TrackerList(QWidget):
         val.setTextFormat(Qt.TextFormat.RichText)
         val.setOpenExternalLinks(True)
         val.setFont(QFont("DM Mono", 10))
-        val.setStyleSheet("background: transparent;")
+        # scoped, plus the tooltip's own look: an unscoped "background:
+        # transparent" would leave the hover tooltip with no fill
+        val.setStyleSheet("QLabel { background: transparent; }" + tooltip_css())
         val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         val.setWordWrap(True)
         if e.get("hv"):
             val.setToolTip("The tracker page says this release needs HYPERVISOR privileges")
+        elif e.get("tip"):
+            val.setToolTip(e["tip"])
         col.addWidget(val)
         if e.get("note"):
             n = QLabel(e["note"])

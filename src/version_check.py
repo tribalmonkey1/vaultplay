@@ -1033,7 +1033,12 @@ def check_tracker(tracker_row, is_formula_site: bool = False,
             "error_msg":      None,
         }
     else:
-        log.info("[VERSION] %s → no version found (no_match)", source_url)
-        return {**result_base, "status": "no_match", "error_msg": None}
+        # The game's page is there (it passed the title/redirect checks),
+        # it just doesn't say which version. Still no_match for library
+        # trackers (stored versions are kept); page_found lets the wishlist
+        # list the page anyway, as "?".
+        log.info("[VERSION] %s → no version found (no_match, page found)", source_url)
+        return {**result_base, "status": "no_match", "error_msg": None,
+                "page_found": True, "hypervisor": detect_hypervisor(html_text)}
 
 

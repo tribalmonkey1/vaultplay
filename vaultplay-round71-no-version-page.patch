@@ -1,0 +1,135 @@
+diff --git a/src/ui/detail_widgets.py b/src/ui/detail_widgets.py
+index ec83f10..e1883e3 100644
+--- a/src/ui/detail_widgets.py
++++ b/src/ui/detail_widgets.py
+@@ -326,10 +326,13 @@ def checked_note(checked_at) -> str:
+ 
+ 
+ def tracker_entry_text(e: dict, platform: str = "pc") -> str:
+-    """What a tracker's page shows: "v1.0.3 · Build 15541", or why there's
++    """What a tracker's page shows: "v1.0.3 · Build 15541", "?" when the
++    game's page is there but doesn't say which version, or why there's
+     nothing — "Not found", "Check failed", "Not checked yet"."""
+     if e.get("dotted") or e.get("plain") or e.get("date"):
+         return _format_version_dict(e, platform)
++    if e.get("status") == "ok":
++        return "?"
+     return {"no_match": "Not found", "error": "Check failed"}.get(
+         e.get("status"), "Not checked yet")
+ 
+@@ -472,6 +475,8 @@ class TrackerList(QWidget):
+         val.setWordWrap(True)
+         if e.get("hv"):
+             val.setToolTip("The tracker page says this release needs HYPERVISOR privileges")
++        elif e.get("tip"):
++            val.setToolTip(e["tip"])
+         col.addWidget(val)
+         if e.get("note"):
+             n = QLabel(e["note"])
+diff --git a/src/ui/gd_load.py b/src/ui/gd_load.py
+index cc01d36..2cccae1 100644
+--- a/src/ui/gd_load.py
++++ b/src/ui/gd_load.py
+@@ -70,9 +70,11 @@ def _tracker_entry(t: dict, platform: str) -> dict:
+     platform_entries() shape) as a TrackerList line: its version linked to
+     the page, red HV, and "Site · checked 3 days ago" under it."""
+     has = bool(t.get("dotted") or t.get("plain") or t.get("date"))
++    page = has or t.get("status") == "ok"       # "?": page there, no version on it
+     note = " · ".join(x for x in (t.get("label"), checked_note(t.get("checked_at"))) if x)
+-    return {"text": tracker_entry_text(t, platform), "url": t.get("url") if has else "",
+-            "hv": has and bool(t.get("hypervisor")), "note": note, "muted": not has}
++    return {"text": tracker_entry_text(t, platform), "url": t.get("url") if page else "",
++            "hv": page and bool(t.get("hypervisor")), "note": note, "muted": not page,
++            "tip": "" if has or not page else "The page is there but doesn't say which version"}
+ 
+ 
+ def _checked_note(checked_at) -> str:
+diff --git a/src/version_check.py b/src/version_check.py
+index c49e4f2..07f04a7 100644
+--- a/src/version_check.py
++++ b/src/version_check.py
+@@ -1033,7 +1033,12 @@ def check_tracker(tracker_row, is_formula_site: bool = False,
+             "error_msg":      None,
+         }
+     else:
+-        log.info("[VERSION] %s → no version found (no_match)", source_url)
+-        return {**result_base, "status": "no_match", "error_msg": None}
++        # The game's page is there (it passed the title/redirect checks),
++        # it just doesn't say which version. Still no_match for library
++        # trackers (stored versions are kept); page_found lets the wishlist
++        # list the page anyway, as "?".
++        log.info("[VERSION] %s → no version found (no_match, page found)", source_url)
++        return {**result_base, "status": "no_match", "error_msg": None,
++                "page_found": True, "hypervisor": detect_hypervisor(html_text)}
+ 
+ 
+diff --git a/src/wishlist_tracking.py b/src/wishlist_tracking.py
+index 0c0ecab..252002f 100644
+--- a/src/wishlist_tracking.py
++++ b/src/wishlist_tracking.py
+@@ -180,7 +180,7 @@ def hit_summary(item) -> str:
+         return ""
+     if len(ph) == 1:
+         p, info = next(iter(ph.items()))
+-        return f"{plat.platform_label(p)} {info['version']}".strip()
++        return f"{plat.platform_label(p)} {info['version'] or '?'}".strip()
+     return " + ".join(plat.platform_label(p) for p in ph)
+ 
+ 
+@@ -302,6 +302,10 @@ def apply_results(tr: dict, results: list, now: Optional[datetime.datetime] = No
+     tr.setdefault("first_checked_at", stamp)
+     h = tr.get("hits") if isinstance(tr.get("hits"), dict) else {}
+     for site, path, res in results:
++        if res["status"] == "no_match" and res.get("page_found"):
++            # the game's page, with no version on it: still a hit ("?")
++            res = {**res, "status": "ok", "dotted_version": None,
++                   "plain_version": None, "date_version": None}
+         if res["status"] == "no_match":
+             # the page it was found on is now someone else's (or a site's
+             # guess): the hit goes
+diff --git a/tests/test_prev_next_links.py b/tests/test_prev_next_links.py
+index 9187c88..57a714c 100644
+--- a/tests/test_prev_next_links.py
++++ b/tests/test_prev_next_links.py
+@@ -49,5 +49,41 @@ sizes = {
+ }
+ for body, want in sizes.items():
+     check(f"size: {body!r}", v(page(body)), want)
++
++# The game's page with no version on it still counts as found: "?" linked
++class _R:
++    def __init__(self, text): self.text = text; self.status_code = 200; self.history = []; self.url = "https://s/stupid-never-dies"
++    headers = {"content-type": "text/html"}
++    encoding = "utf-8"; apparent_encoding = "utf-8"
++    def iter_content(self, chunk_size=65536, decode_unicode=False):
++        yield self.text.encode()
++    def close(self): pass
++    def raise_for_status(self): pass
++vc.SESSION.get = lambda *a, **k: _R(page("Repack Size: from 21.1 to 15.5 GB"))
++r = vc.check_tracker({"id": None, "source_url": "https://s/stupid-never-dies"}, is_formula_site=True,
++                     must_mention="Stupid Never Dies", strict=True)
++check("no version on the game's own page → no_match, but page_found", (r["status"], r.get("page_found")), ("no_match", True))
++vc.SESSION.get = lambda *a, **k: _R(page("Repack").replace("Stupid Never Dies", "Other Game"))
++r2 = vc.check_tracker({"id": None, "source_url": "https://s/x"}, is_formula_site=True,
++                      must_mention="Stupid Never Dies", strict=True)
++check("…a page about another game isn't 'found'", (r2["status"], r2.get("page_found")), ("no_match", None))
++
++import db; db.init_db()
++import wishlist_tracking as wt
++tr = {}
++site = {"base_url": "https://s", "label": "SiteS", "platform": "pc"}
++wt.apply_results(tr, [(site, "/stupid-never-dies", r)])
++item = {"id": "w", "title": "Stupid Never Dies", "platforms": ["pc"], "tracker": tr}
++ents = wt.platform_entries(item).get("pc") or []
++check("wishlist keeps the page as a hit", [(e["label"], e["url"]) for e in ents], [("SiteS", "https://s/stupid-never-dies")])
++check("tile strip: 'PC ?'", wt.hit_summary(item), "PC ?")
++from PyQt6.QtWidgets import QApplication
++app = QApplication([])
++from ui.gd_load import _tracker_entry
++e = _tracker_entry(ents[0], "pc")
++check("info card: '?' linked to the page, not greyed", (e["text"], e["url"], e["muted"]),
++      ("?", "https://s/stupid-never-dies", False))
++wt.apply_results(tr, [(site, "/stupid-never-dies", r2)])
++check("a later check that finds another game drops it", wt.platform_entries(item), {})
+ print("ALL PASS" if ok else "SOME FAILED")
+ sys.exit(0 if ok else 1)
