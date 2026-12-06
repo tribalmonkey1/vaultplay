@@ -240,12 +240,13 @@ class MainWindowUpdatesMixin:
         """
         Start a backfill pass for a specific site.
         Called from Settings → Version Tracking's Backfill button.
-        No-ops if a version worker is already running.
+        No-ops if a version worker is already running. Returns the worker
+        started (so Settings can follow it live), or None.
         """
         if self._version_worker_busy():
             self.library_view.show_status(
                 "Version check already running…", timeout=3000)
-            return
+            return None
 
         self._version_worker_running = True
         self.library_view.show_status("Running version backfill…")
@@ -256,6 +257,7 @@ class MainWindowUpdatesMixin:
         self._version_worker = worker
         worker.start()
         log.info("VersionBackfillWorker started for site_id=%d", site_id)
+        return worker
 
     def _on_version_progress(self, current: int, total: int, message: str):
         self.library_view.show_status(f"{message}  ({current}/{total})")

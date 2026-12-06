@@ -20,6 +20,10 @@ log = logging.getLogger(__name__)
 
 from ui.settings_widgets import (ActionButton, SectionHeader, SettingsRow)
 
+
+def _tracker_count_text(n: int) -> str:
+    return f"{n} tracker{'s' if n != 1 else ''}"
+
 class VersionTrackingPageMixin:
     """Methods for this Settings page; mixed into SettingsView."""
 
@@ -240,6 +244,7 @@ class VersionTrackingPageMixin:
             item = self._ver_sites_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
+        self._site_count_lbls = {}
 
         sites = db.get_version_sites()
         if not sites:
@@ -309,11 +314,12 @@ class VersionTrackingPageMixin:
             lambda _i, sid=site["id"], c=plat_combo: self._on_site_platform_changed(sid, c))
         top.addWidget(plat_combo)
 
-        count_lbl = QLabel(f"{n_trackers} tracker{'s' if n_trackers != 1 else ''}")
+        count_lbl = QLabel(_tracker_count_text(n_trackers))
         count_lbl.setFont(QFont("DM Mono", 9))
         count_lbl.setStyleSheet(
             f"color: {COLORS['text_muted']}; background: transparent; border: none;")
         top.addWidget(count_lbl)
+        self._site_count_lbls[site["id"]] = count_lbl
         row_l.addLayout(top)
 
         # Base URL (read-only display)
@@ -347,8 +353,8 @@ class VersionTrackingPageMixin:
 
         delete_btn = ActionButton("Delete", danger=True)
         delete_btn.clicked.connect(
-            lambda _, sid=site["id"], slbl=site["label"], n=n_trackers:
-            self._on_delete_site(sid, slbl, n))
+            lambda _, sid=site["id"], slbl=site["label"]:
+            self._on_delete_site(sid, slbl, db.count_trackers_for_site(sid)))
         btn_row.addWidget(delete_btn)
 
         row_l.addLayout(btn_row)
@@ -498,6 +504,26 @@ class VersionTrackingPageMixin:
             db.delete_version_site(site_id)
             self._refresh_version_sites()
 
+    def _refresh_site_counts(self):
+        """Update each site row's "N trackers" in place (one cheap COUNT
+        per site), without rebuilding the list."""
+        for sid, lbl in list(getattr(self, "_site_count_lbls", {}).items()):
+            try:
+                lbl.setText(_tracker_count_text(db.count_trackers_for_site(sid)))
+            except RuntimeError:        # row rebuilt meanwhile
+                self._site_count_lbls.pop(sid, None)
+
+    def _on_backfill_progress(self, current: int, total: int, message: str):
+        self._refresh_site_counts()
+        self.ver_status_lbl.setText(f"{message}")
+
+    def _on_backfill_finished(self, found: int, checked: int, errors: int):
+        self._refresh_site_counts()
+        txt = f"✓ Backfill done — {found} found of {checked} checked"
+        if errors:
+            txt += f", {errors} error{'s' if errors != 1 else ''}"
+        self.ver_status_lbl.setText(txt)
+
     def _on_backfill_site(self, site_id: int, label: str):
         """Start a backfill pass via main window."""
         from PyQt6.QtWidgets import QMessageBox
@@ -524,11 +550,19 @@ class VersionTrackingPageMixin:
         try:
             main_win = self.window()
             if hasattr(main_win, "start_version_backfill"):
-                main_win.start_version_backfill(site_id)
+                worker = main_win.start_version_backfill(site_id)
+                if worker is None:
+                    self.ver_status_lbl.setText(
+                        "A version check is already running — try again when it's done.")
+                    return
                 self.ver_status_lbl.setText(
                     f"Backfill started for '{label}'…")
                 self.ver_status_lbl.setStyleSheet(
                     f"color: {COLORS['text_muted']};")
+                # Follow it live: tracker counts and progress update as
+                # games are found, not only when the page is reopened.
+                worker.progress.connect(self._on_backfill_progress)
+                worker.finished.connect(self._on_backfill_finished)
             else:
                 self.ver_status_lbl.setText(
                     "⚠ Could not reach main window — restart the app.")

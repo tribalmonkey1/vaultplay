@@ -200,6 +200,10 @@ EXCLUDE_SELECTORS = [
     "div#wpdcom",               # wpDiscuz comment section (headers, dates, replies)
     '[class^="app-comment"]',   # "app-comments …", "app-comment", "app-comment__text", ...
     '[class*=" app-comment"]',  # ...and the same classes when not listed first
+    # "Previous Post / Next Post" links under an article: their text is the
+    # neighbouring post's title, with that game's version in it
+    'a[rel~="prev"]', 'a[rel~="next"]',
+    ".nav-links", ".post-navigation", ".nav-previous", ".nav-next",
 ]
 
 # Lines mentioning firmware are removed in the HTML too, because pages often
@@ -344,7 +348,8 @@ def _page_self_text(html_text: str) -> str:
     m = _MAIN_START.search(h)
     if m:
         chunk = h[m.start():m.start() + 6000]
-        end = re.search(r"</(?:article|main)>|<(?:aside|footer)\b|class=[\"'][^\"']*(?:sidebar|related|comments?)",
+        end = re.search(r"</(?:article|main)>|<(?:aside|footer)\b|rel=[\"'](?:prev|next)\b"
+                        r"|class=[\"'][^\"']*(?:sidebar|related|comments?|nav-links|post-navigation)",
                         chunk, re.I)
         if end:
             chunk = chunk[:end.start()]
