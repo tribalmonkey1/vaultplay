@@ -1,6 +1,7 @@
 """ui.mw_updates — MainWindow: version-tracker checks and the AppImage self-update
 check (split from main_window.py, code unchanged)."""
 from utils import utcnow as _utcnow
+from qt_threads import keep_until_finished
 import logging
 import db
 import version_checker as vc_mod
@@ -110,7 +111,7 @@ class MainWindowUpdatesMixin:
         worker = vc_mod.WishlistTrackWorker(items)
         worker.progress.connect(lambda i, n, msg: self.library_view.show_status(msg))
         worker.finished.connect(self._on_wishlist_track_done)
-        worker.finished.connect(lambda f, c, e: worker.deleteLater())
+        keep_until_finished(worker)   # deleted once run() has really returned
         self._wishlist_worker = worker
         worker.start()
         log.info("WishlistTrackWorker started for %d item(s)", len(items))
@@ -210,7 +211,7 @@ class MainWindowUpdatesMixin:
         worker = vc_mod.VersionAutoTrackWorker(game_ids)
         worker.progress.connect(self._on_version_progress)
         worker.finished.connect(self._on_version_worker_done)
-        worker.finished.connect(lambda f, c, e: worker.deleteLater())
+        keep_until_finished(worker)   # deleted once run() has really returned
         self._version_worker = worker
         worker.start()
         log.info("VersionAutoTrackWorker started for %d new games", len(game_ids))
@@ -231,7 +232,7 @@ class MainWindowUpdatesMixin:
         worker = vc_mod.VersionCheckWorker()
         worker.progress.connect(self._on_version_progress)
         worker.finished.connect(self._on_version_worker_done)
-        worker.finished.connect(lambda f, c, e: worker.deleteLater())
+        keep_until_finished(worker)   # deleted once run() has really returned
         self._version_worker = worker
         worker.start()
         log.info("VersionCheckWorker started (manual=%s)", manual)
@@ -253,7 +254,7 @@ class MainWindowUpdatesMixin:
         worker = vc_mod.VersionBackfillWorker(site_id)
         worker.progress.connect(self._on_version_progress)
         worker.finished.connect(self._on_version_worker_done)
-        worker.finished.connect(lambda f, c, e: worker.deleteLater())
+        keep_until_finished(worker)   # deleted once run() has really returned
         self._version_worker = worker
         worker.start()
         log.info("VersionBackfillWorker started for site_id=%d", site_id)
@@ -291,7 +292,7 @@ class MainWindowUpdatesMixin:
         """
         worker = UpdateCheckWorker()
         worker.finished.connect(self._on_update_check_done)
-        worker.finished.connect(lambda _r: worker.deleteLater())
+        keep_until_finished(worker)   # deleted once run() has really returned
         self._update_check_worker = worker
         worker.start()
 

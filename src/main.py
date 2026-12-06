@@ -64,6 +64,22 @@ for _noisy in ("urllib3", "requests", "PIL", "asyncio"):
     logging.getLogger(_noisy).setLevel(logging.INFO)
 log = logging.getLogger("vaultplay")
 
+# A hard crash (segfault in Qt or a C library) leaves no Python traceback in
+# the normal log. faulthandler prints each thread's Python stack at that
+# moment — to the terminal when there is one, else to crash.log beside
+# vaultplay.log (the AppImage / menu launch has no terminal).
+import faulthandler
+try:
+    if sys.stderr is not None and sys.stderr.isatty():
+        faulthandler.enable(all_threads=True)
+    else:
+        _crash_log = open(LOG_DIR / "crash.log", "a", encoding="utf-8")
+        _crash_log.write(f"\n=== VaultPlay started {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+        _crash_log.flush()
+        faulthandler.enable(file=_crash_log, all_threads=True)
+except Exception:
+    pass
+
 # ── Inline debug helpers (no separate module needed) ─────────────────────────
 _APP_START = time.monotonic()
 

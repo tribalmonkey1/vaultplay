@@ -397,7 +397,6 @@ try:
 except (ImportError, NameError):
     hub = None
 
-_running: list = []          # keep workers alive until they finish
 _scheduled = {"busy": False}
 
 
@@ -438,13 +437,13 @@ def start(item_ids: Optional[list] = None, force: bool = False):
         w.progress.connect(hub.progress)
         w.finished.connect(lambda n, w=w, f=force: hub.finished.emit(n, getattr(w, "_looked", 0), f))
 
-    def _done(_n, w=w, scheduled=item_ids is None):
+    def _done(_n, scheduled=item_ids is None):
         if scheduled:
             _scheduled["busy"] = False
-        if w in _running:
-            _running.remove(w)
-        w.deleteLater()
     w.finished.connect(_done)
-    _running.append(w)
+    # deleted only once run() has really returned (deleting it from the
+    # finished handler could destroy the thread while it's still running)
+    from qt_threads import keep_until_finished
+    keep_until_finished(w)
     w.start()
     return w
