@@ -311,3 +311,172 @@ class _VersionRow(QWidget):
         sep.setFixedHeight(1)
         sep.setStyleSheet(f"background: {COLORS['border']}; border: none;")
         outer.addWidget(sep)
+
+
+def checked_note(checked_at) -> str:
+    """'checked today' / 'checked 1 day ago' / 'checked 3 days ago', or ''."""
+    import datetime
+    try:
+        dt = datetime.datetime.fromisoformat(str(checked_at).replace("T", " ")[:19])
+    except (TypeError, ValueError):
+        return ""
+    days = (_utcnow() - dt).days
+    return ("checked today" if days <= 0 else
+            "checked 1 day ago" if days == 1 else f"checked {days} days ago")
+
+
+def tracker_entry_text(e: dict, platform: str = "pc") -> str:
+    """What a tracker's page shows: "v1.0.3 · Build 15541", or why there's
+    nothing — "Not found", "Check failed", "Not checked yet"."""
+    if e.get("dotted") or e.get("plain") or e.get("date"):
+        return _format_version_dict(e, platform)
+    return {"no_match": "Not found", "error": "Check failed"}.get(
+        e.get("status"), "Not checked yet")
+
+
+class _ChevronButton(QPushButton):
+    """Small flat button with a drawn chevron: down when closed, up when
+    open (drawn, not a font glyph, so it looks the same everywhere)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setFixedSize(22, 20)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet(
+            "QPushButton { background: transparent; border: none; border-radius: 4px; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.08); }")
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        from PyQt6.QtGui import QPainter, QPen, QColor
+        from PyQt6.QtCore import QPointF
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(COLORS["text_muted"] if not self.underMouse() else COLORS["text"]))
+        pen.setWidthF(1.6)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        cx, cy, w, h = self.width() / 2, self.height() / 2, 4.0, 2.5
+        if self.isChecked():
+            p.drawPolyline([QPointF(cx - w, cy + h), QPointF(cx, cy - h), QPointF(cx + w, cy + h)])
+        else:
+            p.drawPolyline([QPointF(cx - w, cy - h), QPointF(cx, cy + h), QPointF(cx + w, cy - h)])
+        p.end()
+
+
+# Lists the user opened, by key — kept open when the same page reloads
+# (a favorite toggle, a check finishing); every list starts closed.
+_EXPANDED_TRACKERS: set = set()
+
+
+class TrackerList(QWidget):
+    """Info card row listing every tracker and the version its page shows,
+    newest first. Only the newest shows until the chevron next to the label
+    drops down the rest. entries: [{"text", "url", "hv", "note", "muted"}]
+    in display order. new: a gold NEW before the top one (wishlist)."""
+
+    def __init__(self, label: str, entries: list, key: str = "",
+                 new: bool = False, parent=None):
+        super().__init__(parent)
+        self._key = key
+        outer = QVBoxLayout(self)
+        outer.setSpacing(0)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        top = QWidget()
+        scope_transparent(top)
+        row = QHBoxLayout(top)
+        row.setContentsMargins(0, 6, 0, 4)
+        row.setSpacing(4)
+        lbl = QLabel(label)
+        lbl.setFont(QFont("DM Sans", 11))
+        lbl.setStyleSheet(f"color: {COLORS['text_muted']}; background: transparent;")
+        lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        row.addWidget(lbl, 0, Qt.AlignmentFlag.AlignTop)
+        self.toggle_btn = None
+        if len(entries) > 1:
+            self.toggle_btn = _ChevronButton()
+            row.addWidget(self.toggle_btn, 0, Qt.AlignmentFlag.AlignTop)
+        row.addSpacing(4)
+        first = entries[0] if entries else {"text": "Unknown", "muted": True}
+        row.addLayout(self._value_col(first, new), 1)
+        outer.addWidget(top)
+
+        self.more = None
+        if self.toggle_btn is not None:
+            self.more = QWidget()
+            scope_transparent(self.more)
+            mv = QVBoxLayout(self.more)
+            mv.setContentsMargins(0, 0, 0, 4)
+            mv.setSpacing(0)
+            for e in entries[1:]:
+                r = QHBoxLayout()
+                r.setContentsMargins(0, 3, 0, 3)
+                r.addStretch()
+                r.addLayout(self._value_col(e, False), 1)
+                mv.addLayout(r)
+            outer.addWidget(self.more)
+            # visibility only once it's in this row (a parentless shown
+            # widget becomes a window of its own)
+            open_ = key in _EXPANDED_TRACKERS
+            self.toggle_btn.setChecked(open_)
+            self.more.setVisible(open_)
+            self._set_tip()
+            self.toggle_btn.toggled.connect(self._on_toggled)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setFixedHeight(1)
+        sep.setStyleSheet(f"background: {COLORS['border']}; border: none;")
+        outer.addWidget(sep)
+
+    def _set_tip(self):
+        n = self.more.layout().count()
+        self.toggle_btn.setToolTip(
+            "Show only the newest" if self.toggle_btn.isChecked()
+            else f"Show all trackers ({n} more)")
+
+    def _on_toggled(self, on: bool):
+        self.more.setVisible(on)
+        if self._key:
+            (_EXPANDED_TRACKERS.add if on else _EXPANDED_TRACKERS.discard)(self._key)
+        self._set_tip()
+
+    @staticmethod
+    def _value_col(e: dict, new: bool) -> QVBoxLayout:
+        import html
+        col = QVBoxLayout()
+        col.setSpacing(1)
+        col.setContentsMargins(0, 0, 0, 0)
+        text = html.escape(e.get("text") or "")
+        if e.get("muted"):
+            body = f'<span style="color:{COLORS["text_muted"]};">{text}</span>'
+        elif e.get("url"):
+            body = (f'<a href="{html.escape(e["url"], quote=True)}" style="color:{COLORS["accent2"]};'
+                    f' text-decoration:underline;">{text}</a>')
+        else:
+            body = f'<span style="color:{COLORS["text"]};">{text}</span>'
+        if e.get("hv"):
+            body += hv_badge_html()
+        if new:
+            body = (f'<span style="color:{COLORS["accent"]}; font-weight:600;">NEW</span>'
+                    f'&nbsp;&nbsp;{body}')
+        val = _WrapLabel(body)
+        val.setTextFormat(Qt.TextFormat.RichText)
+        val.setOpenExternalLinks(True)
+        val.setFont(QFont("DM Mono", 10))
+        val.setStyleSheet("background: transparent;")
+        val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        val.setWordWrap(True)
+        if e.get("hv"):
+            val.setToolTip("The tracker page says this release needs HYPERVISOR privileges")
+        col.addWidget(val)
+        if e.get("note"):
+            n = QLabel(e["note"])
+            n.setFont(QFont("DM Mono", 8))
+            n.setStyleSheet(f"color: {COLORS['text_muted']}; background: transparent;")
+            n.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            col.addWidget(n)
+        return col

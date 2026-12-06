@@ -142,6 +142,24 @@ def platform_hits(item) -> dict:
     return out
 
 
+def platform_entries(item) -> dict:
+    """{platform: [tracker entries, newest version first]} for the item's
+    platforms that have hits — same entry shape and order as a library
+    game's trackers (db.sort_tracker_versions). HV only counts on PC."""
+    import db
+    sites = _site_platforms()
+    checked = tracker(item).get("checked_at")
+    by = {}
+    for base, h in hits(item).items():
+        p = hit_platform(base, h, sites)
+        by.setdefault(p, []).append({
+            "label": h.get("label") or "", "url": h.get("url") or "",
+            "dotted": h.get("dotted"), "plain": h.get("plain"), "date": h.get("date"),
+            "hypervisor": p == "pc" and bool(h.get("hypervisor")),
+            "checked_at": checked, "found_at": h.get("found_at"), "status": "ok"})
+    return {p: db.sort_tracker_versions(by[p]) for p in item_platforms(item) if p in by}
+
+
 def _best_version(hs: list, vc) -> str:
     dotted = [h["dotted"] for h in hs if h.get("dotted")]
     if dotted:

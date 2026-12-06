@@ -792,6 +792,72 @@ def _best_of_trackers(rows, p2d: dict) -> dict:
     return {k: (v[0], v[1]) if v else None for k, v in best.items()}
 
 
+def _tracker_cmp(a: dict, b: dict):
+    """Like _compare_filled(), but None when the two share no bucket at all
+    (nothing to compare), so "equal" and "can't tell" stay apart."""
+    shared = False
+    for k, key in _bucket_keys():
+        if a.get(k) and b.get(k):
+            ka, kb = _safe_key(key, a[k]), _safe_key(key, b[k])
+            if ka is None or kb is None:
+                continue
+            shared = True
+            if ka != kb:
+                return 1 if ka > kb else -1
+    return 0 if shared else None
+
+
+def sort_tracker_versions(entries: list, maps: tuple = None) -> list:
+    """Tracker entries ({"dotted", "plain", "date", "hypervisor",
+    "checked_at", "label", ...}) newest version first:
+      * one with a version above one without
+      * newer version first (same rules as compare_version_dicts; a linked
+        version/build pair fills in the missing half)
+      * the same version: the page NOT flagged HYPERVISOR first
+      * otherwise (same, or nothing to compare): most recently checked,
+        then by name"""
+    from functools import cmp_to_key
+    maps = maps or ({}, {})
+    rows = [(_fill(e, maps), e) for e in entries]
+
+    def has(f):
+        return any(f.get(k) for k in ("dotted", "plain", "date"))
+
+    def cmp(x, y):
+        (fa, a), (fb, b) = x, y
+        if has(fa) != has(fb):
+            return -1 if has(fa) else 1
+        c = _tracker_cmp(fa, fb)
+        if c:
+            return -c
+        if c == 0 and bool(a.get("hypervisor")) != bool(b.get("hypervisor")):
+            return 1 if a.get("hypervisor") else -1
+        ca, cb = a.get("checked_at") or "", b.get("checked_at") or ""
+        if ca != cb:
+            return -1 if ca > cb else 1
+        la, lb = str(a.get("label") or "").lower(), str(b.get("label") or "").lower()
+        return (la > lb) - (la < lb)
+
+    return [e for _f, e in sorted(rows, key=cmp_to_key(cmp))]
+
+
+def get_tracker_versions_for_game(game_id: int) -> list:
+    """Every tracker of a game with what its page shows, newest version
+    first (sort_tracker_versions): [{"id", "label", "url", "dotted",
+    "plain", "date", "hypervisor", "checked_at", "status"}]. status is the
+    last check's: 'ok' | 'no_match' | 'error' | None (not checked yet)."""
+    rows = get_trackers_for_game(game_id)
+    entries = [{"id": r["id"],
+                "label": r["label"] or _base_url_to_label(r["base_url"] or ""),
+                "url": r["source_url"],
+                "dotted": r["dotted_version"], "plain": r["plain_version"],
+                "date": r["date_version"],
+                "hypervisor": bool(r["hypervisor"]),
+                "checked_at": r["last_checked_at"],
+                "status": r["last_status"]} for r in rows]
+    return sort_tracker_versions(entries, _load_equiv_maps(game_id))
+
+
 def get_best_versions_for_game(game_id: int) -> dict:
     """
     Highest version across all of a game's trackers, per bucket:

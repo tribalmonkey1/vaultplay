@@ -135,6 +135,8 @@ from db.versions import (
     get_all_trackers,
     get_backfill_candidates_for_site,
     get_best_versions_for_game,
+    get_tracker_versions_for_game,
+    sort_tracker_versions,
     get_nas_version,
     get_or_create_version_site_by_base_url,
     get_trackers_for_game,

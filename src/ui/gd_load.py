@@ -27,6 +27,7 @@ from ui.detail_media import ImageLoader
 from ui.detail_widgets import _InfoRow
 from ui.detail_widgets import _VersionRow
 from ui.detail_widgets import _LinkRow
+from ui.detail_widgets import TrackerList, tracker_entry_text, checked_note
 from ui.detail_media import _WishlistArtLoader
 from ui.detail_widgets import _format_version_dict
 from ui.detail_widgets import _hex_rgba
@@ -62,6 +63,16 @@ def _tracker_links_html(info: dict, is_new: bool) -> str:
     new = (f'<span style="color:{COLORS["accent"]}; font-weight:600;">NEW</span>&nbsp;&nbsp;'
            if is_new else "")
     return new + "<br>".join(parts)
+
+
+def _tracker_entry(t: dict, platform: str) -> dict:
+    """A tracker (db.get_tracker_versions_for_game() / wishlist
+    platform_entries() shape) as a TrackerList line: its version linked to
+    the page, red HV, and "Site · checked 3 days ago" under it."""
+    has = bool(t.get("dotted") or t.get("plain") or t.get("date"))
+    note = " · ".join(x for x in (t.get("label"), checked_note(t.get("checked_at"))) if x)
+    return {"text": tracker_entry_text(t, platform), "url": t.get("url") if has else "",
+            "hv": has and bool(t.get("hypervisor")), "note": note, "muted": not has}
 
 
 def _checked_note(checked_at) -> str:
@@ -288,26 +299,20 @@ class GameDetailLoadMixin:
 
     def _load_version_rows(self, game, game_id: int) -> None:
         """Info card: tracker, NAS and installed version rows."""
-        # ── Version tracking rows ─────────────────────────────────────────────
-        # Always show, even when Unknown — gives user a clear hook to add trackers.
+        # ── Version trackers ─────────────────────────────────────────────────
+        # Every tracker and what its page shows, newest first; only the
+        # newest until the chevron opens the rest. Always shown, even with
+        # no trackers ("Unknown") — a clear hook to add some.
         try:
-            best = db.get_best_versions_for_game(game_id)
+            trackers = db.get_tracker_versions_for_game(game_id)
         except Exception:
-            best = {"dotted": None, "plain": None,
-                    "dotted_url": None, "plain_url": None,
-                    "dotted_checked_at": None, "plain_checked_at": None}
-
-        for label, val_key, url_key, checked_key in [
-            ("Latest (v)",     "dotted", "dotted_url", "dotted_checked_at"),
-            ("Latest (build)", "plain",  "plain_url",  "plain_checked_at"),
-        ]:
-            val     = best.get(val_key)
-            src_url = best.get(url_key)
-            checked = best.get(checked_key)
-            display = val or "Unknown"
-            row = _VersionRow(label, display, src_url, checked,
-                              hypervisor=bool(best.get(f"{val_key}_hypervisor")))
-            self.info_card_layout.addWidget(row)
+            log.exception("tracker versions for game %s", game_id)
+            trackers = []
+        tplat = db.get_category_platform(_safe_get(game, "category"))
+        tl = TrackerList("Latest", [_tracker_entry(t, tplat) for t in trackers],
+                         key=f"game:{game_id}")
+        self.tracker_lists = [tl]
+        self.info_card_layout.addWidget(tl)
 
         # ── NAS Version / Installed Version (Update & DLC Install Support) ─────
         # Distinct from Latest(v)/Latest(build) above, which come from the
@@ -654,15 +659,18 @@ class GameDetailLoadMixin:
                 self.info_card_layout.addWidget(row)
         # What the trackers found, per platform — e.g. out on Switch now,
         # PC still to come
-        found = wishlist_tracking.platform_hits(item)
+        # Each platform: every tracker that found it, newest first; only the
+        # newest until the chevron opens the rest.
+        found = wishlist_tracking.platform_entries(item)
         new_ps = set(wishlist_tracking.new_platforms(item))
-        checked = _checked_note(wishlist_tracking.tracker(item).get("checked_at"))
+        self.tracker_lists = []
         for p in wanted:
-            info = found.get(p)
             label = f"Tracker · {platforms.platform_label(p)}"
-            if info:
-                self.info_card_layout.addWidget(
-                    _LinkRow(label, _tracker_links_html(info, p in new_ps), checked))
+            if found.get(p):
+                tl = TrackerList(label, [_tracker_entry(e, p) for e in found[p]],
+                                 key=f"wish:{item_id}:{p}", new=p in new_ps)
+                self.tracker_lists.append(tl)
+                self.info_card_layout.addWidget(tl)
             else:
                 self.info_card_layout.addWidget(_InfoRow(label, "Not found yet"))
 

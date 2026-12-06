@@ -55,6 +55,14 @@ class GameDetailControllerMixin:
             for w in (self.wishlist_edit_btn, self.wishlist_remove_btn):
                 if ok(w):
                     rows.append([w])
+        # the info card's tracker-list chevrons
+        for tl in getattr(self, "tracker_lists", None) or []:
+            try:
+                b = tl.toggle_btn
+                if b is not None and ok(b):
+                    rows.append([b])
+            except RuntimeError:     # list already deleted by a reload
+                pass
         rows.append([self.notes_edit_btn])
         return rows
 
