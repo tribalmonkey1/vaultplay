@@ -872,16 +872,39 @@ def _redirected_to_other_sequel(asked: str, landed: str) -> bool:
     return gamematch.sequel_mismatch(want, got)
 
 
+# Words a site tacks onto the END of its page addresses that aren't part of
+# the game's name: "/thief-the-dark-project-remastered-download-free/"
+_SLUG_FILLER = frozenset({
+    "download", "downloads", "free", "full", "version", "pc", "game", "games",
+    "torrent", "repack", "crack", "cracked", "iso", "windows", "win", "for",
+    "latest", "setup", "direct", "link", "links", "gog", "steam", "rip",
+    "multi", "multi2", "multi3", "multi4", "multi5", "multi6", "multi7", "multi8",
+    "multi9", "multi10", "multi11", "multi12", "dlc", "dlcs", "all", "and",
+    "with", "plus", "updates", "update", "online", "offline", "highly",
+    "compressed", "portable", "fitgirl", "dodi", "elamigos"})
+
+
 def _redirected_to_other_title(asked: str, landed: str) -> bool:
     """The page landed on names a different title than the one asked for —
     any extra or different words, not just another sequel number
     ("/divinity" → "/divinity-original-sin-enhanced-edition/"). Edition words
-    and numeral spelling don't count ("-deluxe-edition", ii = 2)."""
+    and numeral spelling don't count ("-deluxe-edition", ii = 2), nor do
+    download-site words added after the full title ("-download-free")."""
     want, got = _page_slug(asked), _page_slug(landed)
     if not want or not got or want == got:
         return False
     import gamematch
-    return gamematch._match_tokens(want, False) != gamematch._match_tokens(got, False)
+    target = gamematch._match_tokens(want, False)
+    words = got.split()
+    # drop trailing filler words one at a time; the same title at any point
+    # means it's this game. Only filler is ever dropped, never a title word.
+    while True:
+        if gamematch._match_tokens(" ".join(words), False) == target:
+            return False
+        if len(words) > 1 and words[-1].lower() in _SLUG_FILLER:
+            words.pop()
+            continue
+        return True
 
 
 def check_tracker(tracker_row, is_formula_site: bool = False,

@@ -272,6 +272,16 @@ check("redirect to a longer title = different game",
 check("same title with edition words / numerals isn't",
       (vcm._redirected_to_other_title("https://f.site/hades-ii/", "https://f.site/hades-2-deluxe-edition/"),
        vcm._redirected_to_other_title("https://f.site/game/", "https://f.site/game")), (False, False))
+T = vcm._redirected_to_other_title
+check("download-site words after the full title aren't another game",
+      (T("https://gamepciso.com/thief-the-dark-project-remastered",
+         "https://gamepciso.com/thief-the-dark-project-remastered-download-free/"),
+       T("https://s/hades-ii", "https://s/hades-ii-free-download-pc-full-version/"),
+       T("https://s/hades-ii", "https://s/hades-2-deluxe-edition-repack/")), (False, False, False))
+check("…but extra title words still are, even with filler after them",
+      (T("https://s/thief", "https://s/thief-the-dark-project-download-free/"),
+       T("https://s/divinity", "https://s/divinity-original-sin-free-download/"),
+       T("https://s/born-free", "https://s/born-download/")), (True, True, True))
 trd = {"hits": {"https://a.example": {"label": "Site A", "platform": "pc", "dotted": "1.12.1",
                                        "url": "https://a.example/divinity/", "found_at": ago(1)}}}
 check("a hit saved before strict checking → checked again now",
