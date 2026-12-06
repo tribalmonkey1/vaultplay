@@ -176,8 +176,13 @@ class AboutPageMixin:
             self.menu_add_btn.show()
             self.menu_remove_btn.show()
             target = desktop_integration.installed_exec_target() or "an unknown location"
-            text = (f"The existing menu entry launches {target}, not this AppImage. "
-                    "Repair it to point here.")
+            appimage = desktop_integration.current_appimage() or ""
+            if target and appimage and desktop_integration._same_file(target, appimage):
+                text = ("The menu entry's icon can't be found, so the task bar may show "
+                        "no icon for VaultPlay. Repair it to fix the icon.")
+            else:
+                text = (f"The existing menu entry launches {target}, not this AppImage. "
+                        "Repair it to point here.")
             color = COLORS["accent"]
         else:
             self.menu_add_btn.setText("Add to Application Menu")

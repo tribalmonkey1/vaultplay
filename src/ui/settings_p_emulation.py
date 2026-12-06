@@ -165,8 +165,10 @@ class EmulationPageMixin:
         note_text = emulators.choice_note(pid, current_id)
         choice_note = _plain(QLabel(note_text), COLORS["text_muted"], size=10, mono=False)
         choice_note.setWordWrap(True)
-        choice_note.setVisible(bool(note_text))
         v.addWidget(choice_note)
+        # only after it has a parent: a parentless widget made visible becomes
+        # its own window for a moment (a small empty "VaultPlay" window on X11)
+        choice_note.setVisible(bool(note_text))
 
         path_edit = FilePathEdit(
             cfg["emulator_path"],
@@ -345,8 +347,8 @@ class EmulationPageMixin:
         args_warn = _plain(QLabel(self._emu_args_warning(cfg["args_template"])),
                            COLORS["accent"], size=9, mono=False)
         args_warn.setWordWrap(True)
-        args_warn.setVisible(bool(args_warn.text()))
         v.addWidget(args_warn)
+        args_warn.setVisible(bool(args_warn.text()))     # after it has a parent (see above)
 
         ext_edit = _text_edit(emulators.format_extensions(cfg["rom_extensions"]),
                               ".ext, .ext")

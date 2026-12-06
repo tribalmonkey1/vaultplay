@@ -1,0 +1,156 @@
+diff --git a/src/desktop_integration.py b/src/desktop_integration.py
+index 340d56a..62f6c34 100644
+--- a/src/desktop_integration.py
++++ b/src/desktop_integration.py
+@@ -155,13 +155,35 @@ def status() -> str:
+     if not desktop_file_path().is_file():
+         return NOT_INSTALLED
+     target = installed_exec_target()
+-    if target and _same_file(target, appimage):
++    if target and _same_file(target, appimage) and _icon_ok():
+         return INSTALLED
+-    return STALE
++    return STALE                      # moved AppImage, or an icon that won't resolve
++
++
++def _icon_ok() -> bool:
++    """The entry's Icon= is a file that exists (entries written before 0.6.1
++    used the bare name, which KDE could fail to resolve — those get offered a
++    repair)."""
++    icon = _read_entry().get("Icon", "")
++    return bool(icon) and os.path.isabs(icon) and os.path.isfile(icon)
+ 
+ 
+ # ── Install / remove ──────────────────────────────────────────────────────────
+ 
++def _icon_value() -> str:
++    """The Icon= value: the full path of the largest icon installed under
++    ~/.local/share/icons — not the bare name "vaultplay". With a bare name the
++    desktop has to find it through the icon theme (and its caches); when that
++    lookup fails, KDE's task bar shows NO icon for the window instead of the
++    one the app sets itself. A full path always resolves, and it lives outside
++    the AppImage's temporary mount, so it survives updates and restarts."""
++    for size in sorted(ICON_SIZES, reverse=True):
++        p = _icon_dest(size)
++        if p.is_file():
++            return str(p)
++    return APP_ID
++
++
+ def _desktop_text(appimage: str) -> str:
+     return (
+         "[Desktop Entry]\n"
+@@ -169,7 +191,7 @@ def _desktop_text(appimage: str) -> str:
+         "Comment=NAS Game Launcher — browse, manage and install your PC game library\n"
+         f"Exec={_quote_exec_arg(appimage)} %U\n"
+         f"TryExec={appimage}\n"
+-        f"Icon={APP_ID}\n"
++        f"Icon={_icon_value()}\n"
+         "Type=Application\n"
+         "Categories=Game;\n"
+         "Keywords=games;launcher;nas;wine;library;\n"
+diff --git a/src/ui/settings_p_about.py b/src/ui/settings_p_about.py
+index 462ce2a..0f34452 100644
+--- a/src/ui/settings_p_about.py
++++ b/src/ui/settings_p_about.py
+@@ -176,8 +176,13 @@ class AboutPageMixin:
+             self.menu_add_btn.show()
+             self.menu_remove_btn.show()
+             target = desktop_integration.installed_exec_target() or "an unknown location"
+-            text = (f"The existing menu entry launches {target}, not this AppImage. "
+-                    "Repair it to point here.")
++            appimage = desktop_integration.current_appimage() or ""
++            if target and appimage and desktop_integration._same_file(target, appimage):
++                text = ("The menu entry's icon can't be found, so the task bar may show "
++                        "no icon for VaultPlay. Repair it to fix the icon.")
++            else:
++                text = (f"The existing menu entry launches {target}, not this AppImage. "
++                        "Repair it to point here.")
+             color = COLORS["accent"]
+         else:
+             self.menu_add_btn.setText("Add to Application Menu")
+diff --git a/src/ui/settings_p_emulation.py b/src/ui/settings_p_emulation.py
+index 0a597d0..5653d47 100644
+--- a/src/ui/settings_p_emulation.py
++++ b/src/ui/settings_p_emulation.py
+@@ -165,8 +165,10 @@ class EmulationPageMixin:
+         note_text = emulators.choice_note(pid, current_id)
+         choice_note = _plain(QLabel(note_text), COLORS["text_muted"], size=10, mono=False)
+         choice_note.setWordWrap(True)
+-        choice_note.setVisible(bool(note_text))
+         v.addWidget(choice_note)
++        # only after it has a parent: a parentless widget made visible becomes
++        # its own window for a moment (a small empty "VaultPlay" window on X11)
++        choice_note.setVisible(bool(note_text))
+ 
+         path_edit = FilePathEdit(
+             cfg["emulator_path"],
+@@ -345,8 +347,8 @@ class EmulationPageMixin:
+         args_warn = _plain(QLabel(self._emu_args_warning(cfg["args_template"])),
+                            COLORS["accent"], size=9, mono=False)
+         args_warn.setWordWrap(True)
+-        args_warn.setVisible(bool(args_warn.text()))
+         v.addWidget(args_warn)
++        args_warn.setVisible(bool(args_warn.text()))     # after it has a parent (see above)
+ 
+         ext_edit = _text_edit(emulators.format_extensions(cfg["rom_extensions"]),
+                               ".ext, .ext")
+diff --git a/tests/test_desktop.py b/tests/test_desktop.py
+index 3195cdc..ec7afd8 100644
+--- a/tests/test_desktop.py
++++ b/tests/test_desktop.py
+@@ -25,6 +25,17 @@ assert di.status() == di.INSTALLED, di.status()
+ print(di.desktop_file_path().read_text())
+ assert di.installed_exec_target() == str(weird), di.installed_exec_target()
+ icons = sorted(p.relative_to(tmp) for p in (tmp/"share/icons").rglob("*.png")); print(icons); assert len(icons)==5
++# Icon= is the installed 256px file's full path (a bare name could fail to
++# resolve, leaving KDE's task bar with no icon)
++icon = di._read_entry()["Icon"]
++assert icon == str(tmp/"share/icons/hicolor/256x256/apps/vaultplay.png") and Path(icon).is_file(), icon
++print("icon path ok")
++# an entry from 0.6.0 (bare "Icon=vaultplay") → offered a repair, which fixes it
++txt = di.desktop_file_path().read_text().replace(f"Icon={icon}", "Icon=vaultplay")
++di.desktop_file_path().write_text(txt)
++assert di.status() == di.STALE, di.status()
++di.install(); assert di.status() == di.INSTALLED and di._read_entry()["Icon"] == icon
++print("bare-name icon repaired")
+ # desktop-file-validate if available
+ import subprocess
+ if shutil.which("desktop-file-validate"):
+diff --git a/tests/test_no_stray_windows.py b/tests/test_no_stray_windows.py
+new file mode 100644
+index 0000000..aeac8b2
+--- /dev/null
++++ b/tests/test_no_stray_windows.py
+@@ -0,0 +1,31 @@
++"""Opening Settings never shows a stray top-level window: every widget is
++added to its page before it's made visible (a parentless widget made visible
++becomes its own little "VaultPlay" window — visible on X11/XWayland, which the
++AppImage uses)."""
++import os, sys, tempfile
++os.environ["QT_QPA_PLATFORM"] = "offscreen"
++t = tempfile.mkdtemp(); os.environ.update(VAULTPLAY_CONFIG_DIR=t, VAULTPLAY_DB_PATH=t + "/v.db", HOME=t)
++sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")))
++import db; db.init_db()
++from PyQt6.QtWidgets import QApplication, QWidget
++from PyQt6.QtCore import QObject, QEvent
++app = QApplication([])
++from ui.settings_view import SettingsView
++sv = SettingsView(); sv.resize(1200, 800); sv.show()
++for _ in range(5): app.processEvents()
++
++shown = []
++class Spy(QObject):
++    def eventFilter(self, obj, ev):
++        if ev.type() == QEvent.Type.Show and isinstance(obj, QWidget) and obj.isWindow() \
++                and obj is not sv and obj.windowType().name not in ("Popup", "ToolTip"):
++            shown.append(f"{type(obj).__name__} {getattr(obj, 'text', lambda: '')()!r}"[:80])
++        return False
++spy = Spy(); app.installEventFilter(spy)
++for _ in range(3):                      # every open of Settings rebuilds its lists
++    sv.load_settings()
++    for _ in range(5): app.processEvents()
++ok = not shown
++print(("PASS " if ok else "FAIL ") + "opening Settings shows no stray windows", "" if ok else shown[:5])
++print("ALL PASS" if ok else "SOME FAILED")
++sys.exit(0 if ok else 1)

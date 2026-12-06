@@ -25,6 +25,17 @@ assert di.status() == di.INSTALLED, di.status()
 print(di.desktop_file_path().read_text())
 assert di.installed_exec_target() == str(weird), di.installed_exec_target()
 icons = sorted(p.relative_to(tmp) for p in (tmp/"share/icons").rglob("*.png")); print(icons); assert len(icons)==5
+# Icon= is the installed 256px file's full path (a bare name could fail to
+# resolve, leaving KDE's task bar with no icon)
+icon = di._read_entry()["Icon"]
+assert icon == str(tmp/"share/icons/hicolor/256x256/apps/vaultplay.png") and Path(icon).is_file(), icon
+print("icon path ok")
+# an entry from 0.6.0 (bare "Icon=vaultplay") → offered a repair, which fixes it
+txt = di.desktop_file_path().read_text().replace(f"Icon={icon}", "Icon=vaultplay")
+di.desktop_file_path().write_text(txt)
+assert di.status() == di.STALE, di.status()
+di.install(); assert di.status() == di.INSTALLED and di._read_entry()["Icon"] == icon
+print("bare-name icon repaired")
 # desktop-file-validate if available
 import subprocess
 if shutil.which("desktop-file-validate"):

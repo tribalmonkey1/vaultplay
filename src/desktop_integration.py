@@ -155,12 +155,34 @@ def status() -> str:
     if not desktop_file_path().is_file():
         return NOT_INSTALLED
     target = installed_exec_target()
-    if target and _same_file(target, appimage):
+    if target and _same_file(target, appimage) and _icon_ok():
         return INSTALLED
-    return STALE
+    return STALE                      # moved AppImage, or an icon that won't resolve
+
+
+def _icon_ok() -> bool:
+    """The entry's Icon= is a file that exists (entries written before 0.6.1
+    used the bare name, which KDE could fail to resolve — those get offered a
+    repair)."""
+    icon = _read_entry().get("Icon", "")
+    return bool(icon) and os.path.isabs(icon) and os.path.isfile(icon)
 
 
 # ── Install / remove ──────────────────────────────────────────────────────────
+
+def _icon_value() -> str:
+    """The Icon= value: the full path of the largest icon installed under
+    ~/.local/share/icons — not the bare name "vaultplay". With a bare name the
+    desktop has to find it through the icon theme (and its caches); when that
+    lookup fails, KDE's task bar shows NO icon for the window instead of the
+    one the app sets itself. A full path always resolves, and it lives outside
+    the AppImage's temporary mount, so it survives updates and restarts."""
+    for size in sorted(ICON_SIZES, reverse=True):
+        p = _icon_dest(size)
+        if p.is_file():
+            return str(p)
+    return APP_ID
+
 
 def _desktop_text(appimage: str) -> str:
     return (
@@ -169,7 +191,7 @@ def _desktop_text(appimage: str) -> str:
         "Comment=NAS Game Launcher — browse, manage and install your PC game library\n"
         f"Exec={_quote_exec_arg(appimage)} %U\n"
         f"TryExec={appimage}\n"
-        f"Icon={APP_ID}\n"
+        f"Icon={_icon_value()}\n"
         "Type=Application\n"
         "Categories=Game;\n"
         "Keywords=games;launcher;nas;wine;library;\n"
