@@ -650,7 +650,6 @@ class Sidebar(QWidget):
         """
         collapsed = db.get_setting(f"sidebar_{setting_key}_collapsed", "false") == "true"
         header = CollapsibleSectionHeader(title, collapsed=collapsed)
-        content_widget.setVisible(not collapsed)
 
         def _on_toggle(now_collapsed: bool, key=setting_key, cw=content_widget):
             cw.setVisible(not now_collapsed)
@@ -659,6 +658,10 @@ class Sidebar(QWidget):
         header.toggled.connect(_on_toggle)
         layout.addWidget(header)
         layout.addWidget(content_widget)
+        # Visibility only once it's in the sidebar: made visible while it has
+        # no parent, a widget becomes a window of its own — at start-up that
+        # was one small empty "VaultPlay" window per group on X11.
+        content_widget.setVisible(not collapsed)
         return header
 
     def _add_section_label(self, layout, text):
