@@ -217,6 +217,15 @@ _INLINE_TAGS = {"a", "abbr", "b", "bdi", "cite", "code", "em", "font", "i",
 # A number followed by a size or clock-speed unit is never a version:
 # "144.5 GB" (install size), "3.5 GHz". Checked right after each match, so
 # "v2.5" elsewhere on the same line still counts.
+# A version that belongs to a bundled tool, not the game: "VBS.cmd script
+# v1.9 added", "Launcher v2.3", "unlocker.exe v1.4" — the word or file name
+# right before it (at most one word between).
+_TOOL_BEFORE_RE = re.compile(
+    r"(?:\.(?:cmd|bat|vbs|exe|dll|ps1|sh|py|reg)\b|\b(?:script|scripts|tool|tools|launcher|"
+    r"patcher|unlocker|installer|loader|utility|injector|updater|unpacker|redist|"
+    r"wrapper|proxy|trainer|configurator|crack|emulator|reshade|dxvk|vkd3d))"
+    r"[\s:\-]*(?:[\w.\-]+[\s:]+)?(?:version\s*|ver\.?\s*)?v?$", re.I)
+
 _UNITS = r"(?:[KMGT]i?B|bytes|[KMG]Hz|[KMG]bps)"
 _UNIT_AFTER_RE = re.compile(r"\s*" + _UNITS + r"\b", re.IGNORECASE)
 # ...and so is the first number of a size range: the 21.1 of "from 21.1 to
@@ -378,6 +387,29 @@ _TITLE_H1_RE = re.compile(
     r"<h1\b[^>]*class=[\"'][^\"']*\b(?:post-title|entry-title)\b[^\"']*[\"'][^>]*>(.*?)</h1>",
     re.I | re.S)
 _PAREN_HV_RE = re.compile(r"\(\s*hypervisor\b[^)]*\)?", re.I)
+
+
+def title_versions(html_text: str) -> dict:
+    """{bucket: highest version} named in the post's own title: its
+    <h1 class="…post-title|entry-title…"> heading, else the page <title>
+    (the tab title, minus the site name). Empty when neither gives one."""
+    import html as _html
+    titles = [_html.unescape(re.sub(r"<[^>]+>", " ", m.group(1)))
+              for m in _TITLE_H1_RE.finditer(html_text or "")]
+    if not titles:
+        m = re.search(r"<title[^>]*>(.*?)</title>", html_text or "", re.S | re.I)
+        if m:
+            t = _html.unescape(re.sub(r"<[^>]+>", " ", m.group(1)))
+            # "Game v1.2 Free Download - Site" / "Game v1.2 | Site"
+            titles = [re.split(r"\s[|–—-]\s(?=[^|–—-]*$)", t)[0]]
+    found = {}
+    for t in titles:
+        for raw, fmt in find_versions(f"<p>{_html.escape(t)}</p>"):
+            if fmt in ("dotted", "plain"):
+                cur = found.get(fmt)
+                if cur is None or sort_key(raw) > sort_key(cur):
+                    found[fmt] = raw
+    return found
 
 
 def detect_hypervisor(html_text: str) -> bool:
@@ -721,6 +753,9 @@ def find_versions(html_text: str) -> list[tuple[str, str]]:
                 if (pattern is _BARE_DOTTED_RE
                         and _RANGE_UNIT_AFTER_RE.match(line, m.end(1))):
                     continue
+                if fmt in ("dotted", "plain") and _TOOL_BEFORE_RE.search(
+                        line[max(0, m.start(1) - 60):m.start(1)]):
+                    continue
                 if fmt == "dotted" and pattern is not _BARE_DOTTED_RE:
                     has_strong = True
                     weak.discard(raw)    # seen bare earlier, labelled now
@@ -1033,6 +1068,16 @@ def check_tracker(tracker_row, is_formula_site: bool = False,
     # ── Parse ─────────────────────────────────────────────────────────────────
     matches = find_versions(html_text)
     best    = highest_per_format(matches)
+    # The post's own title names the release ("#7266 HYPERVISOR Game v1.0.1.0
+    # + 3 DLCs"): where it gives a version, that's the one — a higher number
+    # elsewhere on the page belongs to something else (a bundled script, an
+    # old update note).
+    titled = title_versions(html_text)
+    for fmt in ("dotted", "plain"):
+        if titled.get(fmt) and titled[fmt] != best.get(fmt):
+            log.info("[VERSION] %s → %s from the post title: %s (page's highest: %s)",
+                     source_url, fmt, titled[fmt], best.get(fmt))
+            best[fmt] = titled[fmt]
 
     dotted = best.get("dotted")
     plain  = best.get("plain")
