@@ -217,7 +217,18 @@ _INLINE_TAGS = {"a", "abbr", "b", "bdi", "cite", "code", "em", "font", "i",
 # A number followed by a size or clock-speed unit is never a version:
 # "144.5 GB" (install size), "3.5 GHz". Checked right after each match, so
 # "v2.5" elsewhere on the same line still counts.
-_UNIT_AFTER_RE = re.compile(r"\s*(?:[KMGT]i?B|bytes|[KMG]Hz|[KMG]bps)\b", re.IGNORECASE)
+_UNITS = r"(?:[KMGT]i?B|bytes|[KMG]Hz|[KMG]bps)"
+_UNIT_AFTER_RE = re.compile(r"\s*" + _UNITS + r"\b", re.IGNORECASE)
+# ...and so is the first number of a size range: the 21.1 of "from 21.1 to
+# 15.5 GB" / "21.1 – 15.5 GB" / "21.1-15.5GB". Only for bare numbers — a
+# labelled "v1.2 – 4.5 GB" is still version 1.2.
+_RANGE_UNIT_AFTER_RE = re.compile(
+    r"(?:\s*(?:to|–|—|~)|[ \t]*[-/])\s*\d[\d.,]*\s*" + _UNITS + r"\b", re.IGNORECASE)
+# A unit or range word that markup put on a line of its own
+# ("<strong>21.5</strong><br>GB" → "21.5\nGB") is joined back onto the number
+# before lines are read, so the checks above see it.
+_SPLIT_UNIT_RE = re.compile(r"(\d)[ \t]*\n\s*(?=" + _UNITS + r"\b)", re.IGNORECASE)
+_SPLIT_RANGE_RE = re.compile(r"(\d)[ \t]*\n\s*(to|–|—|~)\s*(?:\n\s*)?(?=\d)", re.IGNORECASE)
 
 _EXCLUDE_RE = re.compile(
     "|".join(re.escape(kw) for kw in EXCLUDE_KEYWORDS),
@@ -689,6 +700,7 @@ def find_versions(html_text: str) -> list[tuple[str, str]]:
     in order of first appearance.
     """
     text  = _strip_html(html_text)
+    text  = _SPLIT_RANGE_RE.sub(r"\1 \2 ", _SPLIT_UNIT_RE.sub(r"\1 ", text))
     lines = _filter_lines(text)
     seen: set[str] = set()
     results: list[tuple[str, str]] = []
@@ -705,6 +717,9 @@ def find_versions(html_text: str) -> list[tuple[str, str]]:
                 if fmt == "dotted" and _looks_like_date(raw):
                     continue
                 if fmt == "dotted" and _UNIT_AFTER_RE.match(line, m.end(1)):
+                    continue
+                if (pattern is _BARE_DOTTED_RE
+                        and _RANGE_UNIT_AFTER_RE.match(line, m.end(1))):
                     continue
                 if fmt == "dotted" and pattern is not _BARE_DOTTED_RE:
                     has_strong = True

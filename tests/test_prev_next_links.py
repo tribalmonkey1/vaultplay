@@ -32,5 +32,22 @@ check("page title check doesn't see the neighbour's title",
       vc.page_mentions(page("Repack", nav.replace("</nav>", "</nav>")).replace("<article>", "<article><main>").replace("</article>", "</main></article>"),
                        "Other Game"), False)
 
+
+# Sizes: the same page then caught "21.1 to 15.5 GB" and "21.5 GB" (unit
+# put on its own line by the markup)
+sizes = {
+    "Repack Size: from 21.1 to 15.5 GB": (None, None),
+    "Repack Size: 21.1 – 15.5 GB": (None, None),
+    "Repack Size: 21.1-15.5GB": (None, None),
+    "Size: <strong>21.1</strong> to <strong>15.5 GB</strong>": (None, None),
+    "Size: <span>21.1</span><br>to<br><span>15.5</span><br>GB": (None, None),
+    "Original Size: <strong>21.5</strong><br>GB": (None, None),
+    "Original Size: <div>21.5</div><div>GB</div>": (None, None),
+    "Original Size: 21.5 GB": (None, None),
+    "Stupid Never Dies v1.2 – 4.5 GB": ("1.2", None),
+    "Stupid Never Dies v1.2.3<br>Size: 21.1 to 15.5 GB": ("1.2.3", None),
+}
+for body, want in sizes.items():
+    check(f"size: {body!r}", v(page(body)), want)
 print("ALL PASS" if ok else "SOME FAILED")
 sys.exit(0 if ok else 1)
