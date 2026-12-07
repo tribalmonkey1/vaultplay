@@ -30,7 +30,27 @@ log = logging.getLogger(__name__)
 _GAME_DRAG_MIME = "application/x-vaultplay-game-id"
 
 
-TILE_WIDTHS = {"small": 130, "medium": 160, "large": 200}
+TILE_WIDTHS = {"small": 130, "medium": 160, "large": 200}   # the old presets
+# Settings → Appearance → Tile Size is a slider (tile width in px); the
+# setting used to hold "small"/"medium"/"large", which still map through.
+TILE_MIN, TILE_MAX, TILE_DEFAULT = 100, 320, 160
+
+
+def tile_width(value=None) -> int:
+    """Library tile width in px from the tile_size setting (or `value`)."""
+    if value is None:
+        try:
+            import db
+            value = db.get_setting("tile_size", str(TILE_DEFAULT))
+        except Exception:
+            value = TILE_DEFAULT
+    v = str(value).strip().lower()
+    if v in TILE_WIDTHS:
+        return TILE_WIDTHS[v]
+    try:
+        return max(TILE_MIN, min(TILE_MAX, int(float(v))))
+    except (TypeError, ValueError):
+        return TILE_DEFAULT
 
 
 # ── Async image loader ────────────────────────────────────────────────────────

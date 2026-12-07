@@ -47,7 +47,7 @@ from ui.lib_collections import LibraryCollectionsMixin
 from ui.lib_grid import LibraryGridMixin
 from ui.lib_selection import LibrarySelectionMixin
 from ui.lib_controller import LibraryControllerMixin
-from ui.game_tile import GameTile, TILE_WIDTHS
+from ui.game_tile import GameTile, tile_width
 from ui.lib_filter import FilterState
 from ui.lib_notifications import NotificationBell, NotificationPanel
 from ui.lib_widgets import SpinButton, _CollectionTitleLabel, _HeaderRing
@@ -550,8 +550,7 @@ class LibraryView(LibrarySortFilterMixin, LibraryCollectionsMixin, LibraryGridMi
         if not self._all_games or not self._filtered:
             return
 
-        tile_size = db.get_setting("tile_size", "medium")
-        tile_w    = TILE_WIDTHS.get(tile_size, 160)
+        tile_w    = tile_width()
         avail_w   = max(1, self.scroll.viewport().width()
                          - self.MARGIN_LEFT - self.MARGIN_RIGHT)
         new_cols  = max(1, (avail_w + self.COL_SPACING) // (tile_w + self.COL_SPACING))

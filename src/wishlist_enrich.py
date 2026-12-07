@@ -23,7 +23,16 @@ State, in the item's "meta" dict of the shared wishlist.json:
     {"tried_at":    ISO time of the last attempt,
      "tried_title": the title it was for (a new title → fetch again now),
      "auto":        [fields that were filled automatically],
-     "sgdb_id", "steam_app_id": what it matched}
+     "sgdb_id", "steam_app_id": what it matched,
+     "gallery_tried_title": title the media gallery was last built for}
+
+Media gallery: the item's "media_gallery" holds the same list library games
+keep in their media_gallery column (every Steam trailer + screenshot, or
+IGDB screenshots) so the detail page shows wishlist items in the same
+carousel/player. Built on any fetch that has a Steam App ID, and once for
+items matched before galleries existed (gallery_tried_title) — never on the
+2-week retry loop by itself. The primary trailer isn't stored in it; the
+page puts trailer_url first.
 """
 import datetime
 import logging
@@ -38,6 +47,7 @@ RETRY_DAYS = 14
 FIELDS = {"cover_url": "cover_url", "hero_url": "hero_url", "description": "description",
           "developer": "developer", "publisher": "publisher", "genres": "genres",
           "release_date": "release_date"}
+_LIST_FIELDS = ("genres", "media_gallery")
 
 
 def _now() -> datetime.datetime:
@@ -67,11 +77,21 @@ def _trailer_wanted(item) -> bool:
             and db.get_setting("trailer_auto_fetch", "true") == "true")
 
 
+def _gallery_wanted(item) -> bool:
+    """No gallery yet, a Steam match to build one from, and not already
+    tried for this title (a game with no Steam media isn't retried)."""
+    m = meta(item)
+    return (_blank(item.get("media_gallery")) and bool(m.get("steam_app_id"))
+            and m.get("gallery_tried_title") != (item.get("title") or "").strip())
+
+
 def missing(item) -> list:
     """Fields still blank that a fetch could fill (trailer included)."""
     out = [f for f in FIELDS if _blank(item.get(f))]
     if _trailer_wanted(item):
         out.append("trailer_url")
+    if _gallery_wanted(item):
+        out.append("media_gallery")
     return out
 
 
@@ -102,7 +122,7 @@ def refreshable(item) -> list:
     was auto-filled before."""
     want = missing(item)
     for f in meta(item).get("auto") or []:
-        if f not in want and (f in FIELDS or f == "trailer_url"):
+        if f not in want and (f in FIELDS or f in ("trailer_url", "media_gallery")):
             if f == "trailer_url" and item.get("trailer_manual_override"):
                 continue
             want.append(f)
@@ -200,6 +220,24 @@ def fetch(item, force: bool = False) -> dict:
             found[k] = m[k]
     if rejected and not found:
         found["_rejected"] = True      # looked fine, but only other games turned up
+        return found
+    # Media gallery — every Steam trailer + screenshot (or IGDB shots), the
+    # same list a library game gets. A forced refresh only trusts this
+    # fetch's match, never the old one it may be replacing.
+    sid = m.get("steam_app_id") or (None if force else meta(item).get("steam_app_id"))
+    shots = m.get("screenshots") if isinstance(m.get("screenshots"), list) else []
+    if ("media_gallery" in want or _blank(item.get("media_gallery"))) and (sid or shots):
+        try:
+            import trailers
+            gallery = trailers.build_media_gallery(sid, shots, None)
+            trailer = (found.get("trailer_url") or item.get("trailer_url") or "").strip()
+            # only worth keeping if it shows more than the one trailer already saved
+            if any(g.get("type") == "image" or g.get("url") != trailer for g in gallery):
+                found["media_gallery"] = gallery
+            if sid:
+                found["_gallery_tried"] = True
+        except Exception:
+            log.warning("Wishlist metadata: media gallery for '%s' failed", title, exc_info=True)
     return found
 
 
@@ -248,13 +286,13 @@ def apply(item_id: str, title: str, found: dict, now: Optional[datetime.datetime
             m = it.get("meta") if isinstance(it.get("meta"), dict) else {}
             auto = list(m.get("auto") or [])
             replace = set(auto) if force and found else set()   # incl. "_rejected": only other games
-            for field in list(FIELDS) + ["trailer_url"]:
+            for field in list(FIELDS) + ["trailer_url", "media_gallery"]:
                 v = found.get(field)
                 if field in replace:
                     if field == "trailer_url" and it.get("trailer_manual_override"):
                         continue
                     if _blank(v):           # the new match has none: drop the old one
-                        it[field] = [] if field == "genres" else ""
+                        it[field] = [] if field in _LIST_FIELDS else ""
                         if field == "trailer_url":
                             it["trailer_source"] = ""
                             it["trailer_thumbnail"] = ""
@@ -279,6 +317,8 @@ def apply(item_id: str, title: str, found: dict, now: Optional[datetime.datetime
                 if field not in auto:
                     auto.append(field)
             m.update(tried_at=stamp, tried_title=title, auto=auto)
+            if found.get("_gallery_tried"):
+                m["gallery_tried_title"] = title
             for k in ("sgdb_id", "steam_app_id"):
                 if found.get(k):
                     m[k] = found[k]
@@ -307,13 +347,14 @@ def fields_after_edit(old: dict, new_values: dict) -> dict:
     extra: dict = {}
     if (new_values.get("title") or "").strip() != (old.get("title") or "").strip():
         for f in auto:
-            extra[f] = [] if f == "genres" else ""
+            extra[f] = [] if f in _LIST_FIELDS else ""
             if f == "trailer_url":
                 extra["trailer_source"] = ""
                 extra["trailer_thumbnail"] = ""
         auto = []
         m.pop("tried_at", None)
         m.pop("tried_title", None)
+        m.pop("gallery_tried_title", None)
         m.pop("sgdb_id", None)
         m.pop("steam_app_id", None)
     m["auto"] = auto

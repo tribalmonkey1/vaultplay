@@ -39,7 +39,8 @@ echo ""
 if command -v apt-get &>/dev/null; then
     info "Installing build deps via apt..."
     sudo apt-get update -qq
-    sudo apt-get install -y -qq wget patchelf file >/dev/null
+    # libmpv-dev: the in-app trailer player's libmpv, bundled below
+    sudo apt-get install -y -qq wget patchelf file libmpv-dev >/dev/null
 fi
 success "Build deps OK."
 
@@ -63,7 +64,10 @@ info "Creating build virtual environment..."
 python3 -m venv "${REPO_DIR}/.build_venv"
 source "${REPO_DIR}/.build_venv/bin/activate"
 pip install --quiet --upgrade pip
-pip install --quiet PyQt6 requests py7zr rarfile Pillow pyyaml beautifulsoup4
+# mpv = python-mpv (in-app trailer player); yt-dlp + yt-dlp-ejs resolve
+# YouTube/GOG trailers (see src/ytdlp_support.py)
+pip install --quiet PyQt6 requests py7zr rarfile Pillow pyyaml beautifulsoup4 \
+    mpv yt-dlp yt-dlp-ejs
 PYVER_SHORT="python$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
 VENV_SITE="$(python3 -c "import site; print(site.getsitepackages()[0])")"
 deactivate
@@ -101,6 +105,12 @@ success "App source copied."
 info "Bundling pip packages..."
 cp -r "${VENV_SITE}/." "${APPDIR}/usr/lib/${PYVER_SHORT}/site-packages/"
 success "Pip packages bundled."
+
+# In-app trailer playback: libmpv (+ its libraries) and Deno for yt-dlp.
+# shellcheck source=bundle_media.sh
+source "${SCRIPT_DIR}/bundle_media.sh"
+bundle_libmpv "${APPDIR}"
+bundle_deno "${APPDIR}" "${BUILD_DIR}"
 
 info "Installing icons..."
 ASSET_DIR="${REPO_DIR}/assets"
@@ -141,7 +151,8 @@ success ".desktop file created."
 info "Creating AppRun..."
 cat > "${APPDIR}/AppRun" << 'APPRUN'
 #!/bin/bash
-APPDIR="$(dirname "$(readlink -f "${0}")")"
+# exported: src/mpv_loader.py finds the bundled libmpv in $APPDIR/usr/lib
+export APPDIR="$(dirname "$(readlink -f "${0}")")"
 PYTHON="$(command -v python3)"
 if [ -z "$PYTHON" ]; then
     echo "[VaultPlay] ERROR: python3 not found on this system." >&2

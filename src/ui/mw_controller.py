@@ -60,6 +60,14 @@ class MainWindowControllerMixin:
         click things in VaultPlay behind it."""
         return bool(self._ctrl_bg_input) and not self._game_is_running()
 
+    def _ctrl_window_active(self) -> bool:
+        """The main window is focused — or a trailer playing fullscreen in
+        its own window (ui.video_player), which still belongs to this page."""
+        if self.isActiveWindow():
+            return True
+        aw = QApplication.activeWindow()
+        return bool(aw is not None and aw.property("vaultplayTrailerFullscreen"))
+
     def _ctrl_input_ignored(self) -> bool:
         """True when a pad input must be dropped outright: VaultPlay isn't the
         focused application and background input isn't allowed right now."""
@@ -141,7 +149,7 @@ class MainWindowControllerMixin:
         independent of the D-pad/sidebar zone model above (no "zone"
         gating here: the stick should scroll the visible page regardless
         of whether focus is currently on the sidebar or the content)."""
-        if not self.isActiveWindow() and not self._ctrl_bg_allowed():
+        if not self._ctrl_window_active() and not self._ctrl_bg_allowed():
             return
         target = self._ctrl_scroll_target()
         if target is not None and hasattr(target, "controller_scroll"):
@@ -191,7 +199,7 @@ class MainWindowControllerMixin:
         # Ignore input while another window (e.g. a running game) has focus —
         # SDL reads the pad even when VaultPlay isn't the active window; only
         # act on it then if the user enabled 'controller works unfocused'.
-        if not self.isActiveWindow() and not self._ctrl_bg_allowed():
+        if not self._ctrl_window_active() and not self._ctrl_bg_allowed():
             return
 
         if action == "open_settings":

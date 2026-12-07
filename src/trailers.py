@@ -18,10 +18,9 @@ steam_store.get_app_details() — a shared, cached call, so trailer + every
 movie + every screenshot (+ the Steam description/date fill) cost ONE
 request per game instead of one each: HLS/DASH stream URLs (formerly direct mp4/webm), the
 only source here that yields a genuinely playable file rather than a
-webpage/embed reference. That distinction matters for a future in-app
-player — see the Notion page's "Designing for future in-app playback"
-section for why trailer_source is worth storing per game even though today
-nothing does more than xdg-open the URL.
+webpage/embed reference. Steam URLs go straight to the in-app player
+(ui/video_player.py, embedded libmpv); YouTube/GOG ones are first turned
+into stream URLs by ytdlp_support.resolve().
 
 GOG: two unofficial-but-public endpoints, verified reachable and documented
 2026-09-17 (community tools including the live gogdb.org scanner use the
@@ -45,9 +44,9 @@ YouTube fallback: yt-dlp's search (no API key, no quota needed — see the
 Notion page for why this was picked over the official Data API v3), ranked
 by known platform channels, then publisher/developer, then a general
 search, with a score bump for "official trailer" in the video title.
-Requires the `yt-dlp` package — not yet added to install.sh's pip line;
-this module degrades to "no YouTube fallback" (logs once, returns [])
-rather than raising if it isn't installed.
+Requires the `yt-dlp` package — bundled in the AppImage (and kept current
+by ytdlp_support.update()); this module degrades to "no YouTube fallback"
+(logs once, returns []) rather than raising if it isn't installed.
 """
 
 from gamematch import norm_title as _norm_title

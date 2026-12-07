@@ -17,13 +17,14 @@ import logging
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QScrollArea, QFrame, QSizePolicy, QTextEdit, QLineEdit, QCompleter
+    QScrollArea, QFrame, QSizePolicy, QTextEdit, QLineEdit, QCompleter,
+    QGraphicsDropShadowEffect
 )
 from PyQt6.QtCore import (
     Qt, pyqtSignal, QThreadPool
 )
 from PyQt6.QtGui import (
-    QPixmap, QFont
+    QPixmap, QFont, QColor
 )
 
 import db
@@ -33,7 +34,7 @@ from ui.gd_load import GameDetailLoadMixin
 from ui.gd_actions import GameDetailActionsMixin
 from ui.gd_launch import GameDetailLaunchMixin
 from ui.gd_controller import GameDetailControllerMixin
-from ui.detail_media import HeroBanner, MediaGalleryWidget, TrailerThumbnail
+from ui.detail_media import HeroBanner, MediaGalleryWidget
 
 log = logging.getLogger(__name__)
 
@@ -97,7 +98,6 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
         # hero + cover up front so a game with no art shows none.
         self._hero_url_expected = ""
         self._cover_url_expected = ""
-        self._trailer_thumb_expected = ""
         self._wishlist_art_token = None
 
         root = QVBoxLayout(self)
@@ -139,15 +139,16 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
         body_layout.setContentsMargins(0, 0, 0, 0)
         body_layout.setSpacing(0)
 
-        # Hero banner
+        # Hero banner. The cover, title, developer line and the Install /
+        # Launch (+ cogwheel) / Locate buttons are laid OVER its bottom-left
+        # (HeroBanner.set_overlay_panel); how the banner is shaded so white
+        # text stays readable is Settings → Appearance → Game Page Header.
         self.hero = HeroBanner()
         body_layout.addWidget(self.hero)
 
-        # Hero content overlay (title, tags, etc.) — positioned below hero
-        self.hero_content = QWidget()
-        self.hero_content.setStyleSheet(f"background: {COLORS['bg']};")
+        self.hero_content = QWidget()          # the overlay panel
+        scope_transparent(self.hero_content)
         hero_content_layout = QHBoxLayout(self.hero_content)
-        hero_content_layout.setContentsMargins(48, 16, 48, 0)
         hero_content_layout.setSpacing(24)
 
         self.cover_img = QLabel()
@@ -158,31 +159,56 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
             border: 2px solid rgba(255,255,255,0.12);
             border-radius: 8px;
         """)
-        hero_content_layout.addWidget(self.cover_img, 0, Qt.AlignmentFlag.AlignTop)
+        hero_content_layout.addWidget(self.cover_img, 0, Qt.AlignmentFlag.AlignBottom)
 
         meta_widget = QWidget()
+        scope_transparent(meta_widget)
         meta_layout = QVBoxLayout(meta_widget)
         meta_layout.setContentsMargins(0, 0, 0, 0)
         meta_layout.setSpacing(6)
+        meta_layout.addStretch(1)
+
+        def _text_shadow(w):
+            fx = QGraphicsDropShadowEffect(w)
+            fx.setBlurRadius(14)
+            fx.setOffset(0, 2)
+            fx.setColor(QColor(0, 0, 0, 140))
+            w.setGraphicsEffect(fx)
 
         self.title_label = QLabel("")
-        self.title_label.setFont(QFont("Rajdhani", 28, QFont.Weight.Bold))
-        self.title_label.setStyleSheet(f"color: {COLORS['text']};")
+        self.title_label.setFont(QFont("Rajdhani", 30, QFont.Weight.Bold))
+        self.title_label.setStyleSheet("color: #ffffff; background: transparent;")
         self.title_label.setWordWrap(True)
+        self.title_label.setMaximumWidth(900)
+        _text_shadow(self.title_label)
         meta_layout.addWidget(self.title_label)
 
-        self.tags_layout = QHBoxLayout()
+        # The old chip row (genres / year / install type / ProtonDB) is no
+        # longer shown — the Game Info card has all of it. The loaders still
+        # fill this hidden holder, so nothing else had to change.
+        self._chips_holder = QWidget()
+        self._chips_holder.hide()
+        self.tags_layout = QHBoxLayout(self._chips_holder)
         self.tags_layout.setSpacing(6)
         self.tags_layout.setContentsMargins(0, 0, 0, 0)
-        meta_layout.addLayout(self.tags_layout)
 
         self.dev_label = QLabel("")
         self.dev_label.setFont(QFont("DM Sans", 11))
-        self.dev_label.setStyleSheet(f"color: {COLORS['text_muted']};")
+        self.dev_label.setStyleSheet("color: #d1d5db; background: transparent;")
+        _text_shadow(self.dev_label)
         meta_layout.addWidget(self.dev_label)
 
+        # Install / Locate (not installed) or Launch + cogwheel (installed) —
+        # created with the install card below, placed here.
+        self.header_actions = QWidget()
+        scope_transparent(self.header_actions)
+        self.header_actions_layout = QHBoxLayout(self.header_actions)
+        self.header_actions_layout.setContentsMargins(0, 8, 0, 0)
+        self.header_actions_layout.setSpacing(10)
+        meta_layout.addWidget(self.header_actions)
+
         hero_content_layout.addWidget(meta_widget, 1)
-        body_layout.addWidget(self.hero_content)
+        self.hero.set_overlay_panel(self.hero_content)
 
         # Main two-column body
         main_section = QWidget()
@@ -199,22 +225,13 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
         self.left_layout.setContentsMargins(0, 0, 0, 0)
         self.left_layout.setSpacing(0)
 
-        # Trailer — hidden unless the loaded game/wishlist item has one.
-        # Sits above Screenshots, mirroring a Steam store page's media
-        # order (trailer first, then shots). See TrailerThumbnail's
-        # docstring for the no-in-app-playback-yet contract.
-        self._trailer_title = self._section_title(self.left_layout, "Trailer")
-        self.trailer_thumb = TrailerThumbnail()
-        self.left_layout.addWidget(self.trailer_thumb)
-        self._trailer_title.hide()
-        self.trailer_thumb.hide()
-        self.left_layout.addSpacing(24)
+        self.left_layout.addSpacing(24)     # (where the old Trailer section sat)
 
-        # Real-game mode only — trailers + screenshots in one carousel (see
-        # MediaGalleryWidget). Wishlist mode keeps the standalone Trailer
-        # section above and never shows this. The attribute keeps its old
-        # _screenshots_title name so _apply_mode_visibility()'s existing
-        # toggling still applies; the label text is what changed.
+        # Trailers + screenshots in one carousel with in-app playback (see
+        # MediaGalleryWidget) — the same widget for library games and
+        # wishlist items. The attribute keeps its old _screenshots_title
+        # name; the label text is what changed. Each load path shows it
+        # only when there's something in the gallery.
         self._screenshots_title = self._section_title(self.left_layout, "Media")
         self.media_gallery = MediaGalleryWidget()
         # Left-aligned and capped at MediaGalleryWidget.MAX_WIDTH: the row's
@@ -538,21 +555,24 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
         self.install_btn = QPushButton("↓  Install Game")
         self.install_btn.setFont(QFont("Rajdhani", 13, QFont.Weight.Bold))
         self.install_btn.setStyleSheet(accent_button_style())
+        self.install_btn.setMinimumHeight(44)
         self.install_btn.clicked.connect(self._on_install_clicked)
-        install_card_layout.addWidget(self.install_btn)
+        self.header_actions_layout.addWidget(self.install_btn)
 
         # Already have it set up outside VaultPlay (or lost the DB entry)?
         # Re-create the install record from an existing install folder,
         # wine prefix and/or .desktop file. Only visible when not installed.
         self.locate_btn = QPushButton("📂  Already installed? Locate Game…")
         self.locate_btn.setFont(QFont("DM Sans", 11))
+        # near-opaque so it reads over any banner
         self.locate_btn.setStyleSheet(f"""
             QPushButton {{
-                background: {COLORS['surface2']};
-                border: 1px solid {COLORS['border']};
+                background: rgba(26,30,42,0.92);
+                border: 1px solid rgba(255,255,255,0.12);
                 border-radius: 8px;
-                color: {COLORS['text_muted']};
-                padding: 8px 14px;
+                color: #d1d5db;
+                padding: 8px 16px;
+                min-height: 26px;
             }}
             QPushButton:hover {{
                 color: {COLORS['text']};
@@ -560,31 +580,31 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
             }}
         """)
         self.locate_btn.clicked.connect(self._on_locate_clicked)
-        install_card_layout.addWidget(self.locate_btn)
+        self.header_actions_layout.addWidget(self.locate_btn)
 
         # Launch button + Cogwheel Menu button, side by side (Blizzard-style —
         # see Cogwheel Menu spec). Cogwheel only ever shows for installed
         # games, launch-detected or not (the warning state still needs it,
         # to fix paths for an install VaultPlay didn't detect itself).
-        launch_row = QHBoxLayout()
-        launch_row.setContentsMargins(0, 0, 0, 0)
-        launch_row.setSpacing(8)
+        launch_row = self.header_actions_layout    # header, beside Install/Locate
 
         self.launch_btn = QPushButton("▶  Launch Game")
         self.launch_btn.setFont(QFont("Rajdhani", 13, QFont.Weight.Bold))
         self.launch_btn.setStyleSheet(accent_button_style())
+        self.launch_btn.setMinimumHeight(44)
+        self.launch_btn.setMinimumWidth(190)
         self.launch_btn.clicked.connect(self._on_launch_clicked)
         self.launch_btn.hide()
-        launch_row.addWidget(self.launch_btn, 1)
+        launch_row.addWidget(self.launch_btn, 0)
 
         self.cogwheel_btn = CogwheelButton()
         self.cogwheel_btn.game_changed.connect(self._on_cogwheel_changed)
         self.cogwheel_btn.debug_launch_requested.connect(self._on_debug_launch_requested)
         self.cogwheel_btn.force_quit_requested.connect(self.force_quit_requested)
         self.cogwheel_btn.hide()
+        self.cogwheel_btn.setFixedSize(44, 44)      # match the Launch button's height
         launch_row.addWidget(self.cogwheel_btn, 0)
-
-        install_card_layout.addLayout(launch_row)
+        launch_row.addStretch(1)
 
         # Shown when game is installed but exe_path is empty/missing
         self.exe_missing_label = QLabel(
@@ -616,15 +636,18 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
         self.open_folder_btn.hide()
         install_card_layout.addWidget(self.open_folder_btn)
 
+        # In the header, right of the cogwheel. Near-opaque so it reads
+        # over any banner.
         self.uninstall_btn = QPushButton("✕  Uninstall")
         self.uninstall_btn.setFont(QFont("DM Sans", 11))
         self.uninstall_btn.setStyleSheet(f"""
             QPushButton {{
-                background: transparent;
-                border: 1px solid rgba(248,113,113,0.3);
+                background: rgba(26,30,42,0.92);
+                border: 1px solid rgba(248,113,113,0.45);
                 border-radius: 8px;
                 color: {COLORS['danger']};
-                padding: 7px 14px;
+                padding: 7px 16px;
+                min-height: 28px;
             }}
             QPushButton:hover {{
                 background: rgba(248,113,113,0.08);
@@ -634,7 +657,9 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
         """)
         self.uninstall_btn.clicked.connect(self._on_uninstall_clicked)
         self.uninstall_btn.hide()
-        install_card_layout.addWidget(self.uninstall_btn)
+        # before the row's trailing stretch
+        self.header_actions_layout.insertWidget(
+            self.header_actions_layout.count() - 1, self.uninstall_btn)
 
         self.right_layout.addWidget(self.install_card)
 
@@ -752,6 +777,7 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
         # Sections with no wishlist-side equivalent at all.
         self.tags_card.setVisible(is_game)
         self.install_card.setVisible(is_game)
+        self.header_actions.setVisible(is_game)
         self._about_title.setVisible(is_game)
         self.desc_label.setVisible(is_game)
         try:
@@ -760,10 +786,6 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
         except Exception:
             _rawg_on = False
         self.rawg_credit.setVisible(is_game and _rawg_on)
-        self._screenshots_title.setVisible(is_game)
-
-        if not is_game:
-            self.media_gallery.clear()
 
     def _reset_art(self):
         """Clear hero + cover back to the empty placeholder. Called on every

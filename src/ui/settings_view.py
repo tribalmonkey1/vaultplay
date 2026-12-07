@@ -195,6 +195,10 @@ class SettingsView(
                 idx = widget.findData(val)
                 if idx >= 0:
                     widget.setCurrentIndex(idx)
+        if hasattr(self, "_sync_trailer_toggles"):
+            self._sync_trailer_toggles()      # mute-on-autoplay follows autoplay
+        if hasattr(self, "_sync_fade_enabled"):
+            self._sync_fade_enabled()         # fade sliders only for "Bottom fade"
 
         # Refresh NAS path edit (stored as instance var, not in _widgets)
         if hasattr(self, "nas_path_edit"):

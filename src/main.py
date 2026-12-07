@@ -114,6 +114,14 @@ def _print_system_info():
             log.info(line.strip())
 
 # ── Now safe to import local modules ─────────────────────────────────────────
+# A yt-dlp auto-updated into ~/.local/share/vaultplay/ytdlp (see
+# ytdlp_support.py) must win over the AppImage's bundled copy — before
+# anything imports yt_dlp.
+try:
+    import ytdlp_support
+    ytdlp_support.activate_user_lib()
+except Exception as _e:
+    log.warning("yt-dlp user copy not activated: %s", _e)
 import db
 import dbsafety
 from ui.main_window import MainWindow
@@ -188,6 +196,14 @@ def main():
 
     app = QApplication(sys.argv)
     app.aboutToQuit.connect(thread_guard.shutdown_all)
+    # in-app trailer player: free every libmpv instance before teardown
+    def _stop_video_players():
+        try:
+            from ui.video_player import shutdown_all as _vp_shutdown
+            _vp_shutdown()
+        except Exception:
+            pass
+    app.aboutToQuit.connect(_stop_video_players)
     app.setApplicationDisplayName("VaultPlay")
     # setDesktopFileName links this process to the .desktop file so KDE/
     # Wayland can match the taskbar entry, pinning, and icon. It must match

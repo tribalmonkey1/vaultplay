@@ -82,6 +82,8 @@ done
 if ! pacman -Qq fuse2 &>/dev/null 2>&1 && ! pacman -Qq fuse &>/dev/null 2>&1; then
     MISSING+=("fuse2")
 fi
+# mpv provides libmpv.so — bundled into the AppImage for in-app trailers
+pacman -Qq mpv &>/dev/null 2>&1 || MISSING+=("mpv")
 if [ ${#MISSING[@]} -gt 0 ]; then
     warn "Missing build dependencies: ${MISSING[*]}"
     read -rp "  Install them now with pacman? [Y/n] " confirm
@@ -120,7 +122,10 @@ source "${REPO_DIR}/.build_venv/bin/activate"
 
 info "Installing app dependencies into build venv..."
 pip install --quiet --upgrade pip
-pip install --quiet PyQt6 requests py7zr rarfile Pillow pyyaml beautifulsoup4
+# mpv = python-mpv (in-app trailer player); yt-dlp + yt-dlp-ejs resolve
+# YouTube/GOG trailers (see src/ytdlp_support.py)
+pip install --quiet PyQt6 requests py7zr rarfile Pillow pyyaml beautifulsoup4 \
+    mpv yt-dlp yt-dlp-ejs
 VENV_SITE=$(python3 -c "import site; print(site.getsitepackages()[0])")
 success "Dependencies installed. Site-packages: ${VENV_SITE}"
 
@@ -180,6 +185,12 @@ APPDIR_SITE="${APPDIR}/usr/lib/${PYVER_SHORT}/site-packages"
 cp -r "${VENV_SITE}/." "${APPDIR_SITE}/"
 success "Pip packages bundled."
 
+# In-app trailer playback: libmpv (+ its libraries) and Deno for yt-dlp.
+# shellcheck source=bundle_media.sh
+source "${SCRIPT_DIR}/bundle_media.sh"
+bundle_libmpv "${APPDIR}"
+bundle_deno "${APPDIR}" "${BUILD_DIR}"
+
 # =============================================================================
 # STEP 7 — Install icons
 # =============================================================================
@@ -228,7 +239,8 @@ success ".desktop file created."
 info "Creating AppRun entrypoint..."
 cat > "${APPDIR}/AppRun" << APPRUN
 #!/bin/bash
-APPDIR="\$(dirname "\$(readlink -f "\${0}")")"
+# exported: src/mpv_loader.py finds the bundled libmpv in \$APPDIR/usr/lib
+export APPDIR="\$(dirname "\$(readlink -f "\${0}")")"
 
 # Use system Python — confirmed 3.10+ by the build script
 PYTHON="\$(command -v python3)"

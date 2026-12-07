@@ -186,6 +186,73 @@ class ScanCachePageMixin:
                                "metadata is fetched for each new game.",
                                trailer_auto_toggle)
 
+        # ── In-app playback (ui/video_player.py) — per PC ────────────────
+        autoplay_toggle = SettingsToggle(
+            db.get_setting("trailer_autoplay", "false") == "true")
+        self._make_setting_row(layout, "trailer_autoplay",
+                               "Autoplay Trailers",
+                               "Start playing the selected trailer automatically when "
+                               "a game's page opens or a trailer thumbnail is picked. "
+                               "Off: trailers play when you click them.",
+                               autoplay_toggle)
+        self.autoplay_muted_toggle = SettingsToggle(
+            db.get_setting("trailer_autoplay_muted", "true") == "true")
+        self.autoplay_muted_toggle.changed.connect(
+            lambda v: self._save("trailer_autoplay_muted", "true" if v else "false"))
+        self._make_setting_row(layout, "trailer_autoplay_muted",
+                               "Mute Autoplayed Trailers",
+                               "Autoplayed trailers start muted (click 🔇 to unmute). "
+                               "Only available while Autoplay Trailers is on — a "
+                               "trailer you click always plays with sound.",
+                               self.autoplay_muted_toggle)
+        self._autoplay_toggle = autoplay_toggle
+
+        def _on_autoplay(v):
+            self._save("trailer_autoplay", "true" if v else "false")
+            self._sync_trailer_toggles()
+        autoplay_toggle.changed.connect(_on_autoplay)
+        self._sync_trailer_toggles()
+
+        hw_toggle = SettingsToggle(
+            db.get_setting("trailer_hw_decoding", "false") == "true")
+        hw_toggle.changed.connect(
+            lambda v: self._save("trailer_hw_decoding", "true" if v else "false"))
+        self._make_setting_row(layout, "trailer_hw_decoding",
+                               "Hardware Video Decoding",
+                               "Decode trailers on the GPU (VA-API / NVDEC / VDPAU) "
+                               "instead of the CPU. Off by default — trailers are "
+                               "cheap to decode in software. Applies to the next "
+                               "trailer played.",
+                               hw_toggle)
+
+        ytdlp_toggle = SettingsToggle(
+            db.get_setting("ytdlp_auto_update", "true") == "true")
+        ytdlp_toggle.changed.connect(
+            lambda v: self._save("ytdlp_auto_update", "true" if v else "false"))
+        self._make_setting_row(layout, "ytdlp_auto_update",
+                               "Keep yt-dlp Updated",
+                               "YouTube and GOG trailers are played through yt-dlp, "
+                               "which YouTube breaks every few months. When on, "
+                               "VaultPlay checks for a new yt-dlp every few days and "
+                               "whenever a YouTube trailer fails, and installs it "
+                               "into ~/.local/share/vaultplay (the AppImage itself "
+                               "is never changed).",
+                               ytdlp_toggle)
+
+        ytdlp_row = SettingsRow(
+            "Player Components",
+            "What in-app playback is using on this PC.")
+        self.ytdlp_status_lbl = QLabel("")
+        self.ytdlp_status_lbl.setFont(QFont("DM Mono", 9))
+        self.ytdlp_status_lbl.setStyleSheet(f"color: {COLORS['text_muted']};")
+        self.ytdlp_status_lbl.setWordWrap(True)
+        self.ytdlp_update_btn = ActionButton("Update yt-dlp")
+        self.ytdlp_update_btn.clicked.connect(self._trigger_ytdlp_update)
+        ytdlp_row.add_control(self.ytdlp_status_lbl)
+        ytdlp_row.add_control(self.ytdlp_update_btn)
+        layout.addWidget(ytdlp_row)
+        self._refresh_player_status()
+
         self.trailer_stats_lbl = QLabel("")
         self.trailer_stats_lbl.setFont(QFont("DM Mono", 9))
         self.trailer_stats_lbl.setStyleSheet(f"color: {COLORS['text_muted']};")
@@ -422,6 +489,77 @@ class ScanCachePageMixin:
         dlg = MatchReviewDialog(self)
         dlg.refresh_requested.connect(self.bulk_metadata_refresh_requested)
         dlg.exec()
+
+    # ── Trailer playback ──────────────────────────────────────────────────────
+
+    def _sync_trailer_toggles(self):
+        """Mute-on-autoplay can only be changed while autoplay is on. Also
+        called from load_settings() after values are reloaded."""
+        if hasattr(self, "_autoplay_toggle"):
+            self.autoplay_muted_toggle.setEnabled(self._autoplay_toggle.isChecked())
+
+    def _refresh_player_status(self):
+        """libmpv + yt-dlp status line. The yt-dlp half runs `--version`
+        at most once, so it's filled on a worker thread."""
+        if not hasattr(self, "ytdlp_status_lbl"):
+            return
+        self.ytdlp_status_lbl.setText("checking…")
+        from PyQt6.QtCore import QThread, pyqtSignal as _Signal
+        from qt_threads import keep_until_finished
+
+        class _Status(QThread):
+            done = _Signal(str)
+
+            def run(self):
+                parts = []
+                for fn in ("mpv", "ytdlp"):
+                    try:
+                        if fn == "mpv":
+                            import mpv_loader
+                            parts.append(mpv_loader.describe())
+                        else:
+                            import ytdlp_support
+                            parts.append(ytdlp_support.status_text())
+                    except Exception as e:
+                        parts.append(f"{fn}: {e}")
+                self.done.emit(" · ".join(parts))
+
+        w = _Status()
+        w.done.connect(self.ytdlp_status_lbl.setText)
+        keep_until_finished(w)
+        w.start()
+
+    def _trigger_ytdlp_update(self):
+        from PyQt6.QtCore import QThread, pyqtSignal as _Signal
+        from qt_threads import keep_until_finished
+
+        class _Update(QThread):
+            done = _Signal(bool, str)
+
+            def run(self):
+                import ytdlp_support
+                changed, msg = ytdlp_support.update(force=False)
+                self.done.emit(changed, msg)
+
+        self.ytdlp_update_btn.setEnabled(False)
+        self.ytdlp_update_btn.setText("Updating…")
+
+        def _done(changed, msg):
+            from PyQt6.QtCore import QTimer
+            self._refresh_player_status()
+            self.ytdlp_status_lbl.setToolTip(msg)
+            self.ytdlp_update_btn.setText(
+                "Updated ✓" if changed else
+                ("Up to date ✓" if "newest" in msg else "Update failed"))
+            QTimer.singleShot(4000, lambda: (
+                self.ytdlp_update_btn.setEnabled(True),
+                self.ytdlp_update_btn.setText("Update yt-dlp")))
+            logging.getLogger(__name__).info("Settings: %s", msg)
+
+        w = _Update()
+        w.done.connect(_done)
+        keep_until_finished(w)
+        w.start()
 
     # ── Trailer backfill ──────────────────────────────────────────────────────
 

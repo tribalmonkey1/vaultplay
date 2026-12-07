@@ -32,7 +32,6 @@ from ui.detail_media import _WishlistArtLoader
 from ui.detail_widgets import _format_version_dict
 from ui.detail_widgets import _hex_rgba
 from ui.detail_widgets import _install_tag_label
-from ui.detail_media import _youtube_thumbnail_url
 
 log = logging.getLogger(__name__)
 
@@ -87,6 +86,67 @@ def _checked_note(checked_at) -> str:
     days = (_utcnow() - dt).days
     return ("checked today" if days <= 0 else
             "checked 1 day ago" if days == 1 else f"checked {days} days ago")
+
+
+def build_gallery_items(raw_gallery, trailer_url, trailer_source=None,
+                        trailer_thumbnail=None, raw_screenshots=None) -> list:
+    """
+    The media gallery list for the detail page — shared by library games
+    and wishlist items, so both get the same carousel and player:
+      1. The stored gallery (Steam movies + screenshots, or whatever
+         trailers.build_media_gallery() produced), if any — a JSON string
+         (db column) or an already-decoded list (wishlist item).
+      2. The primary trailer_url is always forced to the FRONT as the
+         first video — covers a manual pin made after the gallery was
+         last built, and items that got a trailer before a gallery existed
+         for them.
+      3. If there are no images at all, fall back to the IGDB screenshots
+         (raw_screenshots — library games' old Screenshots data source).
+    """
+    items: list = []
+    if raw_gallery:
+        try:
+            parsed = json.loads(raw_gallery) if isinstance(raw_gallery, str) else raw_gallery
+            if isinstance(parsed, list):
+                items = [dict(i) for i in parsed
+                         if isinstance(i, dict) and i.get("url")]
+        except (TypeError, ValueError):
+            items = []
+
+    trailer_url = (trailer_url or "").strip()
+    if trailer_url:
+        existing = next((i for i in items if i.get("url") == trailer_url), None)
+        if existing is not None:
+            items.remove(existing)
+            primary = existing
+        else:
+            primary = {
+                "type": "video", "url": trailer_url,
+                "thumbnail_url": (trailer_thumbnail or "").strip() or None,
+                "source": trailer_source or "manual",
+                "label": "Trailer",
+            }
+        primary["type"] = "video"
+        if not primary.get("thumbnail_url") and trailer_thumbnail:
+            primary["thumbnail_url"] = trailer_thumbnail
+        items.insert(0, primary)
+
+    if raw_screenshots and not any(i.get("type") == "image" for i in items):
+        try:
+            shots = (json.loads(raw_screenshots)
+                     if isinstance(raw_screenshots, str)
+                     else (raw_screenshots or []))
+            if not isinstance(shots, list):
+                shots = []
+        except (TypeError, ValueError):
+            shots = []
+        for n, url in enumerate(shots[:12]):
+            if url:
+                items.append({
+                    "type": "image", "url": url, "thumbnail_url": url,
+                    "source": "igdb", "label": f"Screenshot {n + 1}",
+                })
+    return items
 
 
 class GameDetailLoadMixin:
@@ -551,15 +611,6 @@ class GameDetailLoadMixin:
             loader.signals.loaded.connect(self._on_cover_loaded)
             self._pool.start(loader)
 
-        # ── Trailer ───────────────────────────────────────────────────────────
-        # Real-game mode no longer uses the standalone Trailer section — the
-        # primary trailer is the first video in the media gallery above (see
-        # _build_gallery_items()). Explicitly hidden here, rather than just
-        # not shown, because this widget is reused across games AND modes: a
-        # wishlist item viewed just before this game would otherwise leave
-        # its Trailer section visible. Wishlist mode (load_wishlist_item)
-        # still calls _load_trailer() with the item's own URL.
-        self._load_trailer(None)
 
     def _load_notes_and_tags(self, game_id: int) -> None:
         """Notes (reset to read-only) and the tag editor."""
@@ -709,8 +760,13 @@ class GameDetailLoadMixin:
         if desc:
             self.desc_label.setText(desc)
 
-        # ── Trailer ───────────────────────────────────────────────────────────
-        self._load_trailer(item.get("trailer_url"), item.get("trailer_thumbnail"))
+        # ── Media — the same gallery + in-app player as a library game: the
+        # item's trailer first, then its stored gallery (all Steam trailers
+        # and screenshots, saved by wishlist_enrich on a metadata fetch).
+        self.media_gallery.set_items(build_gallery_items(
+            item.get("media_gallery"), item.get("trailer_url"),
+            item.get("trailer_source"), item.get("trailer_thumbnail")))
+        self._screenshots_title.setVisible(self.media_gallery.has_items())
 
         # ── Notes ─────────────────────────────────────────────────────────────
         self.notes_edit.setPlainText(item.get("notes") or "")
@@ -732,30 +788,6 @@ class GameDetailLoadMixin:
         if as_hero:
             self.hero.set_image(local_path)
 
-    # ── Trailer (shared between game mode and wishlist mode) ─────────────────
-
-    def _load_trailer(self, trailer_url, thumbnail: str = ""):
-        """thumbnail: a still for a non-YouTube trailer (a Steam video has
-        no frame of its own to show) — YouTube links work theirs out."""
-        trailer_url = (trailer_url or "").strip()
-        self.trailer_thumb.set_trailer(trailer_url)
-        self._trailer_title.setVisible(bool(trailer_url))
-        if not trailer_url:
-            return
-        thumb_url = _youtube_thumbnail_url(trailer_url) or (thumbnail or "").strip()
-        self._trailer_thumb_expected = thumb_url or ""
-        if thumb_url:
-            loader = ImageLoader(thumb_url)
-            loader.signals.loaded.connect(self._on_trailer_thumb_loaded)
-            self._pool.start(loader)
-
-    def _on_trailer_thumb_loaded(self, url: str, local_path: str):
-        if url != self._trailer_thumb_expected:
-            return
-        pix = QPixmap(local_path)
-        if not pix.isNull():
-            self.trailer_thumb.set_thumbnail_pixmap(pix)
-
     def _on_hero_loaded(self, url: str, local_path: str):
         if self._mode != "game" or url != self._hero_url_expected:
             return   # stale load for a previously viewed game
@@ -776,58 +808,7 @@ class GameDetailLoadMixin:
             """)
 
     def _build_gallery_items(self, game) -> list:
-        """
-        Resolve the media gallery list for a real game:
-          1. The stored media_gallery JSON (Steam movies + screenshots, or
-             whatever trailers.build_media_gallery() produced), if any.
-          2. The primary trailer_url is always forced to the FRONT as the
-             first video — covers a manual pin made after the gallery was
-             last built, and games that got a trailer from before a gallery
-             existed for them.
-          3. If there are no images at all, fall back to the game's IGDB
-             screenshots (the old Screenshots grid's data source), so every
-             game that used to show screenshots still does.
-        """
-        items: list = []
-        raw = _safe_get(game, "media_gallery")
-        if raw:
-            try:
-                parsed = json.loads(raw) if isinstance(raw, str) else raw
-                if isinstance(parsed, list):
-                    items = [dict(i) for i in parsed
-                             if isinstance(i, dict) and i.get("url")]
-            except (TypeError, ValueError):
-                items = []
-
-        trailer_url = (_safe_get(game, "trailer_url") or "").strip()
-        if trailer_url:
-            existing = next((i for i in items if i.get("url") == trailer_url), None)
-            if existing is not None:
-                items.remove(existing)
-                primary = existing
-            else:
-                primary = {
-                    "type": "video", "url": trailer_url, "thumbnail_url": None,
-                    "source": _safe_get(game, "trailer_source") or "manual",
-                    "label": "Trailer",
-                }
-            primary["type"] = "video"
-            items.insert(0, primary)
-
-        if not any(i.get("type") == "image" for i in items):
-            raw_shots = _safe_get(game, "screenshots")
-            try:
-                shots = (json.loads(raw_shots)
-                         if isinstance(raw_shots, str)
-                         else (raw_shots or []))
-                if not isinstance(shots, list):
-                    shots = []
-            except (TypeError, ValueError):
-                shots = []
-            for n, url in enumerate(shots[:12]):
-                if url:
-                    items.append({
-                        "type": "image", "url": url, "thumbnail_url": url,
-                        "source": "igdb", "label": f"Screenshot {n + 1}",
-                    })
-        return items
+        """Media gallery list for a real game — see build_gallery_items()."""
+        return build_gallery_items(
+            _safe_get(game, "media_gallery"), _safe_get(game, "trailer_url"),
+            _safe_get(game, "trailer_source"), None, _safe_get(game, "screenshots"))

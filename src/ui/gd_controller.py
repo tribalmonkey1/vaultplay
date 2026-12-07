@@ -29,9 +29,17 @@ class GameDetailControllerMixin:
             return w.isVisibleTo(self) and w.isEnabled()
 
         rows = []
+        # the header's Install / Locate / Launch + cogwheel + Uninstall — top
+        # of the page
         if self._mode == "game":
-            if self.media_gallery.isVisibleTo(self) and self.media_gallery.has_items():
-                rows.append([self.media_gallery])
+            row = [w for w in (self.install_btn, self.locate_btn, self.launch_btn,
+                               self.cogwheel_btn, self.uninstall_btn) if ok(w)]
+            if row:
+                rows.append(row)
+        # the media carousel (trailers play in place) — both modes
+        if self.media_gallery.isVisibleTo(self) and self.media_gallery.has_items():
+            rows.append([self.media_gallery])
+        if self._mode == "game":
             if hasattr(self, "completion_combo"):
                 rows.append([self.completion_combo])
             row = [w for w in (self.fav_btn, self.hide_btn) if ok(w)]
@@ -41,28 +49,14 @@ class GameDetailControllerMixin:
                       self.add_to_collection_btn, self.remove_missing_btn):
                 if ok(w):
                     rows.append([w])
-            if ok(self.install_btn):
-                rows.append([self.install_btn])
-            if ok(self.locate_btn):
-                rows.append([self.locate_btn])
-            row = [w for w in (self.launch_btn, self.cogwheel_btn) if ok(w)]
-            if row:
-                rows.append(row)
-            for w in (self.open_folder_btn, self.uninstall_btn):
-                if ok(w):
-                    rows.append([w])
+            if ok(self.open_folder_btn):
+                rows.append([self.open_folder_btn])
         else:
             for w in (self.wishlist_edit_btn, self.wishlist_remove_btn):
                 if ok(w):
                     rows.append([w])
-        # the info card's tracker-list chevrons
-        for tl in getattr(self, "tracker_lists", None) or []:
-            try:
-                b = tl.toggle_btn
-                if b is not None and ok(b):
-                    rows.append([b])
-            except RuntimeError:     # list already deleted by a reload
-                pass
+        # (the info card's tracker-list chevrons are deliberately not
+        # controller targets)
         rows.append([self.notes_edit_btn])
         return rows
 
@@ -81,8 +75,11 @@ class GameDetailControllerMixin:
         base = widget.styleSheet().split(mark)[0]
         if focused:
             selector = "QComboBox" if isinstance(widget, QComboBox) else "QPushButton"
+            # On a gold (accent) button — Install / Launch — a gold ring is
+            # invisible; use white there.
+            ring = "#ffffff" if f"background: {COLORS['accent']}" in base else COLORS["accent"]
             widget.setStyleSheet(
-                base + mark + "\n%s { border: 2px solid %s; }" % (selector, COLORS["accent"]))
+                base + mark + "\n%s { border: 2px solid %s; }" % (selector, ring))
         elif mark in widget.styleSheet():
             widget.setStyleSheet(base)
 
@@ -112,31 +109,38 @@ class GameDetailControllerMixin:
         if not rows:
             return False
         g = self.media_gallery
-        if self._ctrl_focused_widget is g:
-            if g.is_inner():
-                # Inside the thumbnails: left/right change the big preview.
-                if direction in ("left", "right"):
-                    return g.controller_step(-1 if direction == "left" else 1)
-                return False
-            if direction == "right":
-                # Outside: Right jumps to the info / install column.
-                if len(rows) > 1:
-                    self._ctrl_focused_widget = rows[1][0]
-                    self._ctrl_apply_focus()
-                    return True
-                return False
-            if direction in ("left", "up"):
-                return False
+        if g.player is not None and g.player.is_fullscreen():
+            # fullscreen trailer: left/right seek, up/down volume
+            if direction in ("left", "right"):
+                g.player.seek_relative(-5 if direction == "left" else 5)
+            else:
+                g.player.change_volume(5 if direction == "up" else -5)
+            return True
         pos = self._ctrl_find_position(rows, self._ctrl_focused_widget)
         if pos is None:
             self._ctrl_focused_widget = rows[0][0]
             self._ctrl_apply_focus()
             return True
         r, c = pos
+        g_row = next((i for i, row in enumerate(rows) if row and row[0] is g), None)
+        if self._ctrl_focused_widget is g:
+            if g.is_inner():
+                # Inside the thumbnails: left/right change the big preview.
+                if direction in ("left", "right"):
+                    return g.controller_step(-1 if direction == "left" else 1)
+                return False
+            if direction == "left":
+                return False
+            if direction == "right":
+                # Outside: Right goes to the right-hand column (Completion
+                # Status first) — the same place Down goes.
+                direction = "down"
         if direction == "left":
             if c <= 0:
-                if r > 0 and rows[0] and rows[0][0] is self.media_gallery:
-                    self._ctrl_focused_widget = self.media_gallery
+                # From the right-hand column (everything below the carousel)
+                # Left goes back to the carousel.
+                if g_row is not None and r > g_row:
+                    self._ctrl_focused_widget = g
                     self._ctrl_apply_focus()
                     return True
                 return False
@@ -158,6 +162,10 @@ class GameDetailControllerMixin:
         return True
 
     def controller_activate(self):
+        g = self.media_gallery
+        if g.player is not None and g.player.is_fullscreen():
+            g.player.toggle_pause()
+            return
         w = self._ctrl_focused_widget
         if w is None:
             return
@@ -174,8 +182,11 @@ class GameDetailControllerMixin:
         self._ctrl_apply_focus()
 
     def controller_back(self) -> bool:
-        '''B: leave the carousel's inner (thumbnail) mode first.'''
+        '''B: stop a playing trailer first (leaving fullscreen with it),
+        then leave the carousel's inner (thumbnail) mode.'''
         g = self.media_gallery
+        if g.stop_video():
+            return True
         if self._ctrl_focused_widget is g and g.is_inner():
             g.set_inner(False)
             return True

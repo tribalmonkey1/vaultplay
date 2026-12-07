@@ -207,8 +207,11 @@ check("page shows the description under About", (dv.desc_label.text(), dv.desc_l
 dv.load_wishlist_item(it4["id"]); app.processEvents()
 check("no description → no About section", dv.desc_label.isVisibleTo(dv), False)
 dv.load_wishlist_item(th["id"]); app.processEvents()
-check("page shows the Steam trailer's still (not an empty frame)", dv._trailer_thumb_expected,
-      "https://cdn.steam/movie.jpg")
+check("page shows the Steam trailer's still (not an empty frame)",
+      (dv.media_gallery._items[0]["url"], dv.media_gallery._items[0]["thumbnail_url"]),
+      ("https://cdn.steam/movie.webm", "https://cdn.steam/movie.jpg"))
+check("wishlist trailer is in the same media gallery as library games",
+      (dv.media_gallery.isVisibleTo(dv), dv._screenshots_title.isVisibleTo(dv)), (True, True))
 check("page has Refresh Metadata in wishlist mode", dv.wishlist_refresh_btn.isVisibleTo(dv), True)
 dv._on_wishlist_refresh_clicked()
 check("clicking it refreshes this game and shows it's working",

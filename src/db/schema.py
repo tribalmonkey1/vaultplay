@@ -426,7 +426,7 @@ def _init_default_settings():
         "sgdb_art_style":        "alternate",
         "theme":                 "dark",
         "accent_color":          "#e8c76a",
-        "tile_size":             "medium",
+        "tile_size":             "160",     # px (old values small/medium/large still read)
         "show_filesize_on_tile": "false",
         "search_scope_developer": "true",   # Search Scope Expansion — dev field toggle
         "search_scope_publisher": "true",   # Search Scope Expansion — publisher field toggle
@@ -483,6 +483,20 @@ def _init_default_settings():
         # yet built) and any future wishlist-side detection pass will read
         # this same setting.
         "trailer_auto_fetch":           "true",
+        # In-app trailer playback — see ui/video_player.py. Per PC (this DB),
+        # not the shared wishlist. trailer_autoplay_muted only applies while
+        # trailer_autoplay is on.
+        "trailer_autoplay":             "false",
+        "trailer_autoplay_muted":       "true",
+        "trailer_hw_decoding":          "false",
+        "trailer_volume":               "80",
+        "ytdlp_auto_update":            "true",
+        # Game page header over the banner (ui/detail_media.py HEADER_DEFAULTS)
+        "header_overlay_style":         "fade",
+        "header_fade_start":            "15",
+        "header_fade_end":              "100",
+        "header_fade_from":             "0",
+        "header_fade_to":               "100",
         "steam_store_auto_fill":        "true",
         # More metadata sources — see rawg.py / gamematch.py. rawg_api_key is
         # a free key from rawg.io; RAWG only runs when one is set.

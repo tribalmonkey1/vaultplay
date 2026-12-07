@@ -6,7 +6,7 @@ cogwheel_menu, install_dialog, edit_metadata_dialog, wishlist_dialog,
 game_detail, library_view and settings_view. Keep ONE copy here.
 """
 from PyQt6.QtWidgets import QComboBox, QFrame, QLabel, QVBoxLayout, QWidget
-from PyQt6.QtCore import Qt, QRectF, pyqtSignal
+from PyQt6.QtCore import Qt, QRectF, pyqtSignal, QEvent
 from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPen
 
 from itertools import count
@@ -135,6 +135,9 @@ class SettingsToggle(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         o = self._off
+        if not self.isEnabled():
+            # disabled (e.g. depends on another toggle that's off): greyed out
+            p.setOpacity(0.35)
         track = QColor(COLORS["accent"]) if self._checked else QColor("#3a3f52")
         p.setBrush(QBrush(track))
         p.setPen(QPen(QColor("#555a70"), 1))
@@ -160,7 +163,16 @@ class SettingsToggle(QWidget):
         self.update()
         super().focusOutEvent(event)
 
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.EnabledChange:
+            self.setCursor(Qt.CursorShape.PointingHandCursor if self.isEnabled()
+                           else Qt.CursorShape.ForbiddenCursor)
+            self.update()
+        super().changeEvent(event)
+
     def toggle(self):
+        if not self.isEnabled():
+            return
         self._checked = not self._checked
         self.update()
         self.changed.emit(self._checked)

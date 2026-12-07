@@ -1,17 +1,20 @@
-"""ui.detail_media — Game Detail page media widgets: hero banner, trailer thumbnail,
-media gallery and their async image loaders (split from game_detail.py, code unchanged)."""
+"""ui.detail_media — Game Detail page media widgets: hero banner, the media
+gallery (with in-app trailer playback, see ui.video_player) and their async
+image loaders (split from game_detail.py)."""
 from ui.widgets import scope_transparent
 import logging
 import re
+import weakref
+from typing import Optional
 import shutil
 import subprocess
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea,
-    QFrame, QSizePolicy
+    QFrame, QSizePolicy, QStackedLayout
 )
 from PyQt6.QtCore import (
     Qt, pyqtSignal, QRunnable, QThreadPool, pyqtSlot, QObject, QPointF,
-    QRectF
+    QRectF, QTimer, QEvent
 )
 from PyQt6.QtGui import (
     QPixmap, QFont, QColor, QPainter, QLinearGradient, QBrush, QPolygonF,
@@ -33,16 +36,54 @@ _YOUTUBE_ID_RE = re.compile(
 # horizontally scrollable thumbnail strip underneath mixing trailers and
 # screenshots, click a thumbnail to swap the preview.
 #
-# Items come from db.get_media_gallery() (see trailers.build_media_gallery()):
+# Items come from db.get_media_gallery() (see trailers.build_media_gallery())
+# for library games, and from the wishlist item's own "media_gallery" for
+# wishlist items — both pages use this same widget:
 #   {"type": "video"|"image", "url", "thumbnail_url", "source", "label"}
-# Clicking a VIDEO item's big preview opens it with xdg-open, exactly like
-# TrailerThumbnail does for wishlist items — no in-app playback yet. Wishlist
-# mode keeps the single TrailerThumbnail and never shows this widget.
+# Clicking a VIDEO item's big preview plays it IN PLACE of the preview
+# (ui.video_player.VideoPlayer, embedded libmpv). If libmpv can't be loaded
+# at all, it falls back to the old external open (_open_video).
+# Settings: trailer_autoplay (play the selected trailer automatically) and
+# trailer_autoplay_muted (only meaningful while autoplay is on).
 
 _GALLERY_SOURCE_LABELS = {
     "steam": "Steam", "gog": "GOG", "youtube": "YouTube",
     "manual": "Pinned", "igdb": "IGDB",
 }
+
+
+class _FrameSignals(QObject):
+    ready = pyqtSignal(str, str)    # video url, local still path
+
+
+class _FrameLoader(QRunnable):
+    """trailer_frames.frame_for() off the GUI thread (black-thumbnail fix)."""
+    def __init__(self, url: str):
+        super().__init__()
+        self.url = url
+        self.signals = _FrameSignals()
+
+    @pyqtSlot()
+    def run(self):
+        try:
+            import trailer_frames
+            path = trailer_frames.frame_for(self.url)
+        except Exception as e:
+            log.debug("frame grab failed for %s: %s", self.url, e)
+            path = None
+        self.signals.ready.emit(self.url, path or "")
+
+
+_frame_pool = None
+
+
+def _frame_thread_pool() -> QThreadPool:
+    """One worker: each grab is a whole libmpv instance."""
+    global _frame_pool
+    if _frame_pool is None:
+        _frame_pool = QThreadPool()
+        _frame_pool.setMaxThreadCount(1)
+    return _frame_pool
 
 
 class ImageSignals(QObject):
@@ -115,132 +156,264 @@ def _youtube_thumbnail_url(url: str) -> str | None:
     return f"https://img.youtube.com/vi/{m.group(1)}/hqdefault.jpg"
 
 
-class TrailerThumbnail(QLabel):
-    """
-    Clickable video thumbnail with a centered play-button overlay —
-    mirrors a Steam store page's trailer tile (thumbnail loads, clicking
-    opens the video). No in-app playback yet: clicking always opens the
-    URL externally via xdg-open, the same thing the wishlist tile's old
-    on-cover trailer badge did. This is the one call site that changes
-    when in-app playback is eventually built — see the Notion Wishlist /
-    Game Detail Redesign pages for that still-open decision.
+# ── Game page header: title over the banner ─────────────────────────────────
+# The cover, title, developer line and Install/Launch buttons sit ON the
+# banner (game_detail.py puts them in a panel inside HeroBanner). Two ways
+# to keep white text readable on light banners — Settings → Appearance →
+# Game Page Header:
+#   "fade"  (A) a dark gradient up from the bottom; where it starts and ends
+#           (% of the banner's height, from the top) and how strong it is at
+#           each end (0 = untouched banner, 100 = solid page colour) are
+#           adjustable. The curve between them keeps the default's shape.
+#   "glass" (C) a blurred, tinted panel behind just the cover/title/buttons;
+#           the rest of the banner stays untouched.
+HEADER_DEFAULTS = {
+    "header_overlay_style": "fade",
+    "header_fade_start": 15,     # % from the top where the fade begins
+    "header_fade_end": 100,      # % from the top where it reaches full strength
+    "header_fade_from": 0,       # strength (%) at the start
+    "header_fade_to": 100,       # strength (%) at the end
+}
+# Shape of the default fade (normalised position → share of the strength
+# range). With the defaults this is exactly the approved mockup: 0 at 15 %,
+# 45 % at 42 %, 88 % at 72 %, solid at the bottom.
+_FADE_PROFILE = ((0.0, 0.0), (0.318, 0.45), (0.671, 0.88), (1.0, 1.0))
+_PAGE_BG = (13, 15, 20)
+_header_cfg = None
+_banners = weakref.WeakSet()
 
-    Hidden entirely (see set_trailer()) when there's no trailer to show —
-    callers don't need to guard visibility themselves.
-    """
 
-    WIDTH  = 440
-    HEIGHT = 248   # 16:9
+def header_config() -> dict:
+    """The header style settings (cached; header_config_changed() resets)."""
+    global _header_cfg
+    if _header_cfg is None:
+        cfg = dict(HEADER_DEFAULTS)
+        try:
+            import db
+            style = db.get_setting("header_overlay_style", "fade")
+            cfg["header_overlay_style"] = style if style in ("fade", "glass") else "fade"
+            for k in ("header_fade_start", "header_fade_end", "header_fade_from", "header_fade_to"):
+                try:
+                    cfg[k] = max(0, min(100, int(db.get_setting(k, str(HEADER_DEFAULTS[k])))))
+                except (TypeError, ValueError):
+                    pass
+        except Exception:
+            pass
+        if cfg["header_fade_end"] <= cfg["header_fade_start"]:
+            cfg["header_fade_end"] = min(100, cfg["header_fade_start"] + 1)
+            cfg["header_fade_start"] = min(cfg["header_fade_start"], cfg["header_fade_end"] - 1)
+        _header_cfg = cfg
+    return _header_cfg
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._url = ""
-        self._pix: QPixmap | None = None
-        self.setFixedSize(self.WIDTH, self.HEIGHT)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setStyleSheet(
-            f"background: {COLORS['surface2']}; border: 1px solid {COLORS['border']};"
-            " border-radius: 8px;")
 
-    def set_trailer(self, url: str):
-        """Show/hide and reset for a (possibly blank) trailer URL. Caller
-        is responsible for kicking off thumbnail loading separately (see
-        game_detail.py's _load_trailer_thumbnail()) once this returns."""
-        self._url = (url or "").strip()
-        self._pix = None
-        self.setVisible(bool(self._url))
-        self.update()
+def header_config_changed():
+    """Settings changed: re-read them and repaint every open header."""
+    global _header_cfg
+    _header_cfg = None
+    for b in list(_banners):
+        try:
+            b.apply_header_style()
+        except RuntimeError:       # widget already deleted
+            pass
 
-    def set_thumbnail_pixmap(self, pix: QPixmap):
-        if pix.isNull():
-            return
-        scaled = pix.scaled(
-            self.WIDTH, self.HEIGHT,
-            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            Qt.TransformationMode.SmoothTransformation)
-        x = max(0, (scaled.width() - self.WIDTH) // 2)
-        y = max(0, (scaled.height() - self.HEIGHT) // 2)
-        self._pix = scaled.copy(x, y, self.WIDTH, self.HEIGHT)
-        self.update()
 
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if self._pix is not None:
-            painter.drawPixmap(0, 0, self._pix)
-        else:
-            painter.fillRect(self.rect(), QColor(COLORS["surface2"]))
-        # Dark scrim so the play glyph reads clearly over any thumbnail.
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 90))
+def fade_gradient(height: float, cfg: dict, top: float = 0.0) -> QLinearGradient:
+    """Option A's gradient for a banner `height` px tall (starting at y=top).
+    Above the start it holds the start strength; below the end, the end
+    strength (pad spread)."""
+    y0 = top + height * cfg["header_fade_start"] / 100.0
+    y1 = top + height * cfg["header_fade_end"] / 100.0
+    if y1 - y0 < 1:
+        y1 = y0 + 1
+    a0, a1 = cfg["header_fade_from"] / 100.0, cfg["header_fade_to"] / 100.0
+    grad = QLinearGradient(0, y0, 0, y1)
+    for pos, share in _FADE_PROFILE:
+        alpha = max(0.0, min(1.0, a0 + (a1 - a0) * share))
+        grad.setColorAt(pos, QColor(*_PAGE_BG, int(round(alpha * 255))))
+    return grad
 
-        cx, cy = self.width() // 2, self.height() // 2
-        r = 30
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(QColor(255, 255, 255, 235)))
-        painter.drawEllipse(QPointF(cx, cy), r, r)
-        tri = QPolygonF([
-            QPointF(cx - 10, cy - 15),
-            QPointF(cx - 10, cy + 15),
-            QPointF(cx + 16, cy),
-        ])
-        painter.setBrush(QBrush(QColor(COLORS["bg"])))
-        painter.drawPolygon(tri)
-        painter.end()
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and self._url:
-            _open_video(self._url)
-            event.accept()
-            return
-        super().mousePressEvent(event)
+def join_gradient(height: float, top: float = 0.0, depth: float = 70.0) -> QLinearGradient:
+    """Option C's only shading: the banner's bottom edge melts into the page."""
+    grad = QLinearGradient(0, top + height - depth, 0, top + height)
+    grad.setColorAt(0.0, QColor(*_PAGE_BG, 0))
+    grad.setColorAt(1.0, QColor(*_PAGE_BG, 255))
+    return grad
+
+
+def blurred(pix: QPixmap, factor: int = 16) -> QPixmap:
+    """Cheap, good-looking blur: shrink a lot, scale back up smoothly (twice)."""
+    if pix is None or pix.isNull():
+        return QPixmap()
+    w, h = pix.width(), pix.height()
+    small = pix.scaled(max(1, w // factor), max(1, h // factor),
+                       Qt.AspectRatioMode.IgnoreAspectRatio,
+                       Qt.TransformationMode.SmoothTransformation)
+    mid = small.scaled(max(1, w // 4), max(1, h // 4),
+                       Qt.AspectRatioMode.IgnoreAspectRatio,
+                       Qt.TransformationMode.SmoothTransformation)
+    return mid.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
+                      Qt.TransformationMode.SmoothTransformation)
+
+
+def paint_glass_panel(p: QPainter, rect: QRectF, blur_src: Optional[QPixmap],
+                      src_offset: QPointF = QPointF(0, 0)):
+    """Option C's panel: the (pre-blurred) banner behind `rect`, tinted dark,
+    rounded, with a hairline border. blur_src is drawn so that its point
+    src_offset lines up with the painter's origin."""
+    path = QPainterPath()
+    path.addRoundedRect(rect, 14, 14)
+    p.save()
+    p.setClipPath(path)
+    if blur_src is not None and not blur_src.isNull():
+        p.drawPixmap(rect, blur_src, rect.translated(src_offset))
+    p.fillRect(rect, QColor(*_PAGE_BG, 190))   # ~75 %: subtitle stays ≥4.5:1 on white art
+    p.restore()
+    p.setPen(QPen(QColor(255, 255, 255, 26), 1))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(path)
 
 
 class HeroBanner(QLabel):
-    """Fixed-height label that shows a blurred/dark hero image with gradient overlay."""
+    """The page header: the game's banner art, shaded per the header style
+    setting, with the overlay panel (cover/title/buttons — see
+    set_overlay_panel()) laid over its bottom-left."""
 
-    HEIGHT = 340
+    HEIGHT = 360
+    PANEL_MARGIN = 40          # panel inset from the banner's left/bottom edge
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedHeight(self.HEIGHT)
-        self._bg_pix = None
-        self.setStyleSheet(f"background: {COLORS['surface2']};")
+        self._bg_pix = None          # banner, scaled to this widget (gd_load resets it)
+        self._src_pix = None         # unscaled original, for rescaling on resize
+        self._blur_pix = None
+        self._blur_key = None
+        self._panel: Optional[QWidget] = None
+        # paintEvent draws everything; no unscoped stylesheet here — it
+        # would cascade a background onto the overlay panel's children.
+        scope_transparent(self)
+        _banners.add(self)
+
+    def set_overlay_panel(self, panel: QWidget):
+        """Lay `panel` over the banner's bottom-left. Its contents margins
+        are managed here (padding only in glass mode)."""
+        self._panel = panel
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(self.PANEL_MARGIN - 8, 0, self.PANEL_MARGIN, 24)
+        lay.addStretch(1)
+        lay.addWidget(panel, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
+        # word-wrapped labels report a narrow size hint, which would wrap
+        # the title early — size the panel to its content (fit_panel) on
+        # every text/visibility change inside it
+        self._fit_pending = False
+        for w in [panel] + panel.findChildren(QWidget):
+            w.installEventFilter(self)
+        self.apply_header_style()
+
+    @staticmethod
+    def _natural_width(w: QWidget) -> int:
+        if isinstance(w, QLabel) and w.wordWrap() and w.text():
+            return w.fontMetrics().horizontalAdvance(w.text()) + 8
+        lay = w.layout()
+        if lay is None:
+            return w.sizeHint().width()
+        m = lay.contentsMargins()
+        widths = []
+        for i in range(lay.count()):
+            cw = lay.itemAt(i).widget()
+            if cw is not None and not cw.isHidden():
+                widths.append(HeroBanner._natural_width(cw))
+        if not widths:
+            return w.sizeHint().width()
+        sp = max(0, lay.spacing())
+        inner = (sum(widths) + sp * (len(widths) - 1)) if isinstance(lay, QHBoxLayout) \
+            else max(widths)
+        return inner + m.left() + m.right()
+
+    def fit_panel(self):
+        self._fit_pending = False
+        if self._panel is None:
+            return
+        avail = max(200, self.width() - 2 * self.PANEL_MARGIN)
+        self._panel.setFixedWidth(min(avail, self._natural_width(self._panel)))
+        self.update()
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Type.LayoutRequest, QEvent.Type.Show,
+                            QEvent.Type.Hide) and not self._fit_pending:
+            self._fit_pending = True
+            QTimer.singleShot(0, self.fit_panel)
+        return False
+
+    def apply_header_style(self):
+        if self._panel is not None and self._panel.layout() is not None:
+            glass = header_config()["header_overlay_style"] == "glass"
+            self._panel.layout().setContentsMargins(*((18, 18, 24, 18) if glass else (8, 0, 0, 0)))
+            self.fit_panel()
+        self.update()
 
     def set_image(self, local_path: str):
         pix = QPixmap(local_path)
         if not pix.isNull():
-            self._bg_pix = pix.scaled(
-                self.width() or 1280,
-                self.HEIGHT,
-                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                Qt.TransformationMode.SmoothTransformation
-            )
+            self._src_pix = pix
+            self._rescale()
             self.update()
+
+    def _rescale(self):
+        if self._src_pix is None:
+            return
+        self._bg_pix = self._src_pix.scaled(
+            self.width() or 1280,
+            self.HEIGHT,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation
+        )
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._bg_pix is not None and self._src_pix is not None \
+                and self._bg_pix.width() < self.width():
+            self._rescale()
+        if self._panel is not None:
+            self.fit_panel()
+
+    def _banner_crop_x(self) -> int:
+        return max(0, (self._bg_pix.width() - self.width()) // 2) if self._bg_pix else 0
 
     def paintEvent(self, event):
         painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         if self._bg_pix:
             # Centre crop
-            x = (self._bg_pix.width() - self.width()) // 2
-            painter.drawPixmap(0, 0, self._bg_pix, max(0, x), 0, self.width(), self.HEIGHT)
+            x = self._banner_crop_x()
+            painter.drawPixmap(0, 0, self._bg_pix, x, 0, self.width(), self.HEIGHT)
         else:
             painter.fillRect(self.rect(), QColor(COLORS["surface2"]))
 
-        # Gradient overlay bottom → top
-        grad = QLinearGradient(0, 0, 0, self.HEIGHT)
-        grad.setColorAt(0.0,  QColor(13, 15, 20, 50))
-        grad.setColorAt(0.45, QColor(13, 15, 20, 130))
-        grad.setColorAt(1.0,  QColor(13, 15, 20, 255))
-        painter.fillRect(self.rect(), grad)
+        cfg = header_config()
+        if cfg["header_overlay_style"] == "glass":
+            painter.fillRect(self.rect(), join_gradient(self.HEIGHT))
+            if self._panel is not None and self._panel.isVisible():
+                key = (id(self._bg_pix), self._bg_pix.cacheKey() if self._bg_pix else 0)
+                if key != self._blur_key:
+                    self._blur_key = key
+                    self._blur_pix = blurred(self._bg_pix) if self._bg_pix else None
+                paint_glass_panel(painter, QRectF(self._panel.geometry()),
+                                  self._blur_pix, QPointF(self._banner_crop_x(), 0))
+        else:
+            painter.fillRect(self.rect(), fade_gradient(self.HEIGHT, cfg))
         painter.end()
 
 
 def _open_video(url: str):
     """
-    Open a trailer URL externally. Steam trailers are now HLS (.m3u8) / DASH
-    (.mpd) streams, which a browser won't play and xdg-open often has no
-    handler for — so try a real media player first, then fall back to the
-    Steam store page (parsed from the CDN path), then plain xdg-open.
+    Open a trailer URL externally — the fallback when in-app playback isn't
+    available (no libmpv), and the player error state's "Open in external
+    player" button. Steam trailers are now HLS (.m3u8) / DASH (.mpd)
+    streams, which a browser won't play and xdg-open often has no handler
+    for — so try a real media player first, then fall back to the Steam
+    store page (parsed from the CDN path), then plain xdg-open.
     """
     url = url or ""
     base = url.split("?", 1)[0].lower()
@@ -280,8 +453,7 @@ def _cover_crop(pix: QPixmap, w: int, h: int) -> QPixmap:
 
 def _paint_play_button(p: QPainter, w: int, h: int, radius: int = 34):
     """Dim overlay + white circle + dark triangle, centered on a w×h area —
-    same look TrailerThumbnail paints, as a plain helper so the gallery
-    preview doesn't need to embed that widget."""
+    drawn over a video item in the gallery preview."""
     p.fillRect(0, 0, w, h, QColor(0, 0, 0, 70))
     cx, cy = w / 2, h / 2
     p.setPen(Qt.PenStyle.NoPen)
@@ -522,6 +694,11 @@ class MediaGalleryWidget(QWidget):
         self._thumbs: list = []
         self._pix_cache: dict = {}      # url -> raw loaded QPixmap
         self._requested: set = set()    # urls with a load already in flight/done
+        # Black-thumbnail fix: video url -> still grabbed from the video
+        # itself (trailer_frames), and the thumbnail urls found to be black.
+        self._frame_pix: dict = {}
+        self._frames_requested: set = set()
+        self._dark_thumbs: set = set()
         self._current = -1
         self._inner = False      # controller: stepping through the thumbnails
         self._ctrl_on = False    # controller focus on this widget
@@ -531,9 +708,24 @@ class MediaGalleryWidget(QWidget):
         root.setContentsMargins(5, 5, 5, 5)   # room for the focus ring
         root.setSpacing(10)
 
+        # The big preview and the in-app player share one slot: the player
+        # replaces the preview while a trailer plays (Steam-style), and the
+        # preview comes back when it's closed or another item is picked.
         self.preview = _GalleryPreview()
         self.preview.clicked.connect(self._on_preview_clicked)
-        root.addWidget(self.preview)
+        self._stage = QWidget()
+        scope_transparent(self._stage)
+        self._stage_lay = QStackedLayout(self._stage)
+        self._stage_lay.setContentsMargins(0, 0, 0, 0)
+        self._stage_lay.addWidget(self.preview)
+        self._player_holder = QWidget()      # VideoPlayer's home (fullscreen returns here)
+        scope_transparent(self._player_holder)
+        _ph = QVBoxLayout(self._player_holder)
+        _ph.setContentsMargins(0, 0, 0, 0)
+        self._stage_lay.addWidget(self._player_holder)
+        self.player = None                   # ui.video_player.VideoPlayer, created on first play
+        self._playing_index = -1
+        root.addWidget(self._stage)
 
         self.strip_scroll = _HorizontalScrollArea()
         self.strip_scroll.setWidgetResizable(True)
@@ -608,13 +800,17 @@ class MediaGalleryWidget(QWidget):
 
     def controller_activate(self):
         """A: outside inner mode, step INTO the thumbnails. Inside, a video
-        plays; on a screenshot A steps back out (B always does)."""
+        plays (A again pauses/resumes it); on a screenshot A steps back out
+        (B stops a playing video first, then steps out)."""
         if not self._inner:
             self.set_inner(True)
             return
         if (0 <= self._current < len(self._items)
                 and self._items[self._current].get("type") == "video"):
-            self._on_preview_clicked()
+            if self.is_playing_video() and self._playing_index == self._current:
+                self.player.toggle_pause()
+            else:
+                self._play_current(muted=False)
         else:
             self.set_inner(False)
 
@@ -641,6 +837,7 @@ class MediaGalleryWidget(QWidget):
         self._apply_ring()
 
     def clear(self):
+        self._stop_player()
         for t in self._thumbs:
             self.strip_layout.removeWidget(t)
             t.deleteLater()
@@ -648,6 +845,8 @@ class MediaGalleryWidget(QWidget):
         self._items = []
         self._pix_cache.clear()
         self._requested.clear()
+        self._frame_pix.clear()
+        self._dark_thumbs.clear()
         self._current = -1
         self._inner = False
         self.preview.set_content(None, False)
@@ -665,9 +864,90 @@ class MediaGalleryWidget(QWidget):
             thumb.clicked.connect(self._select)
             self._thumbs.append(thumb)
             self.strip_layout.insertWidget(idx, thumb)
+            if item.get("type") == "video" and not self._thumb_url(item):
+                self._request_frame(item.get("url"))     # no still at all
             self._request(self._thumb_url(item))
         self.show()
         self._select(0)
+
+    # ── In-app playback ───────────────────────────────────────────────────
+
+    def is_playing_video(self) -> bool:
+        return self.player is not None and self.player.is_active()
+
+    def stop_video(self) -> bool:
+        """Stop a playing trailer (B on a controller). True if one was."""
+        if self.is_playing_video():
+            self._stop_player()
+            return True
+        return False
+
+    def pause_video(self):
+        if self.player is not None:
+            self.player.pause()
+
+    def _ensure_player(self):
+        if self.player is not None:
+            return self.player
+        from ui.video_player import VideoPlayer
+        if not VideoPlayer.backend_available():
+            return None
+        self.player = VideoPlayer(self._player_holder)
+        self._player_holder.layout().addWidget(self.player)
+        self.player.closed.connect(self._on_player_closed)
+        self.player.open_external_requested.connect(self._on_open_external)
+        return self.player
+
+    def _play_current(self, muted: bool = False):
+        if not (0 <= self._current < len(self._items)):
+            return
+        item = self._items[self._current]
+        if item.get("type") != "video":
+            return
+        player = self._ensure_player()
+        if player is None:
+            _open_video(item["url"])        # no libmpv: the old external open
+            return
+        player.set_poster(self._video_pix(item))
+        self._playing_index = self._current
+        self._stage_lay.setCurrentWidget(self._player_holder)
+        player.play(item["url"], muted=muted)
+        self._update_caption()
+
+    def _stop_player(self):
+        if self.player is not None and self.player.is_active():
+            self.player.stop()                # emits closed → _on_player_closed
+        self._playing_index = -1
+        self._stage_lay.setCurrentWidget(self.preview)
+
+    def _on_player_closed(self):
+        self._playing_index = -1
+        self._stage_lay.setCurrentWidget(self.preview)
+        self._update_caption()
+
+    def _on_open_external(self, url: str):
+        self._stop_player()
+        _open_video(url)
+
+    @staticmethod
+    def _autoplay_settings() -> tuple:
+        """(autoplay, muted). Muted only applies while autoplay is on."""
+        try:
+            import db
+            auto = db.get_setting("trailer_autoplay", "false") == "true"
+            muted = db.get_setting("trailer_autoplay_muted", "true") == "true"
+        except Exception:
+            return False, True
+        return auto, (auto and muted)
+
+    def _maybe_autoplay(self, index: int):
+        if index != self._current or self.is_playing_video():
+            return
+        if not (0 <= index < len(self._items)) or self._items[index].get("type") != "video":
+            return
+        auto, muted = self._autoplay_settings()
+        if auto and self.isVisible():
+            self._play_current(muted=muted)
 
     # ── Internals ─────────────────────────────────────────────────────────
 
@@ -697,15 +977,78 @@ class MediaGalleryWidget(QWidget):
         if pix.isNull():
             return
         self._pix_cache[url] = pix
+        if any(i.get("type") == "video" and self._thumb_url(i) == url for i in self._items):
+            import trailer_frames
+            if trailer_frames.is_dark(pix):
+                # Steam's thumbnail is often the trailer's black first frame
+                self._dark_thumbs.add(url)
+                for item in self._items:
+                    if item.get("type") == "video" and self._thumb_url(item) == url:
+                        self._request_frame(item.get("url"))
+        self._refresh_all_images()
+
+    def _refresh_all_images(self):
         for idx, item in enumerate(self._items):
-            if self._thumb_url(item) == url and idx < len(self._thumbs):
+            if idx >= len(self._thumbs):
+                break
+            pix = (self._video_pix(item) if item.get("type") == "video"
+                   else self._pix_cache.get(self._thumb_url(item)))
+            if pix is not None:
                 self._thumbs[idx].set_image(pix)
         if 0 <= self._current < len(self._items):
             self._refresh_preview()
 
+    def _video_pix(self, item: dict):
+        """Still for a video item: a frame grabbed from the video if its own
+        thumbnail is black (or missing), else that thumbnail; while a grab is
+        running (or if it fails), the gallery's first screenshot — anything
+        but a black tile."""
+        url = item.get("url")
+        frame = self._frame_pix.get(url)
+        if frame is not None:
+            return frame
+        t = self._thumb_url(item)
+        pix = self._pix_cache.get(t) if t else None
+        if pix is not None and t not in self._dark_thumbs:
+            return pix
+        for other in self._items:
+            if other.get("type") == "image":
+                shot = self._pix_cache.get(self._thumb_url(other))
+                if shot is not None:
+                    return shot
+        return pix
+
+    def _request_frame(self, video_url):
+        import ytdlp_support
+        if (not video_url or video_url in self._frames_requested
+                or ytdlp_support.is_resolvable(video_url)):    # YouTube: has real thumbs
+            return
+        self._frames_requested.add(video_url)
+        loader = _FrameLoader(video_url)
+        loader.signals.ready.connect(self._on_frame_ready)
+        _frame_thread_pool().start(loader)
+
+    def _on_frame_ready(self, video_url: str, path: str):
+        self._frames_requested.discard(video_url)
+        if not path or not any(i.get("url") == video_url for i in self._items):
+            return
+        pix = QPixmap(path)
+        if pix.isNull():
+            return
+        import trailer_frames
+        if trailer_frames.is_dark(pix):
+            return                      # the whole video is dark: keep the screenshot
+        self._frame_pix[video_url] = pix
+        self._refresh_all_images()
+        if self.player is not None and self._playing_index >= 0 and \
+                self._items[self._playing_index].get("url") == video_url:
+            self.player.set_poster(pix)
+
     def _select(self, index: int):
         if not (0 <= index < len(self._items)):
             return
+        if index != self._playing_index:
+            self._stop_player()
         self._current = index
         for i, t in enumerate(self._thumbs):
             t.set_selected(i == index)
@@ -717,29 +1060,32 @@ class MediaGalleryWidget(QWidget):
             self._request(item.get("url"))
         self._refresh_preview()
         self.strip_scroll.ensureWidgetVisible(self._thumbs[index], 40, 0)
+        self._update_caption()
+        if item.get("type") == "video":
+            # deferred: set_items() selects before the page is shown
+            QTimer.singleShot(0, lambda i=index: self._maybe_autoplay(i))
 
+    def _update_caption(self):
+        if not (0 <= self._current < len(self._items)):
+            self.caption.setText("")
+            return
+        item = self._items[self._current]
         label = item.get("label") or ("Trailer" if item.get("type") == "video"
                                       else "Screenshot")
         source = _GALLERY_SOURCE_LABELS.get(item.get("source") or "", "")
         text = f"{label}   ·   {source}" if source else label
-        if item.get("type") == "video":
+        if item.get("type") == "video" and self._playing_index != self._current:
             text += "   ·   click to watch"
         self.caption.setText(text)
 
     def _refresh_preview(self):
         item = self._items[self._current]
         if item.get("type") == "video":
-            pix = self._pix_cache.get(self._thumb_url(item))
-            self.preview.set_content(pix, True)
+            self.preview.set_content(self._video_pix(item), True)
         else:
             pix = (self._pix_cache.get(item.get("url"))
                    or self._pix_cache.get(self._thumb_url(item)))
             self.preview.set_content(pix, False)
 
     def _on_preview_clicked(self):
-        if not (0 <= self._current < len(self._items)):
-            return
-        item = self._items[self._current]
-        if item.get("type") != "video":
-            return
-        _open_video(item["url"])
+        self._play_current(muted=False)
