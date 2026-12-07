@@ -428,6 +428,25 @@ def _init_default_settings():
         "accent_color":          "#e8c76a",
         "tile_size":             "160",     # px (old values small/medium/large still read)
         "show_filesize_on_tile": "false",
+        # Green tracker-version strip on tiles (Settings → Appearance)
+        "tile_version_wishlist": "true",
+        "tile_version_updates":  "true",
+        # Interface Scale (ui/scaling.py) — whole percentages, per PC
+        "ui_scale":                 "100",
+        "scale_sidebar_width":      "100",
+        "scale_sidebar_text":       "100",
+        "scale_header":             "100",
+        "scale_settings_text":      "100",
+        "scale_notifications_text": "100",
+        "scale_tile_title":         "100",
+        "scale_tile_badge":         "100",
+        "scale_tile_version":       "100",
+        "scale_tile_footer":        "100",
+        # "Looks like X from your wishlist" — how a NAS match is announced
+        # (any combination). See wishlist_matches.py.
+        "wishlist_match_popup":     "true",
+        "wishlist_match_banner":    "true",
+        "wishlist_match_bell":      "true",
         "search_scope_developer": "true",   # Search Scope Expansion — dev field toggle
         "search_scope_publisher": "true",   # Search Scope Expansion — publisher field toggle
         "install_paths":          "[\"~/Games\"]",  # JSON list of paths

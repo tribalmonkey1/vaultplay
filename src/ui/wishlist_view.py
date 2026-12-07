@@ -67,7 +67,7 @@ import release_dates
 import wishlist_store
 import wishlist_tracking
 from ui.style import COLORS, accent_button_style, tooltip_css
-from ui.tile_paint import TILE_PAD, paint_tile_body, paint_tile_border
+from ui.tile_paint import TILE_PAD, paint_tile_body, paint_tile_border, paint_version_strip
 from ui.grid_reorder import (ReorderCanvas, drop_index_at, move_item,
                              paint_insert_line, start_tile_drag)
 from ui.wishlist_dialog import WishlistItemDialog
@@ -149,7 +149,7 @@ class WishlistTile(QFrame):
         self._DRAG_THRESHOLD = 10
 
         cover_h = int(tile_width * 1.5)
-        tile_h  = cover_h + 44
+        tile_h  = cover_h + self.footer_height()
         self._cover_h = cover_h
 
         self.setFixedSize(tile_width, tile_h)
@@ -160,13 +160,30 @@ class WishlistTile(QFrame):
         self.setObjectName("wishlistTile")
         self.setStyleSheet("#wishlistTile { background: transparent; border: none; }"
                            + tooltip_css())
-        self._title_font = QFont("DM Sans", 10, QFont.Weight.Medium)
-        self._chip_font = QFont("DM Mono", 8)
+        self._title_font, self._chip_font, self._strip_font, self._new_font = self.fonts()
         self._title = self._title_elided = self._chip = ""
         self._cover_pix: Optional[QPixmap] = None
         self._hover = False
 
         self._apply_item(item)
+
+    @staticmethod
+    def fonts() -> tuple:
+        """(title, footer line, version strip, NEW HIT) at Settings →
+        Appearance → Interface Scale's tile sizes."""
+        from ui import scaling
+        return (scaling.scaled_font(QFont("DM Sans", 10, QFont.Weight.Medium), "scale_tile_title"),
+                scaling.scaled_font(QFont("DM Mono", 8), "scale_tile_footer"),
+                scaling.scaled_font(QFont("DM Mono", 8), "scale_tile_version"),
+                scaling.scaled_font(QFont("DM Mono", 7, QFont.Weight.Bold), "scale_tile_badge"))
+
+    @classmethod
+    def footer_height(cls) -> int:
+        """Room under the cover for the title and the footer line (44 px at
+        the default sizes; grows with their scales)."""
+        title_f, chip_f, _s, _n = cls.fonts()
+        need = QFontMetrics(title_f).height() + 4 + QFontMetrics(chip_f).height() + 4 + 14
+        return max(44, need)
 
     def _apply_item(self, item: dict):
         self.item_id = item["id"]
@@ -253,29 +270,14 @@ class WishlistTile(QFrame):
         NEW HIT label for a week after the first hit."""
         w = self.width()
         if self._version:
-            fm = QFontMetrics(self._chip_font)
-            strip = QRectF(0, self._cover_h - fm.height() - 10, w, fm.height() + 10)
-            p.fillRect(strip, QColor(13, 15, 20, 225))
-            p.fillRect(QRectF(0, strip.top(), w, 1), QColor(74, 222, 128, 90))
-            p.setFont(self._chip_font)
-            p.setPen(QColor("#4ade80"))
-            hv_f = QFont(self._chip_font)
-            hv_f.setBold(True)
-            hv_w = QFontMetrics(hv_f).horizontalAdvance("HV") + 8 if self._hv else 0
-            text = fm.elidedText("✓ " + self._version, Qt.TextElideMode.ElideRight,
-                                 int(w) - 16 - hv_w)
             # (one platform: "Switch v1.0.3"; several: "Switch + PC" — the
-            # tooltip and the game's page list each one)
-            p.drawText(strip.adjusted(8, 0, -8, 0),
-                       int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), text)
-            if self._hv:        # the tracker page flags HYPERVISOR
-                x = 8 + fm.horizontalAdvance(text) + 8
-                p.setFont(hv_f)
-                p.setPen(QColor("#f87171"))
-                p.drawText(QRectF(x, strip.top(), hv_w, strip.height()),
-                           int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), "HV")
+            # tooltip and the game's page list each one). Settings →
+            # Appearance can turn the strip off.
+            if db.get_setting("tile_version_wishlist", "true") == "true":
+                paint_version_strip(p, w, self._cover_h, "✓ " + self._version,
+                                    self._strip_font, hv=self._hv)
         if self._new:
-            f = QFont("DM Mono", 7, QFont.Weight.Bold)
+            f = self._new_font
             fm = QFontMetrics(f)
             label = "NEW HIT"
             box = QRectF(8, 8, fm.horizontalAdvance(label) + 12, fm.height() + 6)
@@ -438,6 +440,10 @@ class WishlistView(QWidget):
     item_selected = pyqtSignal(str)   # item_id
     # header refresh: MainWindow also checks whichever trackers are due
     refresh_requested = pyqtSignal()
+    # wishlist ↔ NAS matches (MainWindow._review_wishlist_matches /
+    # _recheck_wishlist_on_nas in mw_library.py)
+    review_matches_requested = pyqtSignal()
+    recheck_nas_requested = pyqtSignal()
 
     MARGIN_LEFT   = 28
     MARGIN_TOP    = 24
@@ -445,7 +451,12 @@ class WishlistView(QWidget):
     MARGIN_BOTTOM = 28
     ROW_SPACING   = 16
     COL_SPACING   = 16
-    TILE_W        = 150
+    @property
+    def TILE_W(self) -> int:
+        """Same width as library tiles (Settings → Appearance → Tile Size)."""
+        from ui.game_tile import tile_width
+        return tile_width()
+
     POLL_INTERVAL_MS = 4000   # short poll for another machine's edits — see module docstring
     _NOTE = "Trackers checked every 2 weeks once a game is out"
     FILTERS = (("all", "All"), ("hits", "Tracker hits"), ("checking", "Checking"),
@@ -491,6 +502,8 @@ class WishlistView(QWidget):
         header_l = QHBoxLayout(header)
         header_l.setContentsMargins(28, 16, 28, 16)
         header_l.setSpacing(10)
+        from ui import scaling
+        scaling.mark_area(header, "header")     # Settings → Interface Scale → Header
 
         # the library pages' own title label — same font, same height, so
         # this header (and its bottom line) matches theirs exactly
@@ -518,6 +531,16 @@ class WishlistView(QWidget):
         self.restore_btn.clicked.connect(self._on_restore_clicked)
         self.restore_btn.setFixedHeight(36)        # as tall as the sort box / bell / refresh
         header_l.addWidget(self.restore_btn)
+
+        self.check_nas_btn = QPushButton("🔎  Check NAS")
+        self.check_nas_btn.setFont(self.restore_btn.font())
+        self.check_nas_btn.setStyleSheet(self.restore_btn.styleSheet())
+        self.check_nas_btn.setFixedHeight(36)
+        self.check_nas_btn.setToolTip(
+            "Look through your whole library for games that match wishlist items "
+            "(new matches are also checked after every scan)")
+        self.check_nas_btn.clicked.connect(self.recheck_nas_requested.emit)
+        header_l.addWidget(self.check_nas_btn)
 
         self.add_btn = QPushButton("➕  Add to Wishlist")
         self.add_btn.setFont(QFont("DM Sans", 11, QFont.Weight.Medium))
@@ -571,6 +594,27 @@ class WishlistView(QWidget):
         """)
         self.status_bar.hide()
         root.addWidget(self.status_bar)
+
+        # ── "N wishlist games are on your NAS" — Settings → NAS → Wishlist
+        self.match_banner = QWidget()
+        self.match_banner.setObjectName("matchBanner")
+        self.match_banner.setStyleSheet(
+            "#matchBanner { background: rgba(91,232,156,0.10);"
+            " border-bottom: 1px solid rgba(91,232,156,0.35); }")
+        mb = QHBoxLayout(self.match_banner)
+        mb.setContentsMargins(28, 8, 28, 8)
+        mb.setSpacing(12)
+        self.match_banner_lbl = QLabel("")
+        self.match_banner_lbl.setFont(QFont("DM Sans", 11))
+        self.match_banner_lbl.setStyleSheet(f"color: {COLORS['text']}; background: transparent;")
+        mb.addWidget(self.match_banner_lbl, 1)
+        review = QPushButton("Review")
+        review.setStyleSheet(accent_button_style())
+        review.setCursor(Qt.CursorShape.PointingHandCursor)
+        review.clicked.connect(self.review_matches_requested.emit)
+        mb.addWidget(review)
+        self.match_banner.hide()
+        root.addWidget(self.match_banner)
 
         # ── Filter: tracker hits and where each item stands ──────────────
         fbar = QWidget()
@@ -650,6 +694,26 @@ class WishlistView(QWidget):
         load_settings() elsewhere), and by showEvent() above."""
         self._last_mtime = wishlist_store.get_mtime()
         self._rebuild()
+        self.update_match_banner()
+
+    def update_match_banner(self):
+        """Show the banner while matches wait for a decision (if enabled)."""
+        try:
+            import wishlist_matches
+            pending = (wishlist_matches.get_pending()
+                       if wishlist_matches.channel_on("banner")
+                       and wishlist_store.is_configured() else [])
+        except Exception:
+            pending = []
+        if len(pending) == 1:
+            m = pending[0]
+            self.match_banner_lbl.setText(
+                f"✓  '{m['scanned_title']}' on your NAS looks like "
+                f"'{m['wishlist_title']}' from your wishlist.")
+        elif pending:
+            self.match_banner_lbl.setText(
+                f"✓  {len(pending)} games on your NAS look like items on your wishlist.")
+        self.match_banner.setVisible(bool(pending))
 
     def _on_refresh_busy(self, n: int):
         """A Refresh Metadata finished its last game: show the results (its
@@ -780,8 +844,14 @@ class WishlistView(QWidget):
                       - self.MARGIN_LEFT - self.MARGIN_RIGHT)
         self._cols   = max(1, (avail_w + self.COL_SPACING)
                            // (self.TILE_W + self.COL_SPACING))
-        cover_h      = int(self.TILE_W * 1.5)
-        self._tile_h = cover_h + 44
+        tile_w       = self.TILE_W
+        from ui import scaling
+        sig = (tile_w, scaling.tile_signature())
+        if getattr(self, "_layout_sig", None) != sig:
+            self._cover_cache.clear()       # cropped for the old tile size
+            self._layout_sig = sig
+        cover_h      = int(tile_w * 1.5)
+        self._tile_h = cover_h + WishlistTile.footer_height()
         self._row_h  = self._tile_h + self.ROW_SPACING
 
         if not self._items:

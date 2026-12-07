@@ -182,6 +182,10 @@ class SettingsView(
         self._current_page = 0
         self._show_page(0)
 
+        # Settings → Appearance → Interface Scale → Settings Text
+        from ui import scaling
+        scaling.mark_area(self, "settings")
+
     def load_settings(self):
         """Reload all widget values from DB."""
         s = db.get_all_settings()
@@ -199,6 +203,10 @@ class SettingsView(
             self._sync_trailer_toggles()      # mute-on-autoplay follows autoplay
         if hasattr(self, "_sync_fade_enabled"):
             self._sync_fade_enabled()         # fade sliders only for "Bottom fade"
+        if getattr(self, "_scale_sliders", None):
+            from ui import scaling
+            for key, sl in self._scale_sliders.items():
+                sl.setValue(scaling.percent(key))   # (only commits on user action)
 
         # Refresh NAS path edit (stored as instance var, not in _widgets)
         if hasattr(self, "nas_path_edit"):

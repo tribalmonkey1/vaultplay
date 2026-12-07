@@ -27,6 +27,7 @@ _NOTIF_TYPE_ICONS = {
     "app_update":         "⬆️",
     "nas_update":         "📥",
     "wishlist_tracker_hit": "🎯",
+    "wishlist_nas_match": "✅",
 }
 
 
@@ -98,8 +99,9 @@ class NotificationBell(QPushButton):
         text = str(count) if count <= 99 else "99+"
         self.badge.setText(text)
         self.badge.adjustSize()
-        w = max(16, self.badge.sizeHint().width() + 6)
-        self.badge.setFixedSize(w, 16)
+        bh = max(16, round(16 * self.height() / 36.0))
+        w = max(bh, self.badge.sizeHint().width() + 6)
+        self.badge.setFixedSize(w, bh)
         self.badge.move(self.width() - w - 1, 1)
         self.badge.show()
         self.update()
@@ -110,6 +112,7 @@ class NotificationBell(QPushButton):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         color = QColor(COLORS["text"] if self.underMouse() else COLORS["text_muted"])
         p.translate(self.width() / 2, self.height() / 2 + 0.5)
+        p.scale(min(self.width(), self.height()) / 36.0, min(self.width(), self.height()) / 36.0)
         pen = QPen(color, 1.8)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -237,6 +240,8 @@ class NotificationPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent, Qt.WindowType.Popup)
         self.setFixedWidth(self.PANEL_WIDTH)
+        from ui import scaling
+        scaling.mark_area(self, "notifications")   # Settings → Interface Scale
         self.setStyleSheet(f"""
             QWidget {{
                 background: {COLORS['surface2']};
@@ -337,13 +342,18 @@ class NotificationPanel(QWidget):
             return (sum(hs) + self.list_layout.spacing() * max(0, len(hs) - 1)
                     + m.top() + m.bottom())
 
-        body_w = self.PANEL_WIDTH - 2                        # panel border
+        from ui import scaling
+        k = scaling.factor("scale_notifications_text")
+        panel_w = round(self.PANEL_WIDTH * k)
+        max_h = round(self.PANEL_MAX_HEIGHT * k)
+        self.setFixedWidth(panel_w)
+        body_w = panel_w - 2                                 # panel border
         header_h = self._header.sizeHint().height() + 1      # + separator
         list_h = list_height(body_w)
-        if header_h + list_h + 2 > self.PANEL_MAX_HEIGHT:
+        if header_h + list_h + 2 > max_h:
             # a vertical scrollbar will take width — measure without it
             list_h = list_height(body_w - self.scroll.verticalScrollBar().sizeHint().width())
-        self.setFixedHeight(min(self.PANEL_MAX_HEIGHT, header_h + list_h + 2))
+        self.setFixedHeight(min(max_h, header_h + list_h + 2))
 
     def showEvent(self, event):
         super().showEvent(event)

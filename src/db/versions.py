@@ -934,13 +934,17 @@ def get_game_update_ids() -> dict:
                           "plain": r["current_version_plain"],
                           "date": r["current_version_date"]} for r in nas_rows}
 
-    out = {"tracker": set(), "nas": set()}
+    # "newer": {game_id: (where, version dict)} — the version the update is
+    # TO ("tracker": the trackers' best, "nas": the NAS copy), for the green
+    # version strip on Updates Available tiles.
+    out = {"tracker": set(), "nas": set(), "newer": {}}
     for gid, rows in by_game.items():
         m = maps.get(gid, no_maps)
         best = {k: (hit[0] if hit else None)
                 for k, hit in _best_of_trackers(rows, m[0]).items()}
         if _compare_filled(_fill(best, m), _fill(nas.get(gid, {}), m)) > 0:
             out["tracker"].add(gid)
+            out["newer"][gid] = ("tracker", best)
     for r in inst_rows:
         inst = {"dotted": r["installed_version_dotted"],
                 "plain": r["installed_version_plain"],
@@ -950,4 +954,5 @@ def get_game_update_ids() -> dict:
         m = maps.get(r["game_id"], no_maps)
         if _compare_filled(_fill(nas.get(r["game_id"], {}), m), _fill(inst, m)) > 0:
             out["nas"].add(r["game_id"])
+            out["newer"].setdefault(r["game_id"], ("nas", nas.get(r["game_id"], {})))
     return out

@@ -246,6 +246,8 @@ class LibraryView(LibrarySortFilterMixin, LibraryCollectionsMixin, LibraryGridMi
             f"border-bottom: 1px solid {COLORS['border']};"
         )
         self._header = header
+        from ui import scaling
+        scaling.mark_area(header, "header")     # Settings → Interface Scale → Header
         self._hdr_ring = _HeaderRing(header)
         self._hdr_idx = 0
         self._hdr_visible = False
@@ -464,14 +466,40 @@ class LibraryView(LibrarySortFilterMixin, LibraryCollectionsMixin, LibraryGridMi
     # ── Public API ────────────────────────────────────────────────────────────
 
     def load_games(self, games: list, reset_scroll: bool = True,
-                   update_ids: frozenset = None):
+                   update_ids: frozenset = None, update_newer: dict = None):
         """update_ids: games with an update available (the "Updates
-        Available" filter); None keeps the previous set."""
+        Available" filter); None keeps the previous set. update_newer:
+        {game_id: ("tracker"|"nas", version dict)} — what the update is to,
+        for the version strip on those tiles."""
         self._all_games = games
         if update_ids is not None:
             self._update_ids = frozenset(update_ids)
+        if update_newer is not None:
+            self._update_newer = dict(update_newer)
         self._cat_label_cache = None
         self._rebuild(reset_scroll=reset_scroll)
+
+    def _update_strip_text(self, game) -> str:
+        """The green "↑ v1.4.2" on a tile in Updates Available (Settings →
+        Appearance → Version on Updates Available tiles); "" elsewhere."""
+        fs = getattr(self, "_filter_state", None)
+        if getattr(fs, "sidebar_key", None) != "updates":
+            return ""
+        if db.get_setting("tile_version_updates", "true") != "true":
+            return ""
+        hit = getattr(self, "_update_newer", {}).get(game["id"])
+        if not hit:
+            return ""
+        where, ver = hit
+        try:
+            from ui.detail_widgets import _format_version_dict
+            # (only Updates Available tiles get here — a handful of lookups)
+            text = _format_version_dict(ver or {}, db.get_game_platform(game["id"]) or "pc")
+        except Exception:
+            return ""
+        if not text or text == "Unknown":
+            return ""
+        return f"↑ {text}" + ("  on NAS" if where == "nas" else "")
 
     def apply_filter(self, key: str):
         """

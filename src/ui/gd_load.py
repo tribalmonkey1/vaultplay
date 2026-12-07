@@ -563,6 +563,10 @@ class GameDetailLoadMixin:
             self.cogwheel_btn.hide()
             self._launch_btn_available = False
 
+        # The right-column card now only holds the launcher-missing warning
+        # and its Open Folder button — shown only when that applies.
+        self.install_card.setVisible(not self.exe_missing_label.isHidden())
+
         # Folder/file gone from the NAS: nothing to install from (Locate Game
         # still works for an existing install), and offer to remove it.
         missing = bool(_safe_get(game, "missing_from_nas", 0))

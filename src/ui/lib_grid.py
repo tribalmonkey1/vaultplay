@@ -10,7 +10,7 @@ from PyQt6.QtGui import QPixmap
 import db
 from ui.game_tile import GameTile
 from ui.game_tile import CoverImageLoader
-from ui.game_tile import tile_width, FOOTER_H
+from ui.game_tile import tile_width, footer_height
 from ui.game_tile import _build_cover_pixmap
 log = logging.getLogger(__name__)
 
@@ -71,17 +71,21 @@ class LibraryGridMixin:
         self._content_stack.setCurrentWidget(self.scroll)
 
         self._tile_w = tile_width()
-        self._tile_h = int(self._tile_w * 1.5) + FOOTER_H
+        self._tile_h = int(self._tile_w * 1.5) + footer_height()
+        from ui import scaling
+        style_key = (self._tile_w, scaling.tile_signature())
         self._row_h  = self._tile_h + self.ROW_SPACING
 
-        if self._pool_tile_w is not None and self._pool_tile_w != self._tile_w:
+        # (keyed on the tile scales too: a tile's fonts and footer are fixed
+        # in __init__ as well)
+        if self._pool_tile_w is not None and self._pool_tile_w != style_key:
             # Pooled tiles were built at the old tile size (GameTile locks
             # its size in __init__) — they can't be resized via _apply_game,
             # so drop them rather than risk handing out a wrong-size tile.
             for tile in self._tile_pool:
                 tile.deleteLater()
             self._tile_pool.clear()
-        self._pool_tile_w = self._tile_w
+        self._pool_tile_w = style_key
 
         if self._cover_cache_tile_w != self._tile_w:
             # Cached pixmaps are scaled/cropped for the old tile width —
@@ -136,7 +140,8 @@ class LibraryGridMixin:
         # A tile's size is fixed when it's built, so one built for another tile
         # size must never be pooled (after a tile-size change the old on-screen
         # tiles are released here, after _rebuild() has already emptied the pool).
-        if tile.tile_width == self._tile_w and len(self._tile_pool) < self._TILE_POOL_MAX:
+        if (tile.tile_width == self._tile_w and tile.style_key == self._pool_tile_w[1]
+                and len(self._tile_pool) < self._TILE_POOL_MAX):
             self._tile_pool.append(tile)
         else:
             tile.deleteLater()
@@ -200,7 +205,8 @@ class LibraryGridMixin:
             tile = None
             while self._tile_pool and tile is None:
                 tile = self._tile_pool.pop()
-                if tile.tile_width != self._tile_w:   # built for another size
+                if (tile.tile_width != self._tile_w        # built for another size
+                        or tile.style_key != self._pool_tile_w[1]):
                     tile.deleteLater()
                     tile = None
             if tile is not None:
@@ -228,6 +234,7 @@ class LibraryGridMixin:
                 tile.removed_from_active_collection.connect(
                     self._on_removed_from_active_collection)
 
+            tile.set_version_strip(self._update_strip_text(game))
             x, y = self._tile_pos(idx)
             tile.setGeometry(x, y, self._tile_w, self._tile_h)
             tile.set_drag_enabled(self._collection_reorder_enabled())

@@ -293,5 +293,18 @@ class NasPathsPageMixin:
                                "uploaded cover art are stored",
                                wishlist_path_edit)
 
+        # When a game on the NAS looks like a wishlist item — any combination
+        for key, title, desc in (
+            ("wishlist_match_popup", "Wishlist Match: Pop-up",
+             "Ask right away, with the NAS game and the wishlist item side by side."),
+            ("wishlist_match_banner", "Wishlist Match: Wishlist Banner",
+             "Show a banner on the Wishlist page until you decide."),
+            ("wishlist_match_bell", "Wishlist Match: Notification",
+             "Add a notification to the bell."),
+        ):
+            tg = SettingsToggle(db.get_setting(key, "true") == "true")
+            tg.changed.connect(lambda v, k=key: self._save(k, "true" if v else "false"))
+            self._make_setting_row(layout, key, title, desc, tg)
+
         layout.addStretch()
         return scroll

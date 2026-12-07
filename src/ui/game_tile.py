@@ -20,7 +20,7 @@ import db
 import gamematch
 import metadata as meta_mod
 from ui.style import COLORS, tooltip_css, menu_style, preselect_first_action
-from ui.tile_paint import TILE_PAD, paint_tile_body, paint_tile_border
+from ui.tile_paint import TILE_PAD, paint_tile_body, paint_tile_border, paint_version_strip
 log = logging.getLogger(__name__)
 
 
@@ -84,8 +84,21 @@ def _group_key(title: str) -> str:
     return gamematch.group_key(title)
 
 
-# Footer under the cover art (the title strip). The grid sizes rows from this.
+# Footer under the cover art (the title strip). The grid sizes rows from this
+# — through footer_height(), which grows it with Settings → Interface Scale
+# → Tile Title.
 FOOTER_H = 36
+
+
+def footer_height() -> int:
+    from ui import scaling
+    return max(FOOTER_H, round(FOOTER_H * scaling.factor("scale_tile_title")))
+
+
+def _badge_font(f: QFont) -> QFont:
+    """A cover badge's font at Settings → Interface Scale → Tile Badges."""
+    from ui import scaling
+    return scaling.scaled_font(f, "scale_tile_badge")
 _PAD = TILE_PAD   # title inset left/right
 
 
@@ -186,8 +199,12 @@ class GameTile(QFrame):
         self._focused = False
 
         cover_h = int(tile_width * 1.5)
-        tile_h  = cover_h + FOOTER_H
+        tile_h  = cover_h + footer_height()
         self._cover_h = cover_h
+        from ui import scaling
+        self.style_key = scaling.tile_signature()   # pools rebuild when it changes
+        self._version_strip = ""
+        self._strip_font = scaling.scaled_font(QFont("DM Mono", 8), "scale_tile_version")
 
         self.setFixedSize(tile_width, tile_h)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -202,7 +219,8 @@ class GameTile(QFrame):
         self.setObjectName("gameTile")
         self.setStyleSheet("#gameTile { background: transparent; border: none; }"
                            + tooltip_css())
-        self._title_font = QFont("DM Sans", 10, QFont.Weight.Medium)
+        self._title_font = scaling.scaled_font(QFont("DM Sans", 10, QFont.Weight.Medium),
+                                               "scale_tile_title")
         self._ph_font = QFont("DM Sans", 11, QFont.Weight.DemiBold)
         self._title = ""
         self._title_elided = ""
@@ -217,7 +235,7 @@ class GameTile(QFrame):
         # this class gets rebound frequently while scrolling under
         # virtualization (see LibraryView's tile pool).
         self.badge_installed = QLabel("Installed", parent=self)
-        self.badge_installed.setFont(QFont("DM Mono", 8))
+        self.badge_installed.setFont(_badge_font(QFont("DM Mono", 8)))
         self.badge_installed.setStyleSheet(f"""
             QLabel {{
                 background: rgba(74,222,128,0.15);
@@ -234,7 +252,7 @@ class GameTile(QFrame):
         # Folder/file no longer on the NAS (games.missing_from_nas). The tile
         # stays so you can see it, uninstall it or remove it from the library.
         self.badge_missing = QLabel("Missing", parent=self)
-        self.badge_missing.setFont(QFont("DM Mono", 8))
+        self.badge_missing.setFont(_badge_font(QFont("DM Mono", 8)))
         self.badge_missing.setToolTip("No longer on your NAS")
         self.badge_missing.setStyleSheet(f"""
             QLabel {{
@@ -251,7 +269,7 @@ class GameTile(QFrame):
 
         # Which copy this is, when the same game sits twice in one category.
         self.badge_copy = QLabel("", parent=self)
-        self.badge_copy.setFont(QFont("DM Mono", 8))
+        self.badge_copy.setFont(_badge_font(QFont("DM Mono", 8)))
         self.badge_copy.setStyleSheet(f"""
             QLabel {{
                 background: rgba(13,15,20,0.82);
@@ -265,7 +283,7 @@ class GameTile(QFrame):
         self.badge_copy.hide()
 
         self.badge_favorite = QLabel("★", parent=self)
-        self.badge_favorite.setFont(QFont("DM Sans", 11))
+        self.badge_favorite.setFont(_badge_font(QFont("DM Sans", 11)))
         self.badge_favorite.setStyleSheet(f"""
             QLabel {{
                 background: rgba(232,199,106,0.18);
@@ -285,7 +303,7 @@ class GameTile(QFrame):
         # torn down/recreated for the same performance reason (see the
         # badge comment above this).
         self.playing_overlay = QLabel("▶  NOW PLAYING", parent=self)
-        self.playing_overlay.setFont(QFont("Rajdhani", 10, QFont.Weight.Bold))
+        self.playing_overlay.setFont(_badge_font(QFont("Rajdhani", 10, QFont.Weight.Bold)))
         self.playing_overlay.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.playing_overlay.setStyleSheet("""
             QLabel {
@@ -296,7 +314,8 @@ class GameTile(QFrame):
             }
         """)
         self.playing_overlay.setFixedWidth(tile_width)
-        self.playing_overlay.move(0, cover_h - 26)
+        self.playing_overlay.adjustSize()
+        self.playing_overlay.move(0, cover_h - self.playing_overlay.height())
         self.playing_overlay.hide()
 
         # Multi-Select & Bulk Tile Actions — checkmark overlay. Bottom-left
@@ -305,17 +324,18 @@ class GameTile(QFrame):
         # (top-right). Toggled via set_selected(); the tile's own border
         # also changes there for a stronger "this one's picked" signal.
         self.selection_badge = QLabel("✓", parent=self)
-        self.selection_badge.setFont(QFont("DM Sans", 11, QFont.Weight.Bold))
+        self.selection_badge.setFont(_badge_font(QFont("DM Sans", 11, QFont.Weight.Bold)))
         self.selection_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.selection_badge.setFixedSize(22, 22)
+        _sb = max(22, round(22 * scaling.factor("scale_tile_badge")))
+        self.selection_badge.setFixedSize(_sb, _sb)
         self.selection_badge.setStyleSheet(f"""
             QLabel {{
                 background: {COLORS['accent']};
-                border-radius: 11px;
+                border-radius: {_sb // 2}px;
                 color: #0d0f14;
             }}
         """)
-        self.selection_badge.move(8, cover_h - 30)
+        self.selection_badge.move(8, cover_h - _sb - 8)
         self.selection_badge.hide()
 
         self._apply_game(game)
@@ -449,9 +469,19 @@ class GameTile(QFrame):
         p.drawText(footer.adjusted(_PAD, 0, -_PAD, 0),
                    int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
                    self._title_elided)
+        if self._version_strip:
+            paint_version_strip(p, self.width(), self._cover_h, self._version_strip,
+                                self._strip_font)
         paint_tile_border(p, self.rect(), selected=self._selected,
                           focused=self._focused, hover=self._hover)
         p.end()
+
+    def set_version_strip(self, text: str):
+        """Green "↑ v1.4.2" along the bottom of the cover — the newer version
+        an Updates Available game can go to ("" hides it)."""
+        if text != self._version_strip:
+            self._version_strip = text or ""
+            self.update()
 
     def set_cover_pixmap(self, pixmap: QPixmap):
         """

@@ -24,6 +24,26 @@ from ui.settings_widgets import (ActionButton, SectionHeader, SettingsRow)
 class AboutPageMixin:
     """Methods for this Settings page; mixed into SettingsView."""
 
+    def _open_personal_data(self, mode: str):
+        from ui.personal_data_dialog import PersonalDataDialog
+        dlg = PersonalDataDialog(mode, parent=self)
+        if mode == "import" and not dlg.load_file():
+            return
+        dlg.exec()
+        if dlg.imported:
+            # imported Interface Scale values apply now (the master on restart)
+            from ui import scaling
+            scaling.reset_cache()
+            for area in scaling.AREA_KEYS:
+                scaling.reapply_area(area)
+            scaling.apply_sidebar_width()
+            # the settings pages show the old values; the library its old data
+            self.reload_requested.emit()
+            try:
+                self.load_settings()
+            except Exception:
+                log.debug("reloading settings pages after import failed", exc_info=True)
+
     def _build_about_page(self) -> QScrollArea:
         scroll, layout = self._scrollable_page("About VaultPlay")
 
@@ -74,6 +94,23 @@ class AboutPageMixin:
             layout.addWidget(self.menu_status_lbl)
             self._refresh_menu_integration()
             layout.addSpacing(12)
+
+        # ── Your Data: export / import (ui/personal_data_dialog.py) ─────────
+        layout.addWidget(SectionHeader("Your Data"))
+        data_row = SettingsRow(
+            "Export / Import",
+            "Your library data (playtime, completion, favorites, tags, notes, "
+            "collections), settings and API keys, version trackers and install setup "
+            "in one file — a backup, or a way to move to another PC. Importing "
+            "re-creates missing Wine prefixes and restores backed-up saves.")
+        export_btn = ActionButton("Export…")
+        export_btn.clicked.connect(lambda: self._open_personal_data("export"))
+        import_btn = ActionButton("Import…")
+        import_btn.clicked.connect(lambda: self._open_personal_data("import"))
+        data_row.add_control(export_btn)
+        data_row.add_control(import_btn)
+        layout.addWidget(data_row)
+        layout.addSpacing(12)
 
         # ── AppImage Self-Update Check ───────────────────────────────────────
         layout.addWidget(SectionHeader("Updates"))

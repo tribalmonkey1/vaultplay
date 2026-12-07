@@ -171,6 +171,10 @@ class MainWindow(MainWindowLibraryMixin, MainWindowUpdatesMixin, MainWindowPlayt
         # same progress strip, bell and notifications as the library pages
         self.wishlist_view.attach_library(self.library_view)
         self.wishlist_view.refresh_requested.connect(lambda: self._start_wishlist_tracking())
+        # "looks like X from your wishlist" — banner's Review, header's Check NAS
+        self.wishlist_view.review_matches_requested.connect(
+            lambda: self._review_wishlist_matches())
+        self.wishlist_view.recheck_nas_requested.connect(self._recheck_wishlist_on_nas)
 
         self.stack.addWidget(self.library_view)   # index 0
         self.stack.addWidget(self.detail_view)    # index 1

@@ -164,6 +164,69 @@ class AppearancePageMixin:
         self._save("tile_size", str(v))
         self.reload_requested.emit()     # rebuild the grid at the new size
 
+    def _build_interface_scale_section(self, layout):
+        """Settings → Appearance → Interface Scale: a master scale (next
+        start) plus per-part sliders (live). See ui/scaling.py."""
+        from ui import scaling
+        layout.addSpacing(24)
+        layout.addWidget(SectionHeader("Interface Scale"))
+        self._scale_sliders = {}
+
+        def _commit(key, value):
+            if scaling.percent(key) == value:
+                return
+            scaling.set_percent(key, value)
+            if key.startswith("scale_tile_"):
+                self.reload_requested.emit()    # rebuild tiles at the new size
+            elif key == "ui_scale":
+                self._scale_restart_lbl.setVisible(
+                    value != round(scaling.master_env_factor_at_start() * 100))
+
+        for key, (label, desc, default, lo, hi) in scaling.SCALES.items():
+            row = SettingsRow(label, desc)
+            box = QWidget()
+            scope_transparent(box)
+            bl = QHBoxLayout(box)
+            bl.setContentsMargins(0, 0, 0, 0)
+            bl.setSpacing(10)
+            sl = QSlider(Qt.Orientation.Horizontal)
+            sl.setRange(lo, hi)
+            sl.setSingleStep(5)
+            sl.setPageStep(10)
+            sl.setFixedWidth(200)
+            sl.setStyleSheet(_SLIDER_CSS)
+            sl.setValue(scaling.percent(key))
+            val = QLabel(f"{sl.value()}%")
+            val.setFont(QFont("DM Mono", 10))
+            val.setMinimumWidth(48)
+            val.setStyleSheet(f"color: {COLORS['text']}; background: transparent;")
+            reset = QPushButton("Reset")
+            reset.setToolTip(f"Back to {default}%")
+            reset.setCursor(Qt.CursorShape.PointingHandCursor)
+            bl.addWidget(sl)
+            bl.addWidget(val)
+            bl.addWidget(reset)
+            row.add_control(box)
+            layout.addWidget(row)
+            self._scale_sliders[key] = sl
+            sl.valueChanged.connect(lambda v, l=val: l.setText(f"{v}%"))
+            # apply on release (a live re-scale on every step is heavy), and
+            # straight away for keyboard / controller / wheel steps
+            sl.sliderReleased.connect(lambda k=key, s=sl: _commit(k, s.value()))
+            sl.actionTriggered.connect(
+                lambda _a, k=key, s=sl: None if s.isSliderDown()
+                else QTimer.singleShot(0, lambda: _commit(k, s.value())))
+            reset.clicked.connect(
+                lambda _c=False, k=key, s=sl, d=default: (s.setValue(d), _commit(k, d)))
+            if key == "ui_scale":
+                self._scale_restart_lbl = QLabel("Restart VaultPlay to apply the master scale.")
+                self._scale_restart_lbl.setFont(QFont("DM Sans", 10))
+                self._scale_restart_lbl.setStyleSheet(
+                    f"color: {COLORS['accent']}; background: transparent; padding-left: 4px;")
+                self._scale_restart_lbl.setVisible(
+                    scaling.percent("ui_scale") != round(scaling.master_env_factor_at_start() * 100))
+                layout.addWidget(self._scale_restart_lbl)
+
     def _build_header_style_section(self, layout):
         """Game Page Header: how the banner is shaded behind the title,
         cover and buttons laid over it (see ui/detail_media.py)."""
@@ -187,6 +250,7 @@ class AppearancePageMixin:
         preview_row = SettingsRow("Preview", "On a deliberately bright banner — the "
                                   "hardest case for white text.")
         self.header_preview = HeaderStylePreview()
+        self.header_preview.setProperty("vpNoSizeScale", True)   # a fixed-size picture
         preview_row.add_control(self.header_preview)
         layout.addWidget(preview_row)
 
@@ -345,6 +409,21 @@ class AppearancePageMixin:
                                "Show File Size on Tile",
                                "Display NAS archive size below title on each tile",
                                filesize_toggle)
+
+        for key, title, desc in (
+            ("tile_version_wishlist", "Version Strip on Wishlist Tiles",
+             "Green strip along the bottom of a wishlist cover with the version a "
+             "tracker found (✓ Switch v1.0.3)."),
+            ("tile_version_updates", "Version Strip on Updates Available Tiles",
+             "Same strip on tiles in Updates Available, showing the newer version "
+             "(from a tracker, or a newer copy found on your NAS)."),
+        ):
+            tg = SettingsToggle(db.get_setting(key, "true") == "true")
+            tg.changed.connect(lambda v, k=key: (self._save(k, "true" if v else "false"),
+                                                 self.reload_requested.emit()))
+            self._make_setting_row(layout, key, title, desc, tg)
+
+        self._build_interface_scale_section(layout)
 
         self._build_header_style_section(layout)
 

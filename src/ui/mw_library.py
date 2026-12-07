@@ -44,9 +44,11 @@ class MainWindowLibraryMixin:
         try:
             upd = db.get_game_update_ids()
             update_ids = upd["tracker"] | upd["nas"]
+            update_newer = upd.get("newer", {})
         except Exception:
             log.warning("Updates Available: computing failed", exc_info=True)
             update_ids = set()
+            update_newer = {}
         updates = sum(1 for g in visible if g["id"] in update_ids)
         missing = sum(1 for g in visible if _safe_get(g, "missing_from_nas", 0))
 
@@ -74,7 +76,7 @@ class MainWindowLibraryMixin:
             self.library_view.set_page_title("All Games")
 
         self.library_view.load_games(games, reset_scroll=reset_scroll,
-                                     update_ids=update_ids)
+                                     update_ids=update_ids, update_newer=update_newer)
 
     def _on_filter_changed(self, key: str):
         self.stack.setCurrentIndex(0)
@@ -461,6 +463,9 @@ class MainWindowLibraryMixin:
         elif type_ == "app_update":
             self._show_settings()
             self.settings_view.show_about()
+        elif type_ == "wishlist_nas_match":
+            self.sidebar._on_item_clicked("wishlist")
+            self._review_wishlist_matches()
         elif type_ == "wishlist_tracker_hit":
             self.sidebar._on_item_clicked("wishlist")
             self.wishlist_view.set_filter("hits")
@@ -511,87 +516,95 @@ class MainWindowLibraryMixin:
         Fires after every scan that found new games — matches each
         newly-scanned game's title against the wishlist (see
         wishlist_store.find_acquired_matches(), which is word-based and
-        deliberately strict) and asks about each un-ignored match in turn.
-        No-ops immediately if the wishlist isn't configured, since there's
-        nothing to match against.
+        deliberately strict), queues the un-ignored matches and announces
+        them however Settings → NAS → Wishlist says (pop-up / banner / bell).
+        No-ops immediately if the wishlist isn't configured.
         """
         if not wishlist_store.is_configured() or not new_game_ids:
             return
+        import wishlist_matches
         try:
             wanted = set(new_game_ids)
             games = [g for g in db.get_all_games() if g["id"] in wanted]
-        except Exception as e:
-            log.warning("Wishlist: could not load new games for matching: %s", e)
-            return
-
-        scanned_titles = {
-            g["folder_name"]: (g["title"] or g["display_name"] or g["folder_name"])
-            for g in games
-        }
-        if not scanned_titles:
-            return
-
-        try:
-            matches = wishlist_store.find_acquired_matches(scanned_titles)
+            new = wishlist_matches.add_pending(wishlist_matches.find_for_games(games))
         except Exception as e:
             log.warning("Wishlist: acquired-match check failed: %s", e)
             return
+        self._announce_wishlist_matches(new)
 
-        for match in matches:
-            self._confirm_wishlist_match(match)
-
-    def _confirm_wishlist_match(self, match: dict):
-        """
-        One-at-a-time confirmation for a single wishlist match.
-        Three outcomes:
-          Remove from Wishlist        — the game was acquired; delete the
-                                         wishlist item (a backup of the
-                                         wishlist is taken automatically,
-                                         so it can be restored later).
-          Not This Time               — no change; this exact pair will be
-                                         offered again on a future scan
-                                         (e.g. if it was a false positive
-                                         the user wants to reconsider, or
-                                         they just weren't ready to decide).
-          Keep — Don't Ask Again      — the wishlist item stays, and this
-                                         specific (item, folder) pairing is
-                                         recorded in ignored_matches so it's
-                                         never re-prompted — see
-                                         wishlist_store.add_ignored_match().
-        """
-        msg = QMessageBox(self)
-        msg.setWindowTitle("Wishlist Match Found")
-        kind = match.get("confidence", "exact")
-        verb = "looks like" if kind == "exact" else "might be"
-        msg.setText(
-            f"'{match['scanned_title']}' {verb} "
-            f"'{match['wishlist_title']}' from your wishlist.")
-        msg.setInformativeText("Remove it from your wishlist?")
-        remove_btn = msg.addButton("Remove from Wishlist", QMessageBox.ButtonRole.AcceptRole)
-        msg.addButton("Not This Time", QMessageBox.ButtonRole.RejectRole)
-        ignore_btn = msg.addButton("Keep — Don't Ask Again", QMessageBox.ButtonRole.DestructiveRole)
-        # "close" matches are plausible-but-uncertain (e.g. "Metro Exodus"
-        # vs "Exodus"): default to the safe choice, not removal.
-        msg.setDefaultButton(remove_btn if kind == "exact" else ignore_btn)
-        msg.setStyleSheet(
-            f"QMessageBox {{ background: {COLORS['surface']}; color: {COLORS['text']}; }}")
-        msg.exec()
-
-        clicked = msg.clickedButton()
-        if clicked == remove_btn:
-            # trackers the wishlist already found go to the library game
+    def _announce_wishlist_matches(self, new: list, force_popup: bool = False):
+        """Tell the user about newly queued matches on each enabled channel.
+        force_popup: the user asked (Check NAS / Review), so show the dialog
+        whatever the pop-up setting says."""
+        import wishlist_matches
+        if new and wishlist_matches.channel_on("bell"):
+            wishlist_matches.notify_bell(len(new))
             try:
-                import wishlist_tracking
-                item = wishlist_store.get_item(match["wishlist_id"])
-                game = next((g for g in db.get_all_games()
-                             if g["folder_name"] == match["folder_name"]), None)
-                if item and game:
-                    wishlist_tracking.carry_to_game(item, game["id"])
+                self.library_view.refresh_notification_badge()
             except Exception:
-                log.warning("Wishlist: carrying trackers over failed", exc_info=True)
-            wishlist_store.remove_item(match["wishlist_id"])
+                pass
+        self.wishlist_view.update_match_banner()
+        if new and (force_popup or wishlist_matches.channel_on("popup")):
+            self._review_wishlist_matches(new)
+
+    def _review_wishlist_matches(self, matches: list = None):
+        """The side-by-side dialog for each match (default: everything
+        queued). Bell row, Wishlist banner and Check NAS all end up here."""
+        import wishlist_matches
+        from ui.wishlist_match_dialog import WishlistMatchDialog
+        if matches is None:
+            matches = wishlist_matches.get_pending()
+        if not matches or getattr(self, "_match_dialog_open", False):
+            return
+        self._match_dialog_open = True
+        changed = [False]
+
+        def _decided(match, action):
+            try:
+                if action == "remove":
+                    wishlist_matches.remove_from_wishlist(match)
+                    changed[0] = True
+                elif action == "ignore":
+                    wishlist_matches.ignore(match)
+                else:
+                    wishlist_matches.resolve(match)   # Check NAS finds it again
+            except Exception:
+                log.warning("Wishlist: acting on a match failed", exc_info=True)
+        try:
+            dlg = WishlistMatchDialog(matches, parent=self)
+            dlg.decided.connect(_decided)
+            dlg.exec()
+        finally:
+            self._match_dialog_open = False
+        if not wishlist_matches.get_pending():
+            wishlist_matches.clear_notification()
+            try:
+                self.library_view.refresh_notification_badge()
+            except Exception:
+                pass
+        self.wishlist_view.update_match_banner()
+        if changed[0]:
             self._refresh_wishlist_sidebar()
             if self.stack.currentIndex() == 3:
                 self.wishlist_view.refresh()
-        elif clicked == ignore_btn:
-            wishlist_store.add_ignored_match(match["wishlist_id"], match["folder_name"])
+
+    def _recheck_wishlist_on_nas(self):
+        """Wishlist page → Check NAS: match the whole library, then review."""
+        import wishlist_matches
+        try:
+            found, new = wishlist_matches.recheck_library()
+        except Exception as e:
+            log.warning("Wishlist: NAS recheck failed: %s", e)
+            QMessageBox.warning(self, "Check NAS", f"Couldn't check: {e}")
+            return
+        pending = wishlist_matches.get_pending()
+        if not pending:
+            QMessageBox.information(
+                self, "Check NAS",
+                "None of your wishlist items match a game in your library.")
+            self.wishlist_view.update_match_banner()
+            return
+        if new and wishlist_matches.channel_on("bell"):
+            wishlist_matches.notify_bell(len(new))
+        self.wishlist_view.update_match_banner()
+        self._review_wishlist_matches(pending)

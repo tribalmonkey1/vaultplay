@@ -73,3 +73,32 @@ def crop_cover(pix, w: int, h: int):
     s = pix.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                    Qt.TransformationMode.SmoothTransformation)
     return s.copy(max(0, (s.width() - w) // 2), max(0, (s.height() - h) // 2), w, h)
+
+
+def paint_version_strip(p: QPainter, width: int, cover_h: int, text: str,
+                        font: QFont, hv: bool = False):
+    """The green tracker-version strip along the bottom of the cover (a
+    wishlist hit, or an Updates Available game): dark band, thin green top
+    line, green text, and a red HV when the tracker flags HYPERVISOR."""
+    from PyQt6.QtCore import QRectF, Qt
+    from PyQt6.QtGui import QColor, QFontMetrics
+    if not text:
+        return
+    fm = QFontMetrics(font)
+    strip = QRectF(0, cover_h - fm.height() - 10, width, fm.height() + 10)
+    p.fillRect(strip, QColor(13, 15, 20, 225))
+    p.fillRect(QRectF(0, strip.top(), width, 1), QColor(74, 222, 128, 90))
+    hv_f = QFont(font)
+    hv_f.setBold(True)
+    hv_w = QFontMetrics(hv_f).horizontalAdvance("HV") + 8 if hv else 0
+    shown = fm.elidedText(text, Qt.TextElideMode.ElideRight, int(width) - 16 - hv_w)
+    p.setFont(font)
+    p.setPen(QColor("#4ade80"))
+    p.drawText(strip.adjusted(8, 0, -8, 0),
+               int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), shown)
+    if hv:
+        x = 8 + fm.horizontalAdvance(shown) + 8
+        p.setFont(hv_f)
+        p.setPen(QColor("#f87171"))
+        p.drawText(QRectF(x, strip.top(), hv_w, strip.height()),
+                   int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), "HV")

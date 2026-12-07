@@ -194,8 +194,23 @@ def main():
     import thread_guard
     thread_guard.install()   # track every QThread so shutdown can stop them all
 
+    # Settings → Appearance → Master UI Scale: Qt's own scale factor, which
+    # only takes effect before the QApplication exists (so: next start).
+    # Multiplies any QT_SCALE_FACTOR the user already set themselves.
+    try:
+        from ui import scaling as _scaling
+        _master = _scaling.master_env_factor()
+        if abs(_master - 1.0) > 0.001:
+            _cur = float(os.environ.get("QT_SCALE_FACTOR", "1") or 1)
+            os.environ["QT_SCALE_FACTOR"] = f"{_cur * _master:.3f}"
+            log.info("Master UI scale: QT_SCALE_FACTOR=%s", os.environ["QT_SCALE_FACTOR"])
+    except Exception as _e:
+        log.warning("Master UI scale not applied: %s", _e)
+
     app = QApplication(sys.argv)
     app.aboutToQuit.connect(thread_guard.shutdown_all)
+    from ui import scaling as _scaling_mod
+    _scaling_mod.install()
     # in-app trailer player: free every libmpv instance before teardown
     def _stop_video_players():
         try:

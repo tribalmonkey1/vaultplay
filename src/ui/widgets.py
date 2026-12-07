@@ -135,6 +135,12 @@ class SettingsToggle(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         o = self._off
+        # drawn for its 44x24 base; follows the widget when an interface
+        # scale resizes it
+        base_w = 44 + 2 * self._off
+        if self.width() != base_w:
+            sc = self.width() / base_w
+            p.scale(sc, sc)
         if not self.isEnabled():
             # disabled (e.g. depends on another toggle that's off): greyed out
             p.setOpacity(0.35)

@@ -389,7 +389,10 @@ class Sidebar(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedWidth(220)
+        # Settings → Appearance → Interface Scale: width and text/row size
+        from ui import scaling
+        scaling.register_sidebar(self, 220)
+        scaling.mark_area(self, "sidebar")
         # The background cascades on purpose (children rely on it instead of
         # the app's darker QWidget background); the border must NOT — as a
         # selector-less rule it gave every label in the sidebar its own 1px

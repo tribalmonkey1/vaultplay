@@ -227,6 +227,77 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
 
         self.left_layout.addSpacing(24)     # (where the old Trailer section sat)
 
+        # ── Tags — left column, above the media carousel ─────────────────────
+        # A plain section like Media / About (not a card): title, then the
+        # chips with the add field beside them. Still called tags_card so
+        # _apply_mode_visibility() and the loaders didn't have to change.
+        self.tags_card = QWidget()
+        scope_transparent(self.tags_card)
+        tags_card_layout = QVBoxLayout(self.tags_card)
+        tags_card_layout.setContentsMargins(0, 0, 0, 0)
+        tags_card_layout.setSpacing(0)
+        self._section_title(tags_card_layout, "Tags")
+        tags_line = QHBoxLayout()
+        tags_line.setContentsMargins(0, 0, 0, 0)
+        tags_line.setSpacing(10)
+
+        # Horizontally-scrolling chip row — keeps the card's height fixed
+        # regardless of how many tags a game has, rather than wrapping and
+        # growing the whole right column.
+        self.tags_scroll = QScrollArea()
+        self.tags_scroll.setWidgetResizable(True)
+        self.tags_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.tags_scroll.setFixedHeight(34)
+        self.tags_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.tags_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        self.tags_chip_row = QWidget()
+        scope_transparent(self.tags_chip_row)
+        self.tags_chip_layout = QHBoxLayout(self.tags_chip_row)
+        self.tags_chip_layout.setContentsMargins(0, 0, 0, 0)
+        self.tags_chip_layout.setSpacing(6)
+        self.tags_chip_layout.addStretch()
+        self.tags_scroll.setWidget(self.tags_chip_row)
+        tags_line.addWidget(self.tags_scroll, 1)
+
+        self.tags_empty_lbl = QLabel("No tags yet.")
+        self.tags_empty_lbl.setFont(QFont("DM Sans", 10))
+        self.tags_empty_lbl.setStyleSheet(f"color: {COLORS['text_muted']}; background: transparent;")
+        tags_line.addWidget(self.tags_empty_lbl, 1)
+
+        tag_add_row = QHBoxLayout()
+        tag_add_row.setContentsMargins(0, 0, 0, 0)
+        tag_add_row.setSpacing(6)
+
+        self.tag_input = QLineEdit()
+        self.tag_input.setFixedWidth(220)
+        self.tag_input.setFont(QFont("DM Sans", 10))
+        self.tag_input.setPlaceholderText("Add a tag…")
+        self.tag_input.returnPressed.connect(self._on_tag_add)
+        self._tag_completer = QCompleter([])
+        self._tag_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.tag_input.setCompleter(self._tag_completer)
+        tag_add_row.addWidget(self.tag_input, 0)
+
+        tag_add_btn = QPushButton("+")
+        tag_add_btn.setFixedSize(34, 34)
+        tag_add_btn.setToolTip("Add tag")
+        tag_add_btn.setFont(QFont("DM Sans", 13, QFont.Weight.Bold))
+        # (the app-wide button padding would leave no room for the "+")
+        tag_add_btn.setStyleSheet(
+            f"QPushButton {{ padding: 0; color: {COLORS['text']}; background: {COLORS['surface2']};"
+            f" border: 1px solid {COLORS['border']}; border-radius: 6px; }}"
+            f"QPushButton:hover {{ background: {COLORS['surface3']}; }}")
+        tag_add_btn.clicked.connect(self._on_tag_add)
+        tag_add_row.addWidget(tag_add_btn)
+
+        tags_line.addLayout(tag_add_row)
+        tags_card_layout.addLayout(tags_line)
+
+        self.left_layout.addWidget(self.tags_card)
+        self.left_layout.addSpacing(24)
+
+
         # Trailers + screenshots in one carousel with in-app playback (see
         # MediaGalleryWidget) — the same widget for library games and
         # wishlist items. The attribute keeps its old _screenshots_title
@@ -279,8 +350,11 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
 
         # Info card
         self.info_card = QFrame()
+        self.info_card.setObjectName("info_card")
+        # scoped to the card: an unscoped QFrame rule also boxes every
+        # QLabel inside it (QLabel is a QFrame)
         self.info_card.setStyleSheet(f"""
-            QFrame {{
+            QFrame#info_card {{
                 background: {COLORS['surface']};
                 border: 1px solid {COLORS['border']};
                 border-radius: 12px;
@@ -296,8 +370,11 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
         # Edit Wishlist Item / Remove from Wishlist; see
         # _apply_mode_visibility())
         self.library_card = QFrame()
+        self.library_card.setObjectName("library_card")
+        # scoped to the card: an unscoped QFrame rule also boxes every
+        # QLabel inside it (QLabel is a QFrame)
         self.library_card.setStyleSheet(f"""
-            QFrame {{
+            QFrame#library_card {{
                 background: {COLORS['surface']};
                 border: 1px solid {COLORS['border']};
                 border-radius: 12px;
@@ -472,70 +549,13 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
 
         self.right_layout.addWidget(self.library_card)
 
-        # ── Tags Card ─────────────────────────────────────────────────────────
-        self.tags_card = QFrame()
-        self.tags_card.setStyleSheet(f"""
-            QFrame {{
-                background: {COLORS['surface']};
-                border: 1px solid {COLORS['border']};
-                border-radius: 12px;
-            }}
-        """)
-        tags_card_layout = QVBoxLayout(self.tags_card)
-        tags_card_layout.setContentsMargins(16, 14, 16, 14)
-        tags_card_layout.setSpacing(8)
-        self._section_title(tags_card_layout, "Tags")
-
-        # Horizontally-scrolling chip row — keeps the card's height fixed
-        # regardless of how many tags a game has, rather than wrapping and
-        # growing the whole right column.
-        self.tags_scroll = QScrollArea()
-        self.tags_scroll.setWidgetResizable(True)
-        self.tags_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.tags_scroll.setFixedHeight(34)
-        self.tags_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.tags_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-
-        self.tags_chip_row = QWidget()
-        scope_transparent(self.tags_chip_row)
-        self.tags_chip_layout = QHBoxLayout(self.tags_chip_row)
-        self.tags_chip_layout.setContentsMargins(0, 0, 0, 0)
-        self.tags_chip_layout.setSpacing(6)
-        self.tags_chip_layout.addStretch()
-        self.tags_scroll.setWidget(self.tags_chip_row)
-        tags_card_layout.addWidget(self.tags_scroll)
-
-        self.tags_empty_lbl = QLabel("No tags yet.")
-        self.tags_empty_lbl.setFont(QFont("DM Sans", 10))
-        self.tags_empty_lbl.setStyleSheet(f"color: {COLORS['text_muted']}; background: transparent;")
-        tags_card_layout.addWidget(self.tags_empty_lbl)
-
-        tag_add_row = QHBoxLayout()
-        tag_add_row.setContentsMargins(0, 0, 0, 0)
-        tag_add_row.setSpacing(6)
-
-        self.tag_input = QLineEdit()
-        self.tag_input.setFont(QFont("DM Sans", 10))
-        self.tag_input.setPlaceholderText("Add a tag…")
-        self.tag_input.returnPressed.connect(self._on_tag_add)
-        self._tag_completer = QCompleter([])
-        self._tag_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        self.tag_input.setCompleter(self._tag_completer)
-        tag_add_row.addWidget(self.tag_input, 1)
-
-        tag_add_btn = QPushButton("+")
-        tag_add_btn.setFixedWidth(30)
-        tag_add_btn.setFont(QFont("DM Sans", 12, QFont.Weight.Bold))
-        tag_add_btn.clicked.connect(self._on_tag_add)
-        tag_add_row.addWidget(tag_add_btn)
-
-        tags_card_layout.addLayout(tag_add_row)
-        self.right_layout.addWidget(self.tags_card)
-
         # Install card
         self.install_card = QFrame()
+        self.install_card.setObjectName("install_card")
+        # scoped to the card: an unscoped QFrame rule also boxes every
+        # QLabel inside it (QLabel is a QFrame)
         self.install_card.setStyleSheet(f"""
-            QFrame {{
+            QFrame#install_card {{
                 background: {COLORS['surface']};
                 border: 1px solid {COLORS['border']};
                 border-radius: 12px;
@@ -544,13 +564,13 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
         install_card_layout = QVBoxLayout(self.install_card)
         install_card_layout.setContentsMargins(16, 14, 16, 16)
         install_card_layout.setSpacing(10)
-        self._section_title(install_card_layout, "Install Options")
+        # No title / "Detected type" any more: the card only appears when
+        # there's something to act on (the launcher-missing warning and its
+        # Open Folder button) — see _load_action_buttons().
 
         # Tag info label (shows detected type)
-        self.tag_info_label = QLabel("")
-        self.tag_info_label.setFont(QFont("DM Mono", 9))
-        self.tag_info_label.setStyleSheet(f"color: {COLORS['text_muted']}; background: transparent;")
-        install_card_layout.addWidget(self.tag_info_label)
+        self.tag_info_label = QLabel("")      # kept for old callers; never shown
+        self.tag_info_label.hide()
 
         self.install_btn = QPushButton("↓  Install Game")
         self.install_btn.setFont(QFont("Rajdhani", 13, QFont.Weight.Bold))
@@ -670,8 +690,11 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
         # either the saved text or a muted placeholder; Edit switches it to
         # an editable QTextEdit and the button becomes Save.
         self.notes_card = QFrame()
+        self.notes_card.setObjectName("notes_card")
+        # scoped to the card: an unscoped QFrame rule also boxes every
+        # QLabel inside it (QLabel is a QFrame)
         self.notes_card.setStyleSheet(f"""
-            QFrame {{
+            QFrame#notes_card {{
                 background: {COLORS['surface']};
                 border: 1px solid {COLORS['border']};
                 border-radius: 12px;
@@ -729,7 +752,8 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
     def _section_title(self, layout, text: str) -> QLabel:
         lbl = QLabel(text.upper())
         lbl.setFont(QFont("DM Mono", 9, QFont.Weight.DemiBold))
-        lbl.setStyleSheet(f"color: {COLORS['text_muted']}; letter-spacing: 2px; padding: 0 0 8px 0;")
+        lbl.setStyleSheet(f"color: {COLORS['text_muted']}; letter-spacing: 2px; "
+                          "padding: 0 0 8px 0; background: transparent;")
         layout.addWidget(lbl)
         return lbl
 
@@ -776,7 +800,8 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
 
         # Sections with no wishlist-side equivalent at all.
         self.tags_card.setVisible(is_game)
-        self.install_card.setVisible(is_game)
+        if not is_game:
+            self.install_card.hide()          # game mode: _load_action_buttons decides
         self.header_actions.setVisible(is_game)
         self._about_title.setVisible(is_game)
         self.desc_label.setVisible(is_game)
