@@ -341,6 +341,7 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
 
         # Right column
         right = QWidget()
+        self._right_col = right
         right.setFixedWidth(300)
         right.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
         self.right_layout = QVBoxLayout(right)
@@ -742,12 +743,31 @@ class GameDetailView(GameDetailLoadMixin, GameDetailActionsMixin, GameDetailLaun
 
         self.right_layout.addWidget(self.notes_card)
 
+        # Interface Scale → Game Page (ui/scaling.py): each part scales its
+        # own text and fixed sizes; the banner and media viewer resize
+        # themselves (HeroBanner / MediaGalleryWidget.apply_scale).
+        from ui import scaling
+        scaling.mark_area(self.hero_content, "detail_header")
+        scaling.mark_area(self.tags_card, "detail_tags")
+        for w in (self._about_title, self.desc_label, self.rawg_credit):
+            scaling.mark_area(w, "detail_about")
+        scaling.mark_area(self.info_card, "detail_info")
+        scaling.mark_area(self.library_card, "detail_library")
+        scaling.mark_area(self.install_card, "detail_library")
+        scaling.mark_area(self.notes_card, "detail_notes")
+        scaling.on_change("scale_detail_panel_width", self._apply_panel_width)
+        self._apply_panel_width()
+
         main_layout.addWidget(left, 1)
         main_layout.addWidget(right, 0, Qt.AlignmentFlag.AlignTop)
 
         body_layout.addWidget(main_section, 1)
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
+
+    def _apply_panel_width(self):
+        from ui import scaling
+        self._right_col.setFixedWidth(round(300 * scaling.factor("scale_detail_panel_width")))
 
     def _section_title(self, layout, text: str) -> QLabel:
         lbl = QLabel(text.upper())

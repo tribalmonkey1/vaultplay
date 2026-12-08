@@ -183,6 +183,12 @@ class AppearancePageMixin:
                     value != round(scaling.master_env_factor_at_start() * 100))
 
         for key, (label, desc, default, lo, hi) in scaling.SCALES.items():
+            if key in scaling.GROUP_STARTS:
+                sub = QLabel(scaling.GROUP_STARTS[key])
+                sub.setFont(QFont("DM Sans", 12, QFont.Weight.DemiBold))
+                sub.setStyleSheet(f"color: {COLORS['text_dim']}; background: transparent;"
+                                  " padding: 14px 0 2px 0;")
+                layout.addWidget(sub)
             row = SettingsRow(label, desc)
             box = QWidget()
             scope_transparent(box)

@@ -442,6 +442,14 @@ def _init_default_settings():
         "scale_tile_badge":         "100",
         "scale_tile_version":       "100",
         "scale_tile_footer":        "100",
+        "scale_detail_header":      "100",
+        "scale_detail_tags":        "100",
+        "scale_detail_media":       "100",
+        "scale_detail_about":       "100",
+        "scale_detail_panel_width": "100",
+        "scale_detail_info":        "100",
+        "scale_detail_library":     "100",
+        "scale_detail_notes":       "100",
         # "Looks like X from your wishlist" — how a NAS match is announced
         # (any combination). See wishlist_matches.py.
         "wishlist_match_popup":     "true",

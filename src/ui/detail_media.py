@@ -279,12 +279,29 @@ class HeroBanner(QLabel):
     setting, with the overlay panel (cover/title/buttons — see
     set_overlay_panel()) laid over its bottom-left."""
 
-    HEIGHT = 360
+    BASE_HEIGHT = 360          # at Interface Scale → Game Page → Title Card 100%
     PANEL_MARGIN = 40          # panel inset from the banner's left/bottom edge
+
+    @property
+    def HEIGHT(self) -> int:
+        from ui import scaling
+        return round(self.BASE_HEIGHT * scaling.factor("scale_detail_header"))
+
+    def apply_scale(self):
+        """Title Card scale changed: the banner grows with the panel on it."""
+        self.setFixedHeight(self.HEIGHT)
+        self._rescale()
+        self._blur_key = None
+        if self._panel is not None:
+            self.fit_panel()
+            QTimer.singleShot(0, self.fit_panel)     # once the new fonts are laid out
+        self.update()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedHeight(self.HEIGHT)
+        from ui import scaling
+        scaling.on_change("scale_detail_header", self.apply_scale)
         self._bg_pix = None          # banner, scaled to this widget (gd_load resets it)
         self._src_pix = None         # unscaled original, for rescaling on resize
         self._blur_pix = None
@@ -317,7 +334,8 @@ class HeroBanner(QLabel):
             return w.fontMetrics().horizontalAdvance(w.text()) + 8
         lay = w.layout()
         if lay is None:
-            return w.sizeHint().width()
+            # a fixed-size widget (the cover) is as wide as it's fixed to
+            return max(w.sizeHint().width(), w.minimumWidth())
         m = lay.contentsMargins()
         widths = []
         for i in range(lay.count()):
@@ -474,8 +492,12 @@ class _GalleryPreview(QWidget):
     never stretched or cropped — centered on a dark panel, like Steam's own
     media viewer."""
     clicked = pyqtSignal()
-    MAX_HEIGHT = 480
-    MIN_HEIGHT = 220
+    BASE_MAX_HEIGHT = 480
+    MIN_HEIGHT = 140
+
+    @property
+    def MAX_HEIGHT(self) -> int:
+        return round(self.BASE_MAX_HEIGHT * _media_k())
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -558,15 +580,28 @@ class _GalleryPreview(QWidget):
         super().mousePressEvent(event)
 
 
+def scaled_caption_font():
+    from ui import scaling
+    return scaling.scaled_font(QFont("DM Mono", 9), "scale_detail_media")
+
+
+def _media_k() -> float:
+    """Interface Scale → Game Page → Media Carousel."""
+    from ui import scaling
+    return scaling.factor("scale_detail_media")
+
+
 class _GalleryThumb(QWidget):
     """One thumbnail in the strip. Video items get a small corner TRAILER
     badge so they're distinguishable from screenshots at a glance; unselected
     thumbnails are slightly dimmed, the selected one gets an accent border."""
     clicked = pyqtSignal(int)   # index into the gallery's item list
-    W, H = 160, 90
+    BASE_W, BASE_H = 160, 90
 
     def __init__(self, index: int, is_video: bool, parent=None):
         super().__init__(parent)
+        k = _media_k()
+        self.W, self.H = round(self.BASE_W * k), round(self.BASE_H * k)
         self._index = index
         self._is_video = is_video
         self._pix: QPixmap | None = None
@@ -684,11 +719,34 @@ class MediaGalleryWidget(QWidget):
     # (preview + thumbnail strip + caption) is capped to that width so the
     # strip scrolls instead of the section stretching across the page with
     # empty bars either side of the image.
-    MAX_WIDTH = 854
+    BASE_MAX_WIDTH = 854
+
+    @property
+    def MAX_WIDTH(self) -> int:
+        return round(self.BASE_MAX_WIDTH * _media_k())
+
+    def apply_scale(self):
+        """Media Carousel scale changed: viewer cap, thumbnails, strip."""
+        self.setMaximumWidth(self.MAX_WIDTH)
+        th = round(_GalleryThumb.BASE_H * _media_k())
+        self.strip_scroll.setFixedHeight(th + 34)
+        self.caption.setFont(scaled_caption_font())
+        pw = self.preview.width()
+        self.preview.setFixedHeight(max(self.preview.MIN_HEIGHT,
+                                        min(self.preview.MAX_HEIGHT, int(pw * 9 / 16))))
+        k = _media_k()
+        for t in self._thumbs:                 # thumbnails at the new size
+            t.W, t.H = round(t.BASE_W * k), round(t.BASE_H * k)
+            t.setFixedSize(t.W, t.H)
+        if self._items:
+            self._refresh_all_images()
+        self.updateGeometry()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMaximumWidth(self.MAX_WIDTH)
+        from ui import scaling
+        scaling.on_change("scale_detail_media", self.apply_scale)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._items: list = []
         self._thumbs: list = []
@@ -730,7 +788,7 @@ class MediaGalleryWidget(QWidget):
         self.strip_scroll = _HorizontalScrollArea()
         self.strip_scroll.setWidgetResizable(True)
         self.strip_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.strip_scroll.setFixedHeight(_GalleryThumb.H + 34)
+        self.strip_scroll.setFixedHeight(round(_GalleryThumb.BASE_H * _media_k()) + 34)
         self.strip_scroll.setMinimumWidth(0)
         self.strip_scroll.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -770,7 +828,7 @@ class MediaGalleryWidget(QWidget):
         root.addWidget(self.strip_scroll)
 
         self.caption = QLabel("")
-        self.caption.setFont(QFont("DM Mono", 9))
+        self.caption.setFont(scaled_caption_font())
         self.caption.setStyleSheet(
             f"color: {COLORS['text_muted']}; background: transparent;")
         root.addWidget(self.caption)

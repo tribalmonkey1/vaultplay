@@ -150,6 +150,58 @@ check("Check NAS finds a match across the library and Remove works",
 w.wishlist_view.update_match_banner()
 check("banner off: never shown", w.wishlist_view.match_banner.isHidden())
 
+# ── sidebar count pills: categories / collections / tags too ──
+from ui.sidebar import _CountPill
+w._load_library(reset_scroll=False); pump(0.4)
+scaling.set_percent("scale_sidebar_text", 150); pump()
+pills = [p for p in w.sidebar.findChildren(_CountPill) if p.isVisible()]
+cat_pills = [p for p in pills if p.parentWidget() and "cat" in str(getattr(p.parentWidget(), "key", ""))]
+check("every visible sidebar count pill scales (incl. categories)",
+      pills and cat_pills and all(abs(p.font().pointSizeF() - 12) < 0.3 for p in pills),
+      [(getattr(p.parentWidget(), "key", "?"), p.font().pointSizeF()) for p in pills])
+scaling.set_percent("scale_sidebar_text", 100); pump()
+
+# ── game page parts ──
+w._show_game_detail(gid); pump(0.6)
+gd = w.detail_view
+base = dict(title=gd.title_label.font().pointSizeF(), cover=gd.cover_img.width(),
+            hero=gd.hero.height(), tag_in=gd.tag_input.width(),
+            desc=gd.desc_label.font().pointSizeF(), panel=gd._right_col.width(),
+            notes=gd.notes_edit.height())
+inst_px = gd.install_btn.font().pixelSize()
+info_lbls = [l for l in gd.info_card.findChildren(QLabel) if l.text().strip()]
+info0 = [l.font().pointSizeF() for l in info_lbls]
+for k in ("scale_detail_header", "scale_detail_tags", "scale_detail_about",
+          "scale_detail_panel_width", "scale_detail_info", "scale_detail_notes",
+          "scale_detail_media"):
+    scaling.set_percent(k, 150)
+pump()
+check("title card: text, cover and banner scale",
+      abs(gd.title_label.font().pointSizeF() - base["title"] * 1.5) < 0.6
+      and gd.cover_img.width() == round(base["cover"] * 1.5)
+      and gd.hero.height() == round(base["hero"] * 1.5), (base, gd.hero.height()))
+check("buttons styled by a stylesheet font-size scale too",
+      inst_px > 0 and gd.install_btn.font().pixelSize() == round(inst_px * 1.5),
+      (inst_px, gd.install_btn.font().pixelSize()))
+check("title card buttons aren't clipped",
+      gd.locate_btn.isHidden() or gd.locate_btn.width() >= gd.locate_btn.sizeHint().width(),
+      (gd.locate_btn.width(), gd.locate_btn.sizeHint().width()))
+check("tags section scales", gd.tag_input.width() == round(base["tag_in"] * 1.5))
+check("About text scales", abs(gd.desc_label.font().pointSizeF() - base["desc"] * 1.5) < 0.6)
+check("side panel width scales", gd._right_col.width() == round(base["panel"] * 1.5))
+check("Game Info text scales", info_lbls and all(
+    abs(l.font().pointSizeF() - b * 1.5) < 0.6 for l, b in zip(info_lbls, info0)))
+check("Notes box scales", gd.notes_edit.height() == round(base["notes"] * 1.5))
+check("media carousel cap scales", gd.media_gallery.maximumWidth() == round(854 * 1.5))
+for k in scaling.SCALES:
+    if k.startswith("scale_detail_"):
+        scaling.set_percent(k, 100)
+pump()
+check("…stylesheet font back to normal (rule removed)",
+      gd.install_btn.font().pixelSize() == inst_px and "vp-scale" not in gd.install_btn.styleSheet())
+check("…and all back", gd.hero.height() == base["hero"] and gd._right_col.width() == base["panel"]
+      and abs(gd.title_label.font().pointSizeF() - base["title"]) < 0.3)
+
 w.close()
 print("ALL PASSED" if ok else "SOME FAILED")
 sys.stdout.flush(); os._exit(0 if ok else 1)
