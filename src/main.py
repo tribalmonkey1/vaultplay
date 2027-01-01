@@ -118,13 +118,14 @@ def _print_system_info():
 # ytdlp_support.py) must win over the AppImage's bundled copy — before
 # anything imports yt_dlp.
 try:
-    import ytdlp_support
+    from media import ytdlp_support
     ytdlp_support.activate_user_lib()
 except Exception as _e:
     log.warning("yt-dlp user copy not activated: %s", _e)
 import db
-import dbsafety
-from ui.main_window import MainWindow
+from core.paths import asset_dirs
+from storage import dbsafety
+from ui.window.main_window import MainWindow
 
 
 def _load_app_icon():
@@ -136,18 +137,7 @@ def _load_app_icon():
     """
     from PyQt6.QtGui import QIcon
 
-    candidates = []
-    if _appdir:
-        candidates += [Path(_appdir) / "usr" / "bin" / "assets",
-                       Path(_appdir) / "usr" / "share" / "vaultplay" / "assets"]
-    candidates += [Path(_here) / "assets",              # flattened layout
-                   Path(_here).parent / "assets"]       # source checkout: vaultplay/assets
-    try:
-        candidates.append(Path(_real) / "assets")
-        candidates.append(Path(_real).parent / "assets")
-    except NameError:
-        pass
-
+    candidates = asset_dirs()
     for d in candidates:
         if (d / "icon.png").exists():
             icon = QIcon()
@@ -191,7 +181,7 @@ def main():
     # VaultPlay to other Python apps instead of the VaultPlay .desktop entry).
     sys.argv[0] = "vaultplay"
 
-    import thread_guard
+    from core import thread_guard
     thread_guard.install()   # track every QThread so shutdown can stop them all
 
     # Settings → Appearance → Master UI Scale: Qt's own scale factor, which
@@ -207,14 +197,20 @@ def main():
     except Exception as _e:
         log.warning("Master UI scale not applied: %s", _e)
 
+    import re
+    from launch import profile_shortcut
+    token = (sys.argv[2] if len(sys.argv) == 3 and sys.argv[1] == "--launch-profile"
+             and re.fullmatch(r"[a-f0-9]{32}", sys.argv[2]) else None)
     app = QApplication(sys.argv)
+    if token and profile_shortcut.forward(token):
+        return
     app.aboutToQuit.connect(thread_guard.shutdown_all)
     from ui import scaling as _scaling_mod
     _scaling_mod.install()
     # in-app trailer player: free every libmpv instance before teardown
     def _stop_video_players():
         try:
-            from ui.video_player import shutdown_all as _vp_shutdown
+            from ui.detail.video_player import shutdown_all as _vp_shutdown
             _vp_shutdown()
         except Exception:
             pass
@@ -245,6 +241,10 @@ def main():
     _log_phase("MainWindow create")
     window = MainWindow()
     window.show()
+    profile_shortcut.listen(window)
+    if token and db.get_setting("first_run_complete", "false") == "true":
+        from PyQt6.QtCore import QTimer
+        QTimer.singleShot(0, lambda: profile_shortcut.launch(window, token))
     _log_phase("Window shown — entering event loop")
 
     code = app.exec()

@@ -4,7 +4,7 @@
 import logging
 from typing import Optional
 
-import platforms
+from emulation import platforms
 
 log = logging.getLogger(__name__)
 
@@ -104,7 +104,7 @@ def get_game_platform(game_id: int) -> str:
     """Platform id for a game, via its category."""
     with get_connection() as conn:
         row = conn.execute("""
-            SELECT c.platform_type FROM games g
+            SELECT c.platform_type FROM active_games g
             LEFT JOIN categories c ON c.folder_name = g.category
             WHERE g.id = ?
         """, (game_id,)).fetchone()
@@ -128,7 +128,7 @@ def count_blacklisted_games(folder_name: Optional[str] = None) -> dict:
             SELECT
                 COUNT(CASE WHEN i.id IS NULL     THEN 1 END) AS purgeable,
                 COUNT(CASE WHEN i.id IS NOT NULL THEN 1 END) AS installed
-            FROM games g
+            FROM active_games g
             JOIN categories c ON c.folder_name = g.category
             LEFT JOIN installs i ON i.game_id = g.id
             WHERE {where}
@@ -144,7 +144,7 @@ def count_games_in_category(folder_name: str) -> dict:
             SELECT
                 COUNT(CASE WHEN i.id IS NULL     THEN 1 END) AS purgeable,
                 COUNT(CASE WHEN i.id IS NOT NULL THEN 1 END) AS installed
-            FROM games g
+            FROM active_games g
             LEFT JOIN installs i ON i.game_id = g.id
             WHERE g.category = ?
         """, (folder_name,)).fetchone()
@@ -171,7 +171,7 @@ def purge_blacklisted_games(folder_name: Optional[str] = None) -> int:
             DELETE FROM games
             WHERE id IN (
                 SELECT g.id
-                FROM games g
+                FROM active_games g
                 JOIN categories c ON c.folder_name = g.category
                 WHERE {where}
                   AND NOT EXISTS (SELECT 1 FROM installs i WHERE i.game_id = g.id)
@@ -194,7 +194,7 @@ def get_games_in_category(folder_name: str) -> list:
     """(id, folder_name, nas_path) for every game already in a category."""
     with get_connection() as conn:
         return conn.execute(
-            "SELECT id, folder_name, nas_path FROM games WHERE category=?",
+            "SELECT id, folder_name, nas_path FROM active_games WHERE category=?",
             (folder_name,)
         ).fetchall()
 
@@ -220,7 +220,7 @@ def is_game_category_blacklisted(game_id: int) -> bool:
     with get_connection() as conn:
         row = conn.execute("""
             SELECT c.blacklisted
-            FROM games g
+            FROM active_games g
             LEFT JOIN categories c ON c.folder_name = g.category
             WHERE g.id = ?
         """, (game_id,)).fetchone()

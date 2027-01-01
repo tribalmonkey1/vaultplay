@@ -1,6 +1,7 @@
 """db.versions — split from the former monolithic db.py (code unchanged)."""
 
 
+import json
 import logging
 import sqlite3
 from typing import Optional
@@ -30,7 +31,7 @@ def _normalize_base_url(url: str) -> str:
         rest = m.group(1).rstrip("/")
         return rest.lower()
     # No scheme — normalize as-is
-    return url.lower().lstrip("www.").rstrip("/")
+    return url.lower().removeprefix("www.").rstrip("/")
 
 
 def get_version_sites() -> list:
@@ -71,14 +72,15 @@ _GAME_ON_SITE_PLATFORM = """
 def game_on_site_platform(game_id: int, site_id: int) -> bool:
     with get_connection() as conn:
         return conn.execute(
-            f"SELECT 1 FROM games g WHERE g.id=? AND {_GAME_ON_SITE_PLATFORM}",
+            f"SELECT 1 FROM active_games g WHERE g.id=? AND {_GAME_ON_SITE_PLATFORM}",
             (game_id, site_id)).fetchone() is not None
 
 
 def get_or_create_version_site_by_base_url(base_url: str, label: str = "",
                                             suffix: str = "",
                                             auto_track: bool = False,
-                                            platform: str = "pc") -> sqlite3.Row:
+                                            platform: str = "pc",
+                                            rss_url: str = "") -> sqlite3.Row:
     """
     Look up a version_sites row by normalized base_url.
     If found, return it (ignoring label/suffix/auto_track — caller uses the
@@ -98,10 +100,10 @@ def get_or_create_version_site_by_base_url(base_url: str, label: str = "",
         # Not found — create
         display_label = label or _base_url_to_label(base_url)
         conn.execute("""
-            INSERT INTO version_sites (label, base_url, suffix, auto_track_new_games)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO version_sites (label, base_url, suffix, auto_track_new_games, rss_url)
+            VALUES (?, ?, ?, ?, ?)
         """, (display_label, base_url.rstrip("/"), suffix,
-              1 if auto_track else 0))
+              1 if auto_track else 0, rss_url.strip()))
         row = conn.execute(
             "SELECT * FROM version_sites WHERE id=last_insert_rowid()"
         ).fetchone()
@@ -118,7 +120,8 @@ def _base_url_to_label(base_url: str) -> str:
 
 
 def update_version_site(site_id: int, label: str = None, base_url: str = None,
-                        suffix: str = None, auto_track_new_games: bool = None):
+                        suffix: str = None, auto_track_new_games: bool = None,
+                        rss_url: str = None):
     """Update one or more fields of a version_sites row. None = leave unchanged."""
     updates = []
     params  = []
@@ -128,6 +131,9 @@ def update_version_site(site_id: int, label: str = None, base_url: str = None,
         updates.append("base_url=?"); params.append(base_url.rstrip("/"))
     if suffix is not None:
         updates.append("suffix=?"); params.append(suffix)
+    if rss_url is not None:
+        updates.append("rss_url=?")
+        params.append(rss_url.strip())
     if auto_track_new_games is not None:
         updates.append("auto_track_new_games=?")
         params.append(1 if auto_track_new_games else 0)
@@ -139,6 +145,106 @@ def update_version_site(site_id: int, label: str = None, base_url: str = None,
             f"UPDATE version_sites SET {', '.join(updates)} WHERE id=?",
             params
         )
+
+
+def rss_window(site_id: int, scope: str) -> set:
+    with get_connection() as conn:
+        row = conn.execute("SELECT item_ids FROM version_rss_windows WHERE site_id=? AND scope=?",
+                           (site_id, scope)).fetchone()
+        return set(json.loads(row["item_ids"])) if row else set()
+
+
+def reserve_rss(url, now, interval, *, preview=False, fetched_at=None):
+    """Read today's snapshot. A preview must not reserve a production poll."""
+    with get_connection() as conn:
+        if not preview:
+            conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM version_rss_cache WHERE url=?", (url,)).fetchone()
+        if row and 0 <= now - row["attempted_at"] < interval:
+            # Retain the previous snapshot for change detection across failures,
+            # but never serve yesterday's listings as today's successful poll.
+            valid = row["last_success_at"] == row["attempted_at"]
+            return False, row["entries"] if valid else None, row["attempted_at"]
+        stamp = now if fetched_at is None else fetched_at
+        if not preview:
+            conn.execute("""
+                INSERT INTO version_rss_cache (url, attempted_at) VALUES (?, ?)
+                ON CONFLICT(url) DO UPDATE SET attempted_at=excluded.attempted_at, pending_library=0
+            """, (url, stamp))
+        return True, None, stamp
+
+
+def cache_rss(url, now, entries):
+    with get_connection() as conn:
+        # A scan or wishlist refresh can get today's feed before the library
+        # timer. Make the library consume that snapshot before starting a new day.
+        conn.execute("""
+            UPDATE version_rss_cache SET
+              updated_at=CASE WHEN entries IS :entries THEN updated_at ELSE :now END,
+              entries=:entries, last_success_at=:now, pending_library=EXISTS(
+                SELECT 1 FROM version_sites s WHERE s.rss_url=:url
+                AND (EXISTS(SELECT 1 FROM version_trackers t WHERE t.site_id=s.id)
+                  OR EXISTS(SELECT 1 FROM version_autotrack_log l WHERE l.site_id=s.id))
+            ) WHERE url=:url AND attempted_at=:now
+        """, {"entries": json.dumps(entries), "url": url, "now": now})
+
+
+def note_shared_rss(url, attempted, success, updated):
+    """Store local scheduling state only. Re-reading a snapshot never re-arms it."""
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT INTO version_rss_cache (url, attempted_at, last_success_at, updated_at, pending_library)
+            VALUES (:url, :attempted, :success, :updated, :success IS :attempted AND EXISTS(
+                SELECT 1 FROM version_sites s WHERE s.rss_url=:url
+                AND (EXISTS(SELECT 1 FROM version_trackers t WHERE t.site_id=s.id)
+                  OR EXISTS(SELECT 1 FROM version_autotrack_log l WHERE l.site_id=s.id))
+            ))
+            ON CONFLICT(url) DO UPDATE SET
+              pending_library=CASE WHEN attempted_at=excluded.attempted_at
+                THEN pending_library ELSE excluded.pending_library END,
+              attempted_at=excluded.attempted_at, last_success_at=excluded.last_success_at,
+              updated_at=excluded.updated_at, entries=NULL
+        """, dict(url=url, attempted=attempted, success=success, updated=updated))
+
+
+def rss_site_statuses():
+    """Read timestamps for the settings page without loading the feed bodies."""
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT s.id, s.rss_url, r.attempted_at, r.last_success_at, r.updated_at
+            FROM version_sites s LEFT JOIN version_rss_cache r ON r.url=s.rss_url
+            WHERE s.auto_track_new_games=1 AND s.rss_url!=''
+        """)
+        return {r["id"]: r for r in rows}
+
+
+def rss_library_complete(urls):
+    with get_connection() as conn:
+        conn.executemany("UPDATE version_rss_cache SET pending_library=0 WHERE url=?",
+                         [(url,) for url in set(urls)])
+
+
+def rss_last_attempts():
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT DISTINCT s.rss_url,
+                   CASE WHEN r.pending_library THEN 0 ELSE r.attempted_at END AS attempted_at
+            FROM version_sites s
+            LEFT JOIN version_rss_cache r ON r.url = s.rss_url
+            WHERE s.auto_track_new_games=1 AND s.rss_url!=''
+        """)
+        return {r["rss_url"]: r["attempted_at"] for r in rows}
+
+
+def save_rss_window(site, scope: str, item_ids: set):
+    """Ignore a stale response if the site was deleted or edited during the run."""
+    if not item_ids:
+        return
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT OR REPLACE INTO version_rss_windows (site_id, scope, item_ids)
+            SELECT id, ?, ? FROM version_sites WHERE id=? AND rss_url=? AND base_url=?
+        """, (scope, json.dumps(sorted(item_ids)), site["id"], site["rss_url"], site["base_url"]))
 
 
 def delete_version_site(site_id: int):
@@ -168,7 +274,7 @@ def add_version_tracker(game_id: int, site_id: int, path: str,
     previously stored version values are reset — because a path change means
     the old versions came from a different page entirely.
 
-    is_manual: True when the caller is a human directly pasting/editing a
+    is_manual: True for an exact path from RSS or a human directly pasting/editing a
     URL (AddTrackerSection, TrackerRow's Save & Recheck) — False when the
     caller is a formula/auto-track worker building a slug-based path
     (VersionAutoTrackWorker, VersionBackfillWorker). Controls whether the
@@ -199,6 +305,9 @@ def add_version_tracker(game_id: int, site_id: int, path: str,
                 last_error     = NULL,
                 last_checked_at = NULL
         """, (game_id, site_id, path, 1 if is_manual else 0))
+        # A later manual removal shouldn't put this game back on the RSS watch list.
+        conn.execute("DELETE FROM version_autotrack_log WHERE game_id=? AND site_id=?",
+                     (game_id, site_id))
         return conn.execute("""
             SELECT * FROM version_trackers
             WHERE game_id=? AND site_id=?
@@ -233,7 +342,7 @@ def update_version_tracker_result(tracker_id: int, status: str,
     - If tracker_id no longer exists (deleted while checking), no-op.
     - hypervisor: on 'ok', whether the page flags HYPERVISOR (None leaves it).
     """
-    import version_check as _vc
+    from tracking import version_check as _vc
     with get_connection() as conn:
         row = conn.execute(
             "SELECT * FROM version_trackers WHERE id=?", (tracker_id,)
@@ -309,7 +418,7 @@ def get_all_trackers(include_blacklisted: bool = False) -> list:
                    COALESCE(m.title, g.display_name, g.folder_name) AS title
             FROM version_trackers vt
             JOIN version_sites vs ON vs.id  = vt.site_id
-            JOIN games g          ON g.id   = vt.game_id
+            JOIN active_games g          ON g.id   = vt.game_id
             LEFT JOIN metadata m  ON m.game_id = g.id
             LEFT JOIN categories c ON c.folder_name = g.category
             WHERE 1=1 {blacklist_clause}
@@ -346,7 +455,7 @@ def log_autotrack_attempt(game_id: int, site_id: int, result: str,
 def _worth_asking(row) -> bool:
     """Not (still) confirmed absent from this site: no recent 'no_match' for
     the names the game is looked up by now."""
-    import version_check
+    from tracking import version_check
     if row["log_result"] != "no_match":
         return True
     if (row["log_key"] or "") != version_check.tracking_key(row):
@@ -357,10 +466,10 @@ def _worth_asking(row) -> bool:
 _CANDIDATE_SELECT = """
     SELECT g.id, g.folder_name, g.display_name, g.category,
            m.title AS title,
-           l.last_result AS log_result, l.tried_key AS log_key,
+           l.last_result AS log_result, l.tried_key AS log_key, l.last_attempted_at,
            (l.last_attempted_at IS NULL
             OR l.last_attempted_at < datetime('now', ?)) AS log_stale
-    FROM games g
+    FROM active_games g
     LEFT JOIN metadata m   ON m.game_id = g.id
     LEFT JOIN categories c ON c.folder_name = g.category
     LEFT JOIN version_autotrack_log l ON l.game_id = g.id AND l.site_id = ?
@@ -369,6 +478,13 @@ _CANDIDATE_SELECT = """
           (SELECT platform FROM version_site_platforms WHERE site_id = ?)
       AND g.id NOT IN (SELECT game_id FROM version_trackers WHERE site_id = ?)
 """
+
+
+def get_rss_candidates_for_site(site_id: int) -> list:
+    """Only games already searched for and still absent on this platform."""
+    with get_connection() as conn:
+        return conn.execute(_CANDIDATE_SELECT + " AND l.last_result='no_match'",
+                            (f"-{NO_MATCH_RETRY_DAYS} days", site_id, site_id, site_id)).fetchall()
 
 
 def get_unattempted_new_games_for_site(site_id: int,
@@ -509,7 +625,7 @@ def get_steamdb_link_candidates() -> list:
     Switch copy of a game that's also on Steam has one too — but Steam's
     builds and versions aren't the Switch release's.
     Rows: game_id, steam_app_id, title."""
-    import platforms
+    from emulation import platforms
     has = "COALESCE({0}, '') <> ''".format
     one_sided = "(({0}) <> ({1}))"
     nas_d, nas_p = has("m.current_version_dotted"), has("m.current_version_plain")
@@ -520,7 +636,7 @@ def get_steamdb_link_candidates() -> list:
         rows = conn.execute(f"""
             SELECT g.id AS game_id, m.steam_app_id, c.platform_type,
                    COALESCE(m.title, g.display_name, g.folder_name) AS title
-            FROM games g
+            FROM active_games g
             JOIN metadata m ON m.game_id = g.id
             LEFT JOIN installs i ON i.game_id = g.id
             LEFT JOIN categories c ON c.folder_name = g.category
@@ -558,7 +674,7 @@ def resolve_version_code(game_id: int, code: str, conn=None) -> Optional[tuple]:
             if r["dotted_value"].rsplit(".", 1)[-1].endswith(code)]
     if not hits:
         return None
-    import version_check as vc
+    from tracking import version_check as vc
     return max(hits, key=lambda h: (vc.sort_key(h[0]), int(h[1]) if h[1].isdigit() else 0))
 
 
@@ -680,17 +796,15 @@ def nas_newer_than_installed(game_id: int) -> bool:
     return compare_version_dicts(game_id, get_nas_version(game_id), inst) > 0
 
 
-def mark_nas_update_notified(game_id: int, version_label: str) -> bool:
-    """Remember that `version_label` was announced. Returns False if it
-    already had been (so each new NAS version notifies once)."""
-    with get_connection() as conn:
-        row = conn.execute("SELECT nas_update_notified FROM metadata WHERE game_id=?",
-                           (game_id,)).fetchone()
-        if row and row["nas_update_notified"] == version_label:
-            return False
-        conn.execute("UPDATE metadata SET nas_update_notified=? WHERE game_id=?",
-                     (version_label, game_id))
-    return True
+def mark_nas_update_notified(game_id: int, version_label: str, *, conn=None) -> bool:
+    """Claim one NAS version, optionally in the caller's notification transaction."""
+    if conn is None:
+        with get_connection() as conn:
+            return mark_nas_update_notified(game_id, version_label, conn=conn)
+    return conn.execute("""
+        UPDATE metadata SET nas_update_notified=?
+        WHERE game_id=? AND nas_update_notified IS NOT ?
+    """, (version_label, game_id, version_label)).rowcount > 0
 
 
 # ── Shared version comparison ─────────────────────────────────────────────────
@@ -706,7 +820,7 @@ def mark_nas_update_notified(game_id: int, version_label: str) -> bool:
 
 
 def _bucket_keys() -> tuple:
-    import version_check as vc   # local: version_check imports db
+    from tracking import version_check as vc   # local: version_check imports db
     return (("dotted", vc.sort_key), ("plain", vc.sort_key), ("date", vc.date_sort_key))
 
 
@@ -720,7 +834,7 @@ def _safe_key(key, value):
 def _equiv_maps(rows) -> tuple:
     """({build: version}, {version: highest build}) from (plain_value,
     dotted_value) rows of one game."""
-    import version_check as vc
+    from tracking import version_check as vc
     p2d, d2p = {}, {}
     for plain, dotted in rows:
         p2d[plain] = dotted
@@ -910,17 +1024,29 @@ def get_game_update_ids() -> dict:
     cheap enough for every library refresh. Used by the Updates Available
     filter and the version-update notification."""
     with get_connection() as conn:
-        trackers = conn.execute(
-            "SELECT id, game_id, dotted_version, plain_version, date_version, "
-            "last_checked_at FROM version_trackers").fetchall()
+        trackers = conn.execute("""
+            SELECT t.id, t.game_id, t.dotted_version, t.plain_version, t.date_version,
+                   t.last_checked_at, COALESCE(c.blacklisted, 0) AS blacklisted
+            FROM version_trackers t JOIN active_games g ON g.id=t.game_id
+            LEFT JOIN categories c ON c.folder_name=g.category
+            LEFT JOIN rss_matches r ON r.tracker_id=t.id
+            WHERE r.dismissed IS NULL OR r.dismissed !=
+              (COALESCE(t.dotted_version,'')||'|'||COALESCE(t.plain_version,'')||'|'||COALESCE(t.date_version,''))
+        """).fetchall()
         equivs = conn.execute(
             "SELECT game_id, plain_value, dotted_value FROM version_equivalences").fetchall()
         nas_rows = conn.execute(
             "SELECT game_id, current_version_dotted, current_version_plain, "
             "current_version_date FROM metadata").fetchall()
-        inst_rows = conn.execute(
-            "SELECT game_id, installed_version_dotted, installed_version_plain, "
-            "installed_version_date FROM installs").fetchall()
+        inst_rows = conn.execute("""
+            SELECT i.game_id, i.installed_version_dotted, i.installed_version_plain,
+                   i.installed_version_date, g.missing_from_nas, c.blacklisted,
+                   COALESCE(c.platform_type, 'pc') AS platform,
+                   COALESCE(NULLIF(m.title, ''), g.display_name, g.folder_name) AS title
+            FROM installs i JOIN active_games g ON g.id=i.game_id
+            LEFT JOIN metadata m ON m.game_id=i.game_id
+            LEFT JOIN categories c ON c.folder_name=g.category
+        """).fetchall()
 
     pairs: dict = {}
     for r in equivs:
@@ -937,13 +1063,17 @@ def get_game_update_ids() -> dict:
     # "newer": {game_id: (where, version dict)} — the version the update is
     # TO ("tracker": the trackers' best, "nas": the NAS copy), for the green
     # version strip on Updates Available tiles.
-    out = {"tracker": set(), "nas": set(), "newer": {}}
+    # Reuse the same comparison and versions for the bell and the grid.
+    out = {"tracker": set(), "nas": set(), "newer": {},
+           "tracker_alerts": set(), "nas_alerts": []}
     for gid, rows in by_game.items():
         m = maps.get(gid, no_maps)
         best = {k: (hit[0] if hit else None)
                 for k, hit in _best_of_trackers(rows, m[0]).items()}
         if _compare_filled(_fill(best, m), _fill(nas.get(gid, {}), m)) > 0:
             out["tracker"].add(gid)
+            if not rows[0]["blacklisted"]:
+                out["tracker_alerts"].add(gid)
             out["newer"][gid] = ("tracker", best)
     for r in inst_rows:
         inst = {"dotted": r["installed_version_dotted"],
@@ -954,5 +1084,8 @@ def get_game_update_ids() -> dict:
         m = maps.get(r["game_id"], no_maps)
         if _compare_filled(_fill(nas.get(r["game_id"], {}), m), _fill(inst, m)) > 0:
             out["nas"].add(r["game_id"])
+            if not r["blacklisted"] and not r["missing_from_nas"]:
+                out["nas_alerts"].append((r["game_id"], r["title"], r["platform"],
+                                          nas[r["game_id"]], inst))
             out["newer"].setdefault(r["game_id"], ("nas", nas.get(r["game_id"], {})))
     return out

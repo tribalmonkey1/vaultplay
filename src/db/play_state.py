@@ -178,16 +178,28 @@ def set_launch_option_overrides(game_id: int, overrides: dict):
     empty-but-present '{}' string, so get_launch_option_overrides() and a
     fresh game read the same way.
     """
-    payload = json.dumps(overrides) if overrides else None
     with get_connection() as conn:
-        conn.execute("""
-            INSERT INTO game_state (game_id, launch_options) VALUES (?, ?)
-            ON CONFLICT(game_id) DO UPDATE SET
-                launch_options = excluded.launch_options
-        """, (game_id, payload))
+        write_launch_overrides(conn, game_id, overrides)
+
+
+def write_launch_overrides(conn, game_id, overrides):
+    """Commit launcher settings in the same transaction as the command."""
+    conn.execute("""
+        INSERT INTO game_state (game_id, launch_options) VALUES (?, ?)
+        ON CONFLICT(game_id) DO UPDATE SET launch_options = excluded.launch_options
+    """, (game_id, json.dumps(overrides) if overrides else None))
 
 
 # ── Save Backup helpers ────────────────────────────────────────────────────────
+
+def set_default_save_profile(game_id: int, key: Optional[str]):
+    """A launch preference belongs to the game on this PC, separate from its current link."""
+    with get_connection() as conn:
+        result = conn.execute("UPDATE game_state SET default_save_profile=? WHERE game_id=?",
+                              (key, game_id))
+        if not result.rowcount:
+            raise ValueError("This game no longer has a linked save.")
+
 
 def get_save_paths(game_id: int) -> dict:
     """
@@ -207,7 +219,7 @@ def get_save_paths(game_id: int) -> dict:
 
 
 def set_save_paths(game_id: int, save_path: Optional[str] = None,
-                   save_source_path: Optional[str] = None):
+                   save_source_path: Optional[str] = None, *, default_profile=None):
     """
     Set the canonical save path and/or the in-prefix symlink source path
     for a game. Only the field(s) passed are written — None leaves that
@@ -220,6 +232,9 @@ def set_save_paths(game_id: int, save_path: Optional[str] = None,
         updates.append("save_path=?"); params.append(save_path)
     if save_source_path is not None:
         updates.append("save_source_path=?"); params.append(save_source_path)
+    if default_profile is not None:
+        updates.append("default_save_profile=?")
+        params.append(default_profile)
     if not updates:
         return
     with get_connection() as conn:
@@ -236,21 +251,9 @@ def set_save_paths(game_id: int, save_path: Optional[str] = None,
 
 # ── Save extras (achievements/stats/leaderboards) helpers ─────────────────────
 
-def _ensure_save_extras_table(conn):
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS game_save_extras (
-            game_id        INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
-            source_path    TEXT NOT NULL,
-            canonical_path TEXT NOT NULL,
-            PRIMARY KEY (game_id, source_path)
-        )
-    """)
-
-
 def get_save_extra_paths(game_id: int) -> list:
     """[{'source_path', 'canonical_path'}, ...] for a game's linked extra files."""
     with get_connection() as conn:
-        _ensure_save_extras_table(conn)
         rows = conn.execute(
             "SELECT source_path, canonical_path FROM game_save_extras WHERE game_id=?",
             (game_id,)).fetchall()
@@ -261,7 +264,6 @@ def get_save_extra_paths(game_id: int) -> list:
 def add_save_extra_path(game_id: int, source_path: str, canonical_path: str):
     """Record (or update) one linked extra file."""
     with get_connection() as conn:
-        _ensure_save_extras_table(conn)
         conn.execute("""
             INSERT INTO game_save_extras (game_id, source_path, canonical_path)
             VALUES (?, ?, ?)

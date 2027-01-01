@@ -3,6 +3,7 @@
 
 import logging
 import os
+import stat
 from pathlib import Path
 from typing import Optional
 
@@ -39,6 +40,16 @@ def _empty_cache_dir(cache: Path) -> None:
     protected = {Path("/"), home, config, config.parent, home.parent}
     if target in protected or len(target.parts) < 3:
         raise ValueError(f"Refusing to clear {target}: not a cache folder.")
+    from storage.shared_library import DIRECTORY, SETTING
+    share = get_setting(SETTING, "")
+    if DIRECTORY in target.parts or (target / DIRECTORY).exists() or (
+            share and (Path(share).resolve() == target or target in Path(share).resolve().parents)):
+        raise ValueError("The local cache cannot include the shared library.")
+    save_root = get_setting("save_backup_root", "") or str(home / "Documents/Game Saves")
+    backups = Path(save_root).expanduser().resolve()
+    if (target == backups or target in backups.parents or backups in target.parents
+            or ".vaultplay-profiles" in target.parts or ".vaultplay-history" in target.parts):
+        raise ValueError("The local cache cannot overlap save backups or profiles.")
     nas = (get_setting("nas_path", "") or "").strip()
     if nas:
         nr = Path(os.path.expanduser(nas)).resolve()
@@ -89,25 +100,27 @@ def clear_database():
     Nuclear option: wipe everything including settings, then re-init.
     Used by the 'Clear Database' button in settings.
     """
-    # Drop and recreate all tables
+    # Check the configured backup and shared paths before dropping settings.
+    _empty_cache_dir(CONFIG_DIR / "cache")
     with get_connection() as conn:
         conn.executescript("""
             DROP TABLE IF EXISTS installs;
             DROP TABLE IF EXISTS art_cache;
             DROP TABLE IF EXISTS version_trackers;
             DROP TABLE IF EXISTS version_autotrack_log;
+            DROP TABLE IF EXISTS version_rss_windows;
+            DROP TABLE IF EXISTS version_rss_cache;
             DROP TABLE IF EXISTS version_equivalences;
             DROP TABLE IF EXISTS version_sites;
             DROP TABLE IF EXISTS game_addons;
             DROP TABLE IF EXISTS metadata;
+            DROP TABLE IF EXISTS game_save_extras;
             DROP TABLE IF EXISTS game_state;
             DROP TABLE IF EXISTS games;
             DROP TABLE IF EXISTS categories;
             DROP TABLE IF EXISTS emulator_config;
             DROP TABLE IF EXISTS settings;
         """)
-    # Wipe art cache directory
-    _empty_cache_dir(CONFIG_DIR / "cache")
     # Re-initialize
     init_db()
 
@@ -124,7 +137,7 @@ def cache_art(url: str, local_path: str):
         logging.getLogger(__name__).warning("cache_art failed: %s", e)
 
 
-def get_cached_art(url: str) -> Optional[str]:
+def get_cached_art(url: str, *, local_only=False) -> Optional[str]:
     try:
         with get_connection() as conn:
             row = conn.execute(
@@ -132,21 +145,54 @@ def get_cached_art(url: str) -> Optional[str]:
             ).fetchone()
             if row and os.path.exists(row["local_path"]):
                 return row["local_path"]
+        if not local_only:
+            from storage import shared_library
+            return shared_library.cached(url)
     except Exception:
         log.debug("art cache lookup failed", exc_info=True)
     return None
 
 
-def get_cache_size_bytes() -> int:
-    cache_path = Path(get_setting("cache_path", str(CONFIG_DIR / "cache")))
-    if not cache_path.exists():
-        return 0
-    return sum(f.stat().st_size for f in cache_path.rglob("*") if f.is_file())
+def _local_downloads():
+    """Yield only regular, URL-named images registered in this PC's cache."""
+    from catalog.metadata import _cache_dir, _cache_filename
+    from storage.shared_library import DIRECTORY
 
-
-def clear_metadata_cache():
-    """Remove all cached artwork files and art_cache records."""
-    _empty_cache_dir(Path(get_setting("cache_path", str(CONFIG_DIR / "cache"))))
+    root = _cache_dir(create=False)
+    if root.is_symlink() or DIRECTORY in root.resolve().parts:
+        raise ValueError("Choose a local cache folder outside the shared library.")
     with get_connection() as conn:
-        conn.execute("DELETE FROM art_cache")
-        conn.execute("DELETE FROM metadata")
+        records = conn.execute("SELECT url, local_path FROM art_cache").fetchall()
+    for url, local in records:
+        if not local or not url or not url.startswith(("https://", "http://")):
+            continue
+        path = Path(local)
+        if path.parent != root or path.name != _cache_filename(url):
+            continue
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            yield url, path, info.st_size
+
+
+def get_cache_size_bytes() -> int:
+    return sum(size for _, _, size in _local_downloads())
+
+
+def clear_metadata_cache() -> int:
+    """Discard local downloads, preserving game details and imported artwork."""
+    removed = []
+    try:
+        for url, path, _ in _local_downloads():
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                continue
+            removed.append((url, str(path)))
+    finally:
+        if removed:
+            with get_connection() as conn:
+                conn.executemany("DELETE FROM art_cache WHERE url=? AND local_path=?", removed)
+    return len(removed)

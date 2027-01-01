@@ -11,6 +11,17 @@ log = logging.getLogger(__name__)
 from db.core import get_connection
 
 
+# Optional fields only. A title match always counts.
+SEARCH_FIELDS = {"developer": "true", "publisher": "true", "tags": "false", "description": "false"}
+
+
+def enabled_search_fields():
+    with get_connection() as conn:
+        settings = dict(conn.execute("SELECT key,value FROM settings WHERE key GLOB 'search_scope_*'"))
+    return [field for field, default in SEARCH_FIELDS.items()
+            if settings.get("search_scope_" + field, default) == "true"]
+
+
 # ── Settings helpers ──────────────────────────────────────────────────────────
 
 def get_setting(key: str, fallback: str = "") -> str:

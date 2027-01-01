@@ -1,31 +1,40 @@
 # VaultPlay tests
 
-Headless regression tests. Each builds a throw-away config, database and fake
-NAS in a temp folder, runs Qt offscreen, and blocks the network and launched
-processes, so your real library is never touched.
+Use the [development environment](../README.md#run-from-a-checkout) and run
+these commands from the repository root.
 
+```sh
+python3 tests/run_all.py
+python3 tests/run_all.py integration
+python3 tests/run_all.py steamdb
+python3 tests/run_all.py -v search nas
 ```
-python3 tests/run_all.py              # run everything (about a minute)
-python3 tests/run_all.py steamdb      # just tests whose name contains "steamdb"
-python3 tests/run_all.py -v search    # with full output
-```
 
-A test fails if it exits non-zero or prints `FAIL …`, a traceback,
-`ERRORS: n` / `TOTAL WRONG: n` with n > 0, or `SOME FAILED`.
+The runner discovers `test_*.py` recursively. A filter matches a feature folder
+name or part of a test filename. Multiple filters select the union. Each file
+runs in a fresh Python process with Qt offscreen. You can also run an individual
+file directly, for example `python3 tests/saves/test_save_profiles.py`. For Qt
+tests, use the runner to avoid loading a desktop theme that requires a display.
 
-| Helper | What it is |
-|---|---|
-| `_app_harness.py` | Real `MainWindow` over a fake NAS (PC + PS1 games). Exec'd by the UI tests; gives `app`, `w`, `nas`, `tmp`, `pump()`, `errors`. |
-| `_bench_harness.py` | Same idea with N generated games, for size/performance checks. |
+An empty selection returns a failure. A test fails on a nonzero exit, timeout,
+traceback, `FAIL`, `SOME FAILED`, or a positive `ERRORS` or `TOTAL WRONG` count.
 
-Areas covered: start-up and every page (`smoke_app`, `deep_paths`), sidebar and
-filters (`sidebar_b`, `missing_filter`, `updates_filter`, `remove_all_missing`),
-NAS status (`nas_live`), title matching (`match_*`, `rematch`, `search`),
-scanning and 3DS add-ons (`scan_3ds_fix`, `install_3ds_dlc`, `rename`),
-the game page header over the banner, its Title Background settings, the
-header's controller navigation and the tile size slider (`detail_header`),
-the first-run setup wizard (`setup_wizard`), in-app trailer playback, autoplay settings and the wishlist media gallery
-(`trailer_playback` — plays `data/trailer_sample.mp4` through libmpv when it's
-installed), versions and trackers (`versions_db`, `tracker_reading`, `steamdb_*`,
-`pacing`), cache cleanup (`cache_prune`), tile sizing, focus ring, .desktop
-entries.
+## Where tests live
+
+- Feature directories mirror the [source packages](../README.md#find-the-code).
+  Put focused checks next to related tests, including tests for their dialogs.
+- [ui/](ui/) covers shared widgets, layout, settings and interaction.
+  [ui/_bench_harness.py](ui/_bench_harness.py) seeds a temporary library for
+  grid tests and can run as a standalone benchmark.
+- [integration/](integration/) exercises complete workflows with the real main
+  window. [integration/_app_harness.py](integration/_app_harness.py) creates
+  a temporary library and fake NAS, blocks web requests and stubs game launches.
+- [data/](data/) contains regression snapshots and the sample trailer.
+  Only regenerate a snapshot after reviewing an intended behavior change.
+- [core/test_app_layout.py](core/test_app_layout.py) checks the source and
+  staged AppImage layouts from a separate working directory. It imports each
+  module and checks resource paths, icons, version and profile shortcuts.
+
+The rate-limit test starts an HTTP server on `127.0.0.1` and needs permission to
+bind a local socket. Trailer tests use libmpv when available and exercise the
+external player fallback otherwise.

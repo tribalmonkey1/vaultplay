@@ -12,7 +12,7 @@ log = logging.getLogger(__name__)
 # This guarantees the same absolute path in every thread and every module,
 # regardless of cwd, AppImage mount, or Python's idea of home directory.
 def _resolve_config_dir() -> Path:
-    from utils import config_dir
+    from core.utils import config_dir
     return config_dir()
 
 def _resolve_db_path() -> Path:
@@ -25,6 +25,17 @@ CONFIG_DIR = _resolve_config_dir()
 DB_PATH    = _resolve_db_path()
 
 
+class _Connection(sqlite3.Connection):
+    """Each 'with get_connection()' owns a fresh connection. SQLite's default
+    context manager ends the transaction but leaves the file open until GC."""
+
+    def __exit__(self, *exc):
+        try:
+            return super().__exit__(*exc)
+        finally:
+            self.close()
+
+
 def get_connection() -> sqlite3.Connection:
     """
     Always open a fresh connection using the env-var path.
@@ -34,6 +45,7 @@ def get_connection() -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(
         str(db_path),
+        factory=_Connection,
         timeout=30,
         check_same_thread=False
     )

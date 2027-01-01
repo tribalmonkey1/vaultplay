@@ -1,0 +1,13 @@
+# Python packages used by both AppImage builders and source checkouts.
+PyQt6
+requests
+py7zr
+rarfile
+Pillow
+pyyaml
+beautifulsoup4
+
+# Trailer playback and resolution
+mpv
+yt-dlp
+yt-dlp-ejs

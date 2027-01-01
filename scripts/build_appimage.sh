@@ -19,9 +19,7 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-SRC_DIR="${REPO_DIR}/src"
 BUILD_DIR="${REPO_DIR}/.appimage_build"
-APPDIR="${BUILD_DIR}/AppDir"
 APP_NAME="VaultPlay"
 APP_ID="vaultplay"
 APPIMAGE_NAME="${APP_NAME}-x86_64.AppImage"
@@ -64,10 +62,7 @@ info "Creating build virtual environment..."
 python3 -m venv "${REPO_DIR}/.build_venv"
 source "${REPO_DIR}/.build_venv/bin/activate"
 pip install --quiet --upgrade pip
-# mpv = python-mpv (in-app trailer player); yt-dlp + yt-dlp-ejs resolve
-# YouTube/GOG trailers (see src/ytdlp_support.py)
-pip install --quiet PyQt6 requests py7zr rarfile Pillow pyyaml beautifulsoup4 \
-    mpv yt-dlp yt-dlp-ejs
+pip install --quiet -r "${REPO_DIR}/requirements.txt"
 PYVER_SHORT="python$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
 VENV_SITE="$(python3 -c "import site; print(site.getsitepackages()[0])")"
 deactivate
@@ -75,26 +70,14 @@ success "Dependencies installed."
 
 # ── AppDir structure ─────────────────────────────────────────────────────────
 info "Setting up AppDir..."
-mkdir -p "${APPDIR}/usr/bin/ui"
-mkdir -p "${APPDIR}/usr/bin/db"
-mkdir -p "${APPDIR}/usr/bin/assets"
+APPDIR="$(mktemp -d "${BUILD_DIR}/AppDir.XXXXXXXX")"
+chmod 755 "${APPDIR}"
+python3 "${SCRIPT_DIR}/stage_app.py" "${APPDIR}"
 mkdir -p "${APPDIR}/usr/lib/${PYVER_SHORT}/site-packages"
 mkdir -p "${APPDIR}/usr/share/applications"
 for SIZE in 16 32 48 128 256; do
     mkdir -p "${APPDIR}/usr/share/icons/hicolor/${SIZE}x${SIZE}/apps"
 done
-
-info "Copying app source from src/ ..."
-cp "${SRC_DIR}/"*.py "${APPDIR}/usr/bin/"
-cp "${SRC_DIR}/ui/"*.py "${APPDIR}/usr/bin/ui/"
-# db/ is a package (split out of the old db.py). The *.py glob above is not
-# recursive, so it has to be copied explicitly or `import db` fails at startup.
-cp "${SRC_DIR}/db/"*.py "${APPDIR}/usr/bin/db/"
-[ -f "${APPDIR}/usr/bin/db/__init__.py" ] || { echo "ERROR: db/ package missing from AppDir" >&2; exit 1; }
-cp "${REPO_DIR}/assets/"* "${APPDIR}/usr/bin/assets/" 2>/dev/null || true
-# Bundled so settings_view.py's APP_VERSION can read it at runtime — see
-# SettingsView._load_app_version() in src/ui/settings_view.py.
-cp "${REPO_DIR}/VERSION" "${APPDIR}/usr/bin/VERSION"
 
 for _tool in wrestool icotool; do
     _tool_path="$(command -v ${_tool} 2>/dev/null || true)"
@@ -151,7 +134,7 @@ success ".desktop file created."
 info "Creating AppRun..."
 cat > "${APPDIR}/AppRun" << 'APPRUN'
 #!/bin/bash
-# exported: src/mpv_loader.py finds the bundled libmpv in $APPDIR/usr/lib
+# exported: src/media/mpv_loader.py finds the bundled libmpv in $APPDIR/usr/lib
 export APPDIR="$(dirname "$(readlink -f "${0}")")"
 PYTHON="$(command -v python3)"
 if [ -z "$PYTHON" ]; then

@@ -10,6 +10,16 @@ log = logging.getLogger(__name__)
 
 
 from db.core import get_connection
+from db.play_state import write_launch_overrides
+
+
+def get_install_launches() -> list:
+    """Only the fields needed to reattach to a running game at startup."""
+    with get_connection() as conn:
+        return conn.execute("""
+            SELECT game_id AS id, exe_path, launch_cmd, wine_prefix
+            FROM installs WHERE exe_path != '' AND game_id IN (SELECT id FROM active_games) ORDER BY game_id
+        """).fetchall()
 
 
 def record_install(game_id: int, install_path: str, wine_prefix: str,
@@ -17,7 +27,8 @@ def record_install(game_id: int, install_path: str, wine_prefix: str,
                    game_path: str = "", launcher_type: str = "direct",
                    desktop_path: str = "", script_path: str = "",
                    launch_cmd: str = "", launch_cwd: str = "",
-                   launch_icon: str = "", proton_version: str = ""):
+                   launch_icon: str = "", proton_version: str = "",
+                   launch_overrides: Optional[dict] = None):
     """
     proton_version: the version key (e.g. "ge-proton-10.5") the user picked
     in the Install dialog. Persisted here — rather than left for the
@@ -51,6 +62,8 @@ def record_install(game_id: int, install_path: str, wine_prefix: str,
         """, (game_id, install_path, wine_prefix, install_method, exe_path,
               game_path, launcher_type, desktop_path, script_path,
               launch_cmd, launch_cwd, launch_icon, proton_version))
+        if launch_overrides is not None:
+            write_launch_overrides(conn, game_id, launch_overrides)
 
 
 def remove_install(game_id: int):
@@ -71,7 +84,7 @@ _INSTALL_UPDATABLE_COLS = frozenset({
 })
 
 
-def update_install_fields(game_id: int, **fields):
+def update_install_fields(game_id: int, *, launch_overrides=None, **fields):
     """
     Partial-update one or more columns on the `installs` row for a game.
     Only the field(s) passed are written — matching set_save_paths() /
@@ -98,10 +111,12 @@ def update_install_fields(game_id: int, **fields):
         return
     params.append(game_id)
     with get_connection() as conn:
-        conn.execute(
+        cursor = conn.execute(
             f"UPDATE installs SET {', '.join(updates)} WHERE game_id=?",
             params
         )
+        if launch_overrides is not None and cursor.rowcount:
+            write_launch_overrides(conn, game_id, launch_overrides)
 
 
 def get_install_redists(game_id: int) -> list:
@@ -177,10 +192,12 @@ def set_installed_version(game_id: int, dotted: Optional[str] = None,
         return
     params.append(game_id)
     with get_connection() as conn:
-        conn.execute(
+        cursor = conn.execute(
             f"UPDATE installs SET {', '.join(updates)} WHERE game_id=?",
             params
         )
+        if launch_overrides is not None and cursor.rowcount:
+            write_launch_overrides(conn, game_id, launch_overrides)
 
 
 def get_installed_version(game_id: int) -> dict:

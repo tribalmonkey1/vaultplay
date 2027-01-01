@@ -36,6 +36,16 @@ def upsert_addon(game_id: int, addon_type: str, nas_path: str,
         raise ValueError(f"Invalid addon_type: {addon_type!r}. "
                          f"Must be one of {sorted(VALID_ADDON_TYPES)}")
     with get_connection() as conn:
+        if archive_name is None:
+            # SQLite treats two NULLs as distinct in a unique index.
+            existing = conn.execute("""SELECT id FROM game_addons WHERE game_id=?
+                    AND nas_path=? AND archive_name IS NULL""", (game_id, nas_path)).fetchone()
+            if existing:
+                conn.execute("""UPDATE game_addons SET addon_type=?,file_type=?,size_bytes=?,
+                    detected_version_dotted=?,detected_version_plain=?,detected_version_date=?,
+                    last_scanned=datetime('now') WHERE id=?""", (addon_type, file_type, size_bytes,
+                    detected_version_dotted, detected_version_plain, detected_version_date, existing[0]))
+                return existing[0]
         conn.execute("""
             INSERT INTO game_addons
                 (game_id, addon_type, nas_path, archive_name, file_type,

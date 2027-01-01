@@ -1,67 +1,77 @@
-"""db.notifications — split from the former monolithic db.py (code unchanged)."""
-
+"""Persistence and deduplication for the library and wishlist bell."""
 
 import json
-import logging
 import sqlite3
 from typing import Optional
 
-
-log = logging.getLogger(__name__)
-
-
 from db.core import get_connection
-from db.settings import get_setting, set_setting
 
-
-# ── Notifications ───────────────────────────────────────────────────────────
-# Spec: Notion → Features → Fully Planned → Notifications.
-#
-# Five types: version_update (grouped, game_id=NULL, update-in-place — see
-# upsert_version_update_notification()), protondb_change / save_backup_failed /
-# corrupted_archive (individual per game, deduped against unread rows of the
-# same type+game), scan_summary (system-level, always a fresh row — a
-# point-in-time event with no "same as before" to compare against).
-#
-# Read vs dismissed are separate concepts (per spec): mark_all_read() just
-# flips is_read so the badge resets while the row still shows in the panel;
-# dismiss_notification() actually deletes the row.
 
 def add_notification(type: str, title: str, message: str,
-                     game_id: Optional[int] = None, dedup: bool = True) -> Optional[int]:
-    """
-    Insert a notification row.
-
-    dedup=True (default): only inserts if there's no existing UNREAD notification
-    of the same type for the same game_id — this is what keeps protondb_change,
-    save_backup_failed, and corrupted_archive from piling up duplicates while an
-    existing one is still unread. Returns that existing row's id instead of
-    inserting a new one.
-
-    dedup=False: always inserts a fresh row — used for scan_summary, which is a
-    point-in-time event with no natural "same as before" to compare against.
-
-    Not used for the grouped version_update type — see
-    upsert_version_update_notification() below for that update-in-place case.
-
-    Returns the notification id (existing or newly created).
-    """
+                     game_id: Optional[int] = None, dedup: bool = True) -> int:
+    """Keep one unread row per type and game, updating changed details.
+    Point-in-time events (e.g. scan summaries) pass dedup=False."""
     with get_connection() as conn:
-        if dedup:
-            # "game_id IS ?" (not "=") so this also matches correctly when
-            # game_id is None (system-level notifications) — SQLite's "=" never
-            # matches NULL, "IS" does.
-            existing = conn.execute(
-                "SELECT id FROM notifications WHERE type=? AND is_read=0 AND game_id IS ?",
-                (type, game_id)
-            ).fetchone()
-            if existing:
-                return existing["id"]
-        cur = conn.execute("""
-            INSERT INTO notifications (game_id, type, title, message, is_read)
-            VALUES (?, ?, ?, ?, 0)
-        """, (game_id, type, title, message))
-        return cur.lastrowid
+        conn.execute("BEGIN IMMEDIATE")
+        return _add(conn, type, title, message, game_id, dedup)
+
+
+def _add(conn, kind, title, message, game_id=None, dedup=True):
+    if dedup:
+        existing = conn.execute("""
+            SELECT id, title, message FROM notifications
+            WHERE type=? AND is_read=0 AND game_id IS ?
+        """, (kind, game_id)).fetchone()
+        if existing:
+            if (existing["title"], existing["message"]) != (title, message):
+                conn.execute("""
+                    UPDATE notifications SET title=?, message=?, created_at=datetime('now')
+                    WHERE id=?
+                """, (title, message, existing["id"]))
+            return existing["id"]
+    return conn.execute("""
+        INSERT INTO notifications (game_id, type, title, message)
+        VALUES (?, ?, ?, ?)
+    """, (game_id, kind, title, message)).lastrowid
+
+
+def add_scan_notifications(new, corrupted, nas_updates):
+    """Commit scan alerts and their version markers together in one batch."""
+    from db.versions import mark_nas_update_notified
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if new:
+            _add(conn, "scan_summary", "Scan Complete",
+                 f"Scan found {new} new game{'s' if new != 1 else ''}.", dedup=False)
+        for archive in corrupted:
+            gid = archive["game_id"]
+            if conn.execute("SELECT 1 FROM active_games WHERE id=?", (gid,)).fetchone():
+                _add(conn, "corrupted_archive", "Archive listing unavailable",
+                     f"Run Verify Archive to check for damage, missing tools or a password. {archive['nas_path']}", gid)
+        for gid, title, nas, installed in nas_updates:
+            if mark_nas_update_notified(gid, nas, conn=conn):
+                _add(conn, "nas_update", f"Update on your NAS: {title}",
+                     f"{nas} is on your NAS (installed: {installed}).", gid, dedup=False)
+
+
+def sync_app_update_notification(version="", message=""):
+    """Keep just the current release, preserving read status across launches."""
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        skipped = conn.execute(
+            "SELECT value FROM settings WHERE key='skipped_app_version'").fetchone()
+        if not version or (skipped and skipped[0] == version):
+            conn.execute("DELETE FROM notifications WHERE type='app_update'")
+            return
+        title = f"Update Available: v{version}"
+        existing = conn.execute("""
+            SELECT id FROM notifications WHERE type='app_update' AND title=?
+            ORDER BY id DESC LIMIT 1
+        """, (title,)).fetchone()
+        conn.execute("DELETE FROM notifications WHERE type='app_update' AND id IS NOT ?",
+                     (existing[0] if existing else None,))
+        if not existing:
+            _add(conn, "app_update", title, message, dedup=False)
 
 
 def upsert_version_update_notification(game_ids: list) -> None:
@@ -84,24 +94,26 @@ def upsert_version_update_notification(game_ids: list) -> None:
     """
     ids_sorted = sorted(set(game_ids))
     key = "notif_version_update_ids"
-    try:
-        prev_ids = sorted(json.loads(get_setting(key, "[]")))
-    except (json.JSONDecodeError, TypeError, ValueError):
-        prev_ids = []
-
-    if ids_sorted == prev_ids:
-        return
-
-    set_setting(key, json.dumps(ids_sorted))
-
-    if not ids_sorted:
-        return
-
-    n = len(ids_sorted)
-    title = "Version Updates Available"
-    message = f"{n} game{'s' if n != 1 else ''} have version updates available."
-
     with get_connection() as conn:
+        # Commit the fingerprint with the row. If the write fails, a later
+        # check must still be able to notify about the same games.
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        try:
+            prev_ids = sorted(json.loads(row["value"])) if row else []
+        except (TypeError, ValueError):
+            prev_ids = []
+        if ids_sorted == prev_ids:
+            return
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                     (key, json.dumps(ids_sorted)))
+        if not ids_sorted:
+            return
+
+        n = len(ids_sorted)
+        title = "Version Updates Available"
+        message = ("1 game has a version update available." if n == 1
+                   else f"{n} games have version updates available.")
         existing = conn.execute("""
             SELECT id FROM notifications
             WHERE type='version_update' AND game_id IS NULL
@@ -120,52 +132,77 @@ def upsert_version_update_notification(game_ids: list) -> None:
             """, (title, message))
 
 
+# Hide a removed game's alerts along with its other data. Undo restores
+# both their visibility and their original read state.
+_VISIBLE = "(game_id IS NULL OR game_id IN (SELECT id FROM active_games))"
+
+
 def get_notifications(limit: int = 50) -> list:
     """Return notifications newest-first, most recent `limit` rows."""
     with get_connection() as conn:
-        return conn.execute("""
-            SELECT * FROM notifications ORDER BY created_at DESC, id DESC LIMIT ?
+        return conn.execute(f"""
+            SELECT * FROM notifications WHERE {_VISIBLE} ORDER BY created_at DESC, id DESC LIMIT ?
         """, (limit,)).fetchall()
 
 
-def get_notification_by_id(notification_id: int) -> Optional[sqlite3.Row]:
-    """
-    Return a single notifications row by id, or None.
-
-    Used when a caller needs to know a notification's type/title before
-    dismissing it — specifically AppImage Self-Update Check's app_update
-    type, where dismissing the notification must record that version as
-    skipped_app_version (see ui/library_view.py's NotificationPanel._on_dismiss).
+def open_notification_page(limit: int = 50) -> list:
+    """Take a snapshot and mark only its rows read in the same transaction.
+    Prioritize unread rows so older alerts can surface on the next open.
+    Return the original read flags for highlighting.
     """
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(f"""
+            SELECT * FROM notifications WHERE {_VISIBLE}
+            ORDER BY is_read, created_at DESC, id DESC LIMIT ?
+        """, (limit,)).fetchall()
+        conn.executemany("UPDATE notifications SET is_read=1 WHERE id=?",
+                         ((r["id"],) for r in rows if not r["is_read"]))
+        return rows
+
+
+def get_notification_by_id(notification_id: int) -> Optional[sqlite3.Row]:
+    with get_connection() as conn:
         return conn.execute(
-            "SELECT * FROM notifications WHERE id=?", (notification_id,)
+            f"SELECT * FROM notifications WHERE id=? AND {_VISIBLE}", (notification_id,)
         ).fetchone()
 
 
 def get_unread_count() -> int:
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT COUNT(*) AS n FROM notifications WHERE is_read=0"
+            f"SELECT COUNT(*) AS n FROM notifications WHERE is_read=0 AND {_VISIBLE}"
         ).fetchone()
         return row["n"] if row else 0
 
 
 def mark_all_read() -> None:
-    """Flip every unread notification to read — badge resets to 0. Rows are
-    NOT deleted; see dismiss_notification()/clear_all_notifications() for
-    that. Called when the notification dropdown panel opens."""
+    """Explicitly acknowledge every notification, including older pages."""
     with get_connection() as conn:
-        conn.execute("UPDATE notifications SET is_read=1 WHERE is_read=0")
+        conn.execute(f"UPDATE notifications SET is_read=1 WHERE is_read=0 AND {_VISIBLE}")
+
+
+def _skip_app_release(conn, notification_id=None):
+    from core.update_check import extract_version_from_title
+    row = conn.execute("""
+        SELECT title FROM notifications WHERE type='app_update' AND (? IS NULL OR id=?)
+        ORDER BY id DESC LIMIT 1
+    """, (notification_id, notification_id)).fetchone()
+    version = extract_version_from_title(row[0]) if row else None
+    if version:
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('skipped_app_version', ?)",
+                     (version,))
 
 
 def dismiss_notification(notification_id: int) -> None:
-    """Permanently remove one notification (the panel's per-row ✕ button)."""
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _skip_app_release(conn, notification_id)
         conn.execute("DELETE FROM notifications WHERE id=?", (notification_id,))
 
 
 def clear_all_notifications() -> None:
-    """Permanently remove every notification (the panel's 'Clear all' button)."""
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _skip_app_release(conn)
         conn.execute("DELETE FROM notifications")

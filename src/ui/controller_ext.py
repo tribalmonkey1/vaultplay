@@ -260,7 +260,7 @@ class ControllerExt(QObject):
         UNselected tile must not wear the gold border (that means 'selected');
         the white cursor ring marks it instead."""
         try:
-            from ui.game_tile import GameTile
+            from ui.library.game_tile import GameTile
         except Exception:
             return
         if getattr(GameTile, "_cx_patched", False) or not hasattr(GameTile, "_restyle"):

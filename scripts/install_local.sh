@@ -18,13 +18,11 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-SRC_DIR="${REPO_DIR}/src"
 ASSET_DIR="${REPO_DIR}/assets"
 APP_NAME="VaultPlay"
 APP_ID="vaultplay"
 APPIMAGE_NAME="${APP_NAME}-x86_64.AppImage"
 BUILD_DIR="${REPO_DIR}/.appimage_build"
-APPDIR="${BUILD_DIR}/AppDir"
 INSTALL_DIR="$HOME/Applications"
 
 GREEN='\033[0;32m'
@@ -122,10 +120,7 @@ source "${REPO_DIR}/.build_venv/bin/activate"
 
 info "Installing app dependencies into build venv..."
 pip install --quiet --upgrade pip
-# mpv = python-mpv (in-app trailer player); yt-dlp + yt-dlp-ejs resolve
-# YouTube/GOG trailers (see src/ytdlp_support.py)
-pip install --quiet PyQt6 requests py7zr rarfile Pillow pyyaml beautifulsoup4 \
-    mpv yt-dlp yt-dlp-ejs
+pip install --quiet -r "${REPO_DIR}/requirements.txt"
 VENV_SITE=$(python3 -c "import site; print(site.getsitepackages()[0])")
 success "Dependencies installed. Site-packages: ${VENV_SITE}"
 
@@ -136,9 +131,9 @@ deactivate
 # STEP 5 — Build AppDir structure
 # =============================================================================
 info "Setting up AppDir..."
-mkdir -p "${APPDIR}/usr/bin/ui"
-mkdir -p "${APPDIR}/usr/bin/db"
-mkdir -p "${APPDIR}/usr/bin/assets"
+APPDIR="$(mktemp -d "${BUILD_DIR}/AppDir.XXXXXXXX")"
+chmod 755 "${APPDIR}"
+python3 "${SCRIPT_DIR}/stage_app.py" "${APPDIR}"
 mkdir -p "${APPDIR}/usr/lib/${PYVER_SHORT}/site-packages"
 mkdir -p "${APPDIR}/usr/share/applications"
 mkdir -p "${APPDIR}/usr/share/icons/hicolor/16x16/apps"
@@ -146,19 +141,6 @@ mkdir -p "${APPDIR}/usr/share/icons/hicolor/32x32/apps"
 mkdir -p "${APPDIR}/usr/share/icons/hicolor/48x48/apps"
 mkdir -p "${APPDIR}/usr/share/icons/hicolor/128x128/apps"
 mkdir -p "${APPDIR}/usr/share/icons/hicolor/256x256/apps"
-
-# Copy app source files — everything now lives under src/, not the repo root.
-info "Copying app source files from src/..."
-cp "${SRC_DIR}/"*.py      "${APPDIR}/usr/bin/"
-cp "${SRC_DIR}/ui/"*.py   "${APPDIR}/usr/bin/ui/"
-# db/ is a package (split out of the old db.py). The *.py globs are not
-# recursive, so it has to be copied explicitly or `import db` fails at startup.
-cp "${SRC_DIR}/db/"*.py   "${APPDIR}/usr/bin/db/"
-[ -f "${APPDIR}/usr/bin/db/__init__.py" ] || error "db/ package missing from AppDir"
-cp "${ASSET_DIR}/"*       "${APPDIR}/usr/bin/assets/" 2>/dev/null || true
-# Bundled so SettingsView._load_app_version() can read it at runtime — see
-# src/ui/settings_view.py.
-cp "${REPO_DIR}/VERSION"  "${APPDIR}/usr/bin/VERSION"
 
 # Bundle icoutils (wrestool + icotool) for .exe icon extraction.
 # These are standard system binaries — copy them directly if available.
@@ -239,7 +221,7 @@ success ".desktop file created."
 info "Creating AppRun entrypoint..."
 cat > "${APPDIR}/AppRun" << APPRUN
 #!/bin/bash
-# exported: src/mpv_loader.py finds the bundled libmpv in \$APPDIR/usr/lib
+# exported: src/media/mpv_loader.py finds the bundled libmpv in \$APPDIR/usr/lib
 export APPDIR="\$(dirname "\$(readlink -f "\${0}")")"
 
 # Use system Python — confirmed 3.10+ by the build script
@@ -253,8 +235,7 @@ fi
 # Set PYVER for site-packages path
 PYVER="\$(\$PYTHON -c 'import sys; print(f"python{sys.version_info.major}.{sys.version_info.minor}")')"
 
-# PYTHONPATH: app source dir FIRST (so debug.py, the db/ package etc. are always found),
-# then bundled site-packages (PyQt6, requests etc.)
+# Put VaultPlay packages before bundled dependencies.
 export PYTHONPATH="\${APPDIR}/usr/bin:\${APPDIR}/usr/lib/\${PYVER}/site-packages:\${PYTHONPATH}"
 
 # Prepend AppDir bin to PATH so bundled tools (wrestool, icotool) are

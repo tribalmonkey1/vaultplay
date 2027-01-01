@@ -7,8 +7,8 @@ import re
 import sqlite3
 from pathlib import Path
 
-import emulators
-import platforms
+from emulation import emulators
+from emulation import platforms
 
 log = logging.getLogger(__name__)
 
@@ -89,6 +89,32 @@ def init_db():
                 cached_at       TEXT DEFAULT (datetime('now'))
             );
 
+            -- Only media in an automatic catalog record may enter the NAS cache.
+            CREATE TABLE IF NOT EXISTS shared_media (
+                game_id INTEGER NOT NULL REFERENCES metadata(game_id) ON DELETE CASCADE,
+                digest TEXT NOT NULL,
+                PRIMARY KEY(game_id, digest)
+            );
+            CREATE INDEX IF NOT EXISTS shared_media_lookup ON shared_media(digest);
+            CREATE TABLE IF NOT EXISTS shared_record_state (
+                game_id INTEGER PRIMARY KEY REFERENCES metadata(game_id) ON DELETE CASCADE,
+                fingerprint TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS shared_field_state (
+                game_id INTEGER PRIMARY KEY REFERENCES metadata(game_id) ON DELETE CASCADE,
+                record_key TEXT NOT NULL,
+                hashes TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS shared_payloads (
+                game_id INTEGER PRIMARY KEY REFERENCES metadata(game_id) ON DELETE CASCADE,
+                record_key TEXT NOT NULL,
+                description INTEGER NOT NULL,
+                screenshots INTEGER NOT NULL,
+                media_gallery INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS categories (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
                 folder_name     TEXT NOT NULL UNIQUE,  -- e.g. "PC", "3ds"
@@ -97,6 +123,25 @@ def init_db():
                 sort_order      INTEGER DEFAULT 0,
                 platform_type   TEXT NOT NULL DEFAULT 'pc'  -- see platforms.py
             );
+
+            CREATE TABLE IF NOT EXISTS compatibility_samples (
+                game_id INTEGER PRIMARY KEY REFERENCES metadata(game_id) ON DELETE CASCADE,
+                steam_app_id INTEGER NOT NULL,
+                fetched_at TEXT NOT NULL,
+                reports TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS compatibility_tests (
+                id INTEGER PRIMARY KEY,
+                game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+                recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                result TEXT NOT NULL,
+                runner TEXT NOT NULL,
+                hardware TEXT NOT NULL,
+                options TEXT NOT NULL,
+                notes TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS compatibility_tests_game ON compatibility_tests(game_id);
 
             CREATE TABLE IF NOT EXISTS game_state (
                 game_id             INTEGER PRIMARY KEY REFERENCES games(id) ON DELETE CASCADE,
@@ -112,6 +157,7 @@ def init_db():
                 -- Flow 1 (first play after install) successfully links a save.
                 save_path           TEXT,
                 save_source_path    TEXT,
+                default_save_profile TEXT, -- stable profile ID, NULL asks when multiple exist
                 -- Launch Options feature: JSON blob of overrides-from-default
                 -- only. NULL = no overrides, use static defaults. See
                 -- launch_options.py and the _migrate_db() comment above.
@@ -119,6 +165,13 @@ def init_db():
                 -- Per-Game Notes feature: plain freetext, unlimited length.
                 -- NULL = no notes. See get_notes()/set_notes() below.
                 notes                TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS game_save_extras (
+                game_id        INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+                source_path    TEXT NOT NULL,
+                canonical_path TEXT NOT NULL,
+                PRIMARY KEY (game_id, source_path)
             );
 
             -- ── Version tracking ──────────────────────────────────────────────────────
@@ -129,8 +182,28 @@ def init_db():
                 label                TEXT NOT NULL,
                 base_url             TEXT NOT NULL,
                 suffix               TEXT DEFAULT '',
+                rss_url              TEXT NOT NULL DEFAULT '',
                 auto_track_new_games INTEGER DEFAULT 0,  -- 1 = formula site, applied to all new games
                 created_at           TEXT DEFAULT (datetime('now'))
+            );
+
+            -- Per-URL daily request budget shared by all sites and workers.
+            CREATE TABLE IF NOT EXISTS version_rss_cache (
+                url TEXT PRIMARY KEY,
+                attempted_at INTEGER NOT NULL,
+                last_success_at INTEGER,
+                updated_at INTEGER,
+                pending_library INTEGER NOT NULL DEFAULT 0,
+                entries TEXT
+            );
+
+            -- Library and wishlist workers can run independently. Neither
+            -- should advance the other one's last successfully checked feed.
+            CREATE TABLE IF NOT EXISTS version_rss_windows (
+                site_id  INTEGER NOT NULL REFERENCES version_sites(id) ON DELETE CASCADE,
+                scope    TEXT NOT NULL,
+                item_ids TEXT NOT NULL,
+                PRIMARY KEY (site_id, scope)
             );
 
             -- version_trackers: one row per (game, site) pair.
@@ -141,7 +214,7 @@ def init_db():
                 game_id         INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
                 site_id         INTEGER NOT NULL REFERENCES version_sites(id) ON DELETE CASCADE,
                 path            TEXT NOT NULL DEFAULT '',
-                is_manual       INTEGER DEFAULT 0,  -- 1 = human-entered URL/edit; never
+                is_manual       INTEGER DEFAULT 0,  -- 1 = complete path (pasted or RSS); never
                                                      -- append the site's formula suffix
                 last_checked_at TEXT,
                 last_status     TEXT,       -- 'ok' | 'no_match' | 'error'
@@ -153,8 +226,7 @@ def init_db():
                 UNIQUE(game_id, site_id)
             );
 
-            -- version_autotrack_log: prevents re-querying confirmed-absent (no_match) game/site pairs.
-            -- 'error' results ARE retried next scan; 'no_match' results are not.
+            -- Pending searches. A confirmed miss can be monitored via the site's RSS feed.
             CREATE TABLE IF NOT EXISTS version_autotrack_log (
                 game_id           INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
                 site_id           INTEGER NOT NULL REFERENCES version_sites(id) ON DELETE CASCADE,
@@ -218,6 +290,9 @@ def init_db():
                 created_at  TEXT DEFAULT (datetime('now'))
             );
 
+            CREATE INDEX IF NOT EXISTS notifications_by_read_time
+                ON notifications(is_read, created_at DESC, id DESC);
+
             -- collections / collection_games: user-created ordered lists of
             -- games (Collections / Playlists feature). ON DELETE CASCADE on
             -- both FKs means removing a game from the library automatically
@@ -229,6 +304,11 @@ def init_db():
                 name                TEXT NOT NULL,
                 sort_order          INTEGER DEFAULT 0,
                 game_order_locked   INTEGER DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS smart_collections (
+                collection_id INTEGER PRIMARY KEY REFERENCES collections(id) ON DELETE CASCADE,
+                rules TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS collection_games (
@@ -260,6 +340,41 @@ def init_db():
         """)
     _migrate_db()
     _rekey_games_per_category()
+    with get_connection() as conn:
+        conn.executescript("""
+            CREATE VIEW IF NOT EXISTS active_games AS SELECT * FROM games WHERE removed_at IS NULL;
+            CREATE TABLE IF NOT EXISTS rss_matches (
+                tracker_id INTEGER PRIMARY KEY REFERENCES version_trackers(id) ON DELETE CASCADE,
+                reason TEXT, title TEXT, checked TEXT, dismissed TEXT);
+            CREATE TRIGGER IF NOT EXISTS reset_feed_match AFTER UPDATE OF path ON version_trackers
+            WHEN OLD.path IS NOT NEW.path
+            BEGIN
+                DELETE FROM rss_matches WHERE tracker_id=NEW.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS reset_feed_dismissal AFTER UPDATE OF dotted_version,plain_version,date_version ON version_trackers
+            WHEN OLD.dotted_version IS NOT NEW.dotted_version OR OLD.plain_version IS NOT NEW.plain_version
+              OR OLD.date_version IS NOT NEW.date_version
+            BEGIN
+                UPDATE rss_matches SET dismissed=NULL WHERE tracker_id=NEW.id;
+            END;
+            CREATE TABLE IF NOT EXISTS rejected_trailers (
+                game_id INTEGER REFERENCES games(id) ON DELETE CASCADE, url TEXT, PRIMARY KEY(game_id,url));
+            CREATE TABLE IF NOT EXISTS search_terms (
+                game_id INTEGER PRIMARY KEY REFERENCES games(id) ON DELETE CASCADE, terms TEXT);
+            CREATE TABLE IF NOT EXISTS scan_facts (
+                game_id INTEGER PRIMARY KEY REFERENCES games(id) ON DELETE CASCADE,
+                signature TEXT NOT NULL, platform TEXT, facts TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS archive_checks (
+                game_id INTEGER PRIMARY KEY REFERENCES games(id) ON DELETE CASCADE,
+                signature TEXT NOT NULL, result TEXT NOT NULL, checked_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS install_jobs (
+                game_id INTEGER PRIMARY KEY REFERENCES games(id) ON DELETE CASCADE,
+                pid INTEGER, stage TEXT, destination TEXT, temp TEXT, started TEXT DEFAULT CURRENT_TIMESTAMP);
+        """)
+        fields = {r[1] for r in conn.execute("PRAGMA table_info(rss_matches)")}
+        for name in ("release", "observed", "feed_url"):
+            if name not in fields:
+                conn.execute(f"ALTER TABLE rss_matches ADD COLUMN {name} TEXT")
     _ensure_lookup_indexes()
     _ensure_version_site_platforms()
     _ensure_equivalence_source()
@@ -333,6 +448,8 @@ def _ensure_lookup_indexes():
                 ("idx_collection_games_game", "collection_games", "game_id"),
                 ("idx_game_tags_tag", "game_tags", "tag_id"),
                 ("idx_version_trackers_game", "version_trackers", "game_id"),
+                ("idx_version_trackers_site", "version_trackers", "site_id"),
+                ("idx_autotrack_site_result", "version_autotrack_log", "site_id, last_result"),
                 ("idx_notifications_game", "notifications", "game_id")):
             try:
                 conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table}({col})")
@@ -361,7 +478,7 @@ def _rekey_games_per_category():
         pat = re.compile(r"(folder_name\s+TEXT\s+NOT\s+NULL)\s+UNIQUE", re.I)
         if pat.search(row["sql"]):
             try:
-                import dbsafety
+                from storage import dbsafety
                 dbsafety.backup_now("before_games_rekey")
             except Exception:
                 log.warning("pre-migration backup (before_games_rekey) FAILED; continuing without it", exc_info=True)
@@ -405,10 +522,9 @@ def _rekey_games_per_category():
 
 
 def _init_default_settings():
+    from db.settings import SEARCH_FIELDS
     defaults = {
         "nas_path":              "",
-        "nas_connection_type":   "smb",
-        "nas_auto_mount":        "false",
         "scan_on_launch":        "true",
         "scan_interval_minutes": "30",
         "install_path":          str(Path.home() / "Games"),
@@ -416,7 +532,6 @@ def _init_default_settings():
         "wine_prefix_root":      str(Path.home() / ".local" / "share" / "wineprefixes"),
         "auto_cleanup_tmp":      "true",
         "default_install_method":"lutris",
-        "default_prefix_mode":   "per_game",
         "wine_version":          "wine-ge",
         "auto_detect_redists":   "true",
         "always_common_bundle":  "false",
@@ -424,10 +539,7 @@ def _init_default_settings():
         "igdb_client_id":        "",
         "igdb_client_secret":    "",
         "sgdb_art_style":        "alternate",
-        "theme":                 "dark",
-        "accent_color":          "#e8c76a",
         "tile_size":             "160",     # px (old values small/medium/large still read)
-        "show_filesize_on_tile": "false",
         # Green tracker-version strip on tiles (Settings → Appearance)
         "tile_version_wishlist": "true",
         "tile_version_updates":  "true",
@@ -455,8 +567,7 @@ def _init_default_settings():
         "wishlist_match_popup":     "true",
         "wishlist_match_banner":    "true",
         "wishlist_match_bell":      "true",
-        "search_scope_developer": "true",   # Search Scope Expansion — dev field toggle
-        "search_scope_publisher": "true",   # Search Scope Expansion — publisher field toggle
+        **{"search_scope_" + field: default for field, default in SEARCH_FIELDS.items()},
         "install_paths":          "[\"~/Games\"]",  # JSON list of paths
         "cache_path":            str(CONFIG_DIR / "cache"),
         "default_proton_version":  "proton-experimental",
@@ -490,9 +601,9 @@ def _init_default_settings():
         # Multi-Select & Bulk Tile Actions — how a tile enters multi-select.
         # 'long_press' | 'modifier' | 'both'. selection_long_press_ms only
         # matters when long_press is in effect; selection_modifier_key only
-        # matters when modifier is in effect. See ui/library_view.py's
+        # matters when modifier is in effect. See ui/library/library_view.py's
         # LibraryView._selection_settings()-style helpers and
-        # ui/settings_view.py's Appearance → Selection section.
+        # ui/settings/settings_view.py's Appearance → Selection section.
         "selection_method":            "both",
         "selection_long_press_ms":     "500",
         "selection_modifier_key":      "ctrl",   # 'ctrl' | 'alt' | 'meta'
@@ -510,7 +621,7 @@ def _init_default_settings():
         # yet built) and any future wishlist-side detection pass will read
         # this same setting.
         "trailer_auto_fetch":           "true",
-        # In-app trailer playback — see ui/video_player.py. Per PC (this DB),
+        # In-app trailer playback — see ui/detail/video_player.py. Per PC (this DB),
         # not the shared wishlist. trailer_autoplay_muted only applies while
         # trailer_autoplay is on.
         "trailer_autoplay":             "false",
@@ -518,7 +629,7 @@ def _init_default_settings():
         "trailer_hw_decoding":          "false",
         "trailer_volume":               "80",
         "ytdlp_auto_update":            "true",
-        # Game page header over the banner (ui/detail_media.py HEADER_DEFAULTS)
+        # Game page header over the banner (ui/detail/detail_media.py HEADER_DEFAULTS)
         "header_overlay_style":         "fade",
         "header_fade_start":            "15",
         "header_fade_end":              "100",
@@ -545,6 +656,13 @@ def _migrate_db():
         # metadata table migrations
         meta_cols = {row[1] for row in conn.execute("PRAGMA table_info(metadata)").fetchall()}
         for col, sql in [
+            ("review_steam_id", "ALTER TABLE metadata ADD COLUMN review_steam_id INTEGER"),
+            ("revision", "ALTER TABLE metadata ADD COLUMN revision INTEGER NOT NULL DEFAULT 0"),
+            ("locked_fields", "ALTER TABLE metadata ADD COLUMN locked_fields TEXT"),
+            ("pending_fields", "ALTER TABLE metadata ADD COLUMN pending_fields TEXT"),
+            ("store_features", "ALTER TABLE metadata ADD COLUMN store_features TEXT"),
+            ("gog_product_id", "ALTER TABLE metadata ADD COLUMN gog_product_id INTEGER"),
+            ("proton_change", "ALTER TABLE metadata ADD COLUMN proton_change TEXT"),
             ("protondb_tier",           "ALTER TABLE metadata ADD COLUMN protondb_tier TEXT"),
             ("protondb_reports",        "ALTER TABLE metadata ADD COLUMN protondb_reports INTEGER DEFAULT 0"),
             ("recommended_proton",      "ALTER TABLE metadata ADD COLUMN recommended_proton TEXT"),
@@ -592,9 +710,67 @@ def _migrate_db():
         ]:
             if col not in meta_cols:
                 conn.execute(sql)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS metadata_revision
+            AFTER UPDATE OF title,description,developer,publisher,release_date,ip_holder,
+                genres,cover_url,hero_url,logo_url,screenshots,steam_app_id,igdb_id,
+                sgdb_id,gog_product_id,store_features,user_edited,locked_fields ON metadata
+            BEGIN
+                UPDATE metadata SET revision=revision+1 WHERE game_id=NEW.game_id;
+            END
+        """)
+        tag_cols = {r[1] for r in conn.execute("PRAGMA table_info(game_tags)")}
+        for name, spec in (("personal", "INTEGER NOT NULL DEFAULT 1"),
+                           ("sources", "TEXT NOT NULL DEFAULT ''")):
+            if name not in tag_cols:
+                conn.execute(f"ALTER TABLE game_tags ADD COLUMN {name} {spec}")
+        conn.execute("""CREATE TABLE IF NOT EXISTS ignored_tags (
+            game_id INTEGER REFERENCES games(id) ON DELETE CASCADE,
+            tag_id INTEGER REFERENCES tags(id) ON DELETE CASCADE,
+            PRIMARY KEY(game_id,tag_id))""")
+        # Recommendations and the reports endpoint belong to the Steam app.
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS reset_protondb_on_app_change
+            AFTER UPDATE OF steam_app_id ON metadata
+            WHEN OLD.steam_app_id IS NOT NEW.steam_app_id
+            BEGIN
+                UPDATE metadata SET protondb_tier=NULL, protondb_reports=0,
+                    recommended_proton=NULL, protondb_fetched_at=NULL,
+                    protondb_internal_id=NULL, protondb_version_counts=NULL
+                WHERE game_id=NEW.game_id;
+            END
+        """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS clear_compatibility_sample
+            AFTER UPDATE OF steam_app_id, protondb_version_counts ON metadata
+            WHEN OLD.steam_app_id IS NOT NEW.steam_app_id OR NEW.protondb_version_counts IS NULL
+            BEGIN
+                DELETE FROM compatibility_samples WHERE game_id=NEW.game_id;
+            END
+        """)
+        # A local edit or rematch supersedes the corresponding shared fields.
+        for field in ("description", "screenshots", "media_gallery"):
+            conn.execute(f"""
+                CREATE TRIGGER IF NOT EXISTS detach_shared_{field}
+                AFTER UPDATE OF {field} ON metadata
+                BEGIN
+                    UPDATE shared_payloads SET {field}=0 WHERE game_id=NEW.game_id;
+                END
+            """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS detach_shared_match
+            AFTER UPDATE OF steam_app_id, sgdb_id, igdb_id ON metadata
+            WHEN OLD.steam_app_id IS NOT NEW.steam_app_id OR OLD.sgdb_id IS NOT NEW.sgdb_id
+                 OR OLD.igdb_id IS NOT NEW.igdb_id
+            BEGIN
+                DELETE FROM shared_payloads WHERE game_id=NEW.game_id;
+            END
+        """)
         # games table migrations
         game_cols = {row[1] for row in conn.execute("PRAGMA table_info(games)").fetchall()}
         for col, sql in [
+            ("removed_at", "ALTER TABLE games ADD COLUMN removed_at TEXT"),
+            ("proton_excluded", "ALTER TABLE games ADD COLUMN proton_excluded INTEGER DEFAULT 0"),
             ("install_tag",          "ALTER TABLE games ADD COLUMN install_tag TEXT"),
             ("install_tag_override", "ALTER TABLE games ADD COLUMN install_tag_override INTEGER DEFAULT 0"),
             ("category",             "ALTER TABLE games ADD COLUMN category TEXT"),
@@ -604,6 +780,8 @@ def _migrate_db():
         ]:
             if col not in game_cols:
                 conn.execute(sql)
+        if not any(r[1] == "games_path" for r in conn.execute("PRAGMA table_info(categories)")):
+            conn.execute("ALTER TABLE categories ADD COLUMN games_path TEXT NOT NULL DEFAULT ''")
         # categories.platform — which console (or PC) a category belongs to.
         # Existing rows get a best-effort guess from the folder name ONCE, when
         # the column is first added; anything unrecognized stays 'pc'. After
@@ -668,6 +846,7 @@ def _migrate_db():
         # installs table migrations
         install_cols = {row[1] for row in conn.execute("PRAGMA table_info(installs)").fetchall()}
         for col, sql in [
+            ("profile_token", "ALTER TABLE installs ADD COLUMN profile_token TEXT"),
             ("launch_cmd",  "ALTER TABLE installs ADD COLUMN launch_cmd TEXT"),
             ("launch_cwd",  "ALTER TABLE installs ADD COLUMN launch_cwd TEXT"),
             ("launch_icon", "ALTER TABLE installs ADD COLUMN launch_icon TEXT"),
@@ -696,28 +875,13 @@ def _migrate_db():
         ]:
             if col not in install_cols:
                 conn.execute(sql)
-        # game_state table — create if absent (existing DBs won't have it)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS game_state (
-                game_id             INTEGER PRIMARY KEY REFERENCES games(id) ON DELETE CASCADE,
-                is_favorite         INTEGER NOT NULL DEFAULT 0,
-                is_hidden           INTEGER NOT NULL DEFAULT 0,
-                completion_status   TEXT    NOT NULL DEFAULT 'unplayed',
-                playtime_minutes    INTEGER NOT NULL DEFAULT 0,
-                last_played         TEXT,
-                sort_name           TEXT,
-                save_path           TEXT,
-                save_source_path    TEXT
-            )
-        """)
-        # game_state table migrations — save_path / save_source_path were
-        # added after the table already existed in earlier databases, so
-        # they need their own ALTER (CREATE TABLE IF NOT EXISTS above
-        # won't add columns to an existing table).
+        # init_db creates missing tables on both new and existing databases.
+        # Only older tables need column migrations here.
         gs_cols = {row[1] for row in conn.execute("PRAGMA table_info(game_state)").fetchall()}
         for col, sql in [
             ("save_path",        "ALTER TABLE game_state ADD COLUMN save_path TEXT"),
             ("save_source_path", "ALTER TABLE game_state ADD COLUMN save_source_path TEXT"),
+            ("default_save_profile", "ALTER TABLE game_state ADD COLUMN default_save_profile TEXT"),
             # Launch Options feature — JSON blob of ONLY the overrides that
             # differ from launch_options.py's static defaults. NULL means
             # "no overrides, use all static defaults" — never a full-state
@@ -732,79 +896,24 @@ def _migrate_db():
         ]:
             if col not in gs_cols:
                 conn.execute(sql)
-        # Version tracking tables — create if absent (existing DBs won't have them)
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS version_sites (
-                id                   INTEGER PRIMARY KEY AUTOINCREMENT,
-                label                TEXT NOT NULL,
-                base_url             TEXT NOT NULL,
-                suffix               TEXT DEFAULT '',
-                auto_track_new_games INTEGER DEFAULT 0,
-                created_at           TEXT DEFAULT (datetime('now'))
-            );
-            CREATE TABLE IF NOT EXISTS version_trackers (
-                id              INTEGER PRIMARY KEY AUTOINCREMENT,
-                game_id         INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
-                site_id         INTEGER NOT NULL REFERENCES version_sites(id) ON DELETE CASCADE,
-                path            TEXT NOT NULL DEFAULT '',
-                last_checked_at TEXT,
-                last_status     TEXT,
-                last_error      TEXT,
-                dotted_version  TEXT,
-                plain_version   TEXT,
-                created_at      TEXT DEFAULT (datetime('now')),
-                UNIQUE(game_id, site_id)
-            );
-            CREATE TABLE IF NOT EXISTS version_autotrack_log (
-                game_id           INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
-                site_id           INTEGER NOT NULL REFERENCES version_sites(id) ON DELETE CASCADE,
-                last_attempted_at TEXT,
-                last_result       TEXT,
-                PRIMARY KEY (game_id, site_id)
-            );
-            CREATE TABLE IF NOT EXISTS version_equivalences (
-                game_id      INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
-                plain_value  TEXT NOT NULL,
-                dotted_value TEXT NOT NULL,
-                created_at   TEXT DEFAULT (datetime('now')),
-                PRIMARY KEY (game_id, plain_value)
-            );
-            CREATE TABLE IF NOT EXISTS game_addons (
-                id                       INTEGER PRIMARY KEY AUTOINCREMENT,
-                game_id                  INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
-                addon_type               TEXT NOT NULL,
-                nas_path                 TEXT NOT NULL,
-                archive_name             TEXT,
-                file_type                TEXT,
-                size_bytes               INTEGER DEFAULT 0,
-                detected_version_dotted  TEXT,
-                detected_version_plain   TEXT,
-                detected_version_date    TEXT,
-                installed                INTEGER DEFAULT 0,
-                installed_at             TEXT,
-                first_seen               TEXT DEFAULT (datetime('now')),
-                last_scanned             TEXT DEFAULT (datetime('now')),
-                UNIQUE(game_id, nas_path, archive_name)
-            );
-            CREATE TABLE IF NOT EXISTS tags (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                name        TEXT NOT NULL UNIQUE,
-                suppressed  INTEGER DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS game_tags (
-                game_id  INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
-                tag_id   INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
-                PRIMARY KEY (game_id, tag_id)
-            );
-            CREATE TABLE IF NOT EXISTS tag_renames (
-                original   TEXT NOT NULL UNIQUE,
-                canonical  TEXT NOT NULL
-            );
+        site_cols = {row[1] for row in conn.execute("PRAGMA table_info(version_sites)")}
+        if "rss_url" not in site_cols:
+            conn.execute("ALTER TABLE version_sites ADD COLUMN rss_url TEXT NOT NULL DEFAULT ''")
+        rss_cols = {r[1] for r in conn.execute("PRAGMA table_info(version_rss_cache)")}
+        if "pending_library" not in rss_cols:
+            conn.execute("ALTER TABLE version_rss_cache ADD COLUMN pending_library INTEGER NOT NULL DEFAULT 0")
+        for column in ("last_success_at", "updated_at"):
+            if column not in rss_cols:
+                conn.execute(f"ALTER TABLE version_rss_cache ADD COLUMN {column} INTEGER")
+                conn.execute(f"UPDATE version_rss_cache SET {column}=attempted_at WHERE entries IS NOT NULL")
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS reset_version_rss
+            AFTER UPDATE OF rss_url, base_url ON version_sites
+            WHEN NEW.rss_url != OLD.rss_url OR NEW.base_url != OLD.base_url
+            BEGIN
+                DELETE FROM version_rss_windows WHERE site_id = NEW.id;
+            END
         """)
-        # version_trackers.date_version / is_manual — added after the table
-        # already existed in earlier databases, so they need their own ALTER
-        # (executescript's CREATE TABLE IF NOT EXISTS above won't add
-        # columns to an existing table).
         vt_cols = {row[1] for row in conn.execute("PRAGMA table_info(version_trackers)").fetchall()}
         if "date_version" not in vt_cols:
             conn.execute("ALTER TABLE version_trackers ADD COLUMN date_version TEXT")

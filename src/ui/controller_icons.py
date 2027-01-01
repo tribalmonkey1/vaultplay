@@ -1,16 +1,12 @@
 """
 ui/controller_icons.py — controller button glyphs.
 
-Looks for your artwork first, falls back to a painted badge so the app
-never shows a blank. Drop files in  assets/  named  ctrl_<name>.png  (or
-.svg):  ctrl_a  ctrl_b  ctrl_x  ctrl_y  ctrl_lb  ctrl_rb  ctrl_lt  ctrl_rt
-ctrl_start  ctrl_back  ctrl_ls  ctrl_rs  ctrl_ls_click  ctrl_rs_click
-ctrl_dpad  ctrl_dpad_up  ctrl_dpad_down  ctrl_dpad_left  ctrl_dpad_right.
-(assets/controller/<name>.png also works.)
+Bundled SVG glyphs live in assets/controller/. Custom assets/ctrl_<name>
+PNG or SVG files still take priority. Missing artwork gets a painted badge.
 """
-import os
 from pathlib import Path
 
+from core.paths import asset_dirs
 from PyQt6.QtCore import Qt, QRectF, QSize
 from PyQt6.QtGui import QPixmap, QIcon, QPainter, QColor, QFont, QPen
 
@@ -27,13 +23,7 @@ _cache: dict = {}
 
 
 def _roots():
-    here = Path(__file__).resolve().parent
-    roots = [here.parent / "assets", here.parent.parent / "assets",
-             here / "assets", Path.cwd() / "assets"]
-    appdir = os.environ.get("APPDIR", "")
-    if appdir:
-        roots.insert(0, Path(appdir) / "usr" / "bin" / "assets")
-    return roots
+    return (*asset_dirs(), Path(__file__).resolve().parent / "assets", Path.cwd() / "assets")
 
 
 def find(name: str):

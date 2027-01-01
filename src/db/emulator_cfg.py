@@ -5,7 +5,7 @@ import json
 import logging
 from typing import Optional
 
-import emulators
+from emulation import emulators
 
 log = logging.getLogger(__name__)
 

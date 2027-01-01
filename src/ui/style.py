@@ -3,17 +3,17 @@ ui/style.py — Centralized stylesheet and color tokens for VaultPlay
 """
 
 COLORS = {
-    "bg":          "#0d0f14",
-    "surface":     "#13161e",
-    "surface2":    "#1a1e2a",
-    "surface3":    "#222636",
-    "border":      "rgba(255,255,255,0.07)",
-    "accent":      "#e8c76a",
+    "bg":          "#0e1117",
+    "surface":     "#161a23",
+    "surface2":    "#1b202a",
+    "surface3":    "#262d3a",
+    "border":      "rgba(193,205,225,0.15)",
+    "accent":      "#ffd16b",
     "accent2":     "#5b8dee",
     "text":        "#e8eaf0",
-    "text_muted":  "#6b7280",
-    "text_dim":    "#9ca3af",
-    "installed":   "#4ade80",
+    "text_muted":  "#98a4b8",
+    "text_dim":    "#c4ccda",
+    "installed":   "#50e2a5",
     "danger":      "#f87171",
 }
 
@@ -53,6 +53,15 @@ QScrollBar::handle:horizontal {{
     background: {COLORS['surface3']};
     border-radius: 3px;
 }}
+
+QTabWidget::pane {{ border: none; border-top: 1px solid {COLORS['border']}; }}
+QTabBar::tab {{
+    color: {COLORS['text_dim']}; background: {COLORS['surface']};
+    padding: 12px 22px; border-bottom: 2px solid transparent;
+}}
+QTabBar::tab:selected {{ color: white; border-color: {COLORS['accent']}; font-weight: bold; }}
+QPushButton:focus, QComboBox:focus, QLineEdit:focus {{ border: 1px solid {COLORS['accent']}; }}
+QPushButton:disabled, QCheckBox:disabled {{ color: #858fa2; }}
 
 QLineEdit {{
     background: {COLORS['surface']};
@@ -140,6 +149,15 @@ QToolTip {{
     border-radius: 4px;
 }}
 """
+
+
+def review_list_style() -> str:
+    return f"""
+        QListWidget {{ background:{COLORS['surface']}; border:1px solid {COLORS['border']};
+                       border-radius:8px; padding:5px; }}
+        QListWidget::item {{ padding:9px; border-radius:5px; }}
+        QListWidget::item:selected {{ color:{COLORS['accent']}; background:rgba(232,199,106,0.13); }}
+    """
 
 
 def tooltip_css() -> str:

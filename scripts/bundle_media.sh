@@ -10,7 +10,7 @@
 #                            YouTube; usr/bin is on PATH via AppRun)
 #
 # The pip side (python-mpv, yt-dlp, yt-dlp-ejs) is in each script's own pip
-# line. At runtime src/mpv_loader.py prefers the SYSTEM libmpv when there is
+# line. At runtime src/media/mpv_loader.py prefers the SYSTEM libmpv when there is
 # one and falls back to this bundled copy, so a machine without mpv still
 # plays trailers in-app.
 #

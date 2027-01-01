@@ -2,6 +2,7 @@
 # VaultPlay build artifacts
 .appimage_build/
 .build_venv/
+.venv/
 *.AppImage
 __pycache__/
 *.pyc
